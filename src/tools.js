@@ -1,11 +1,15 @@
-// 注册 9 个 supervisor_* 工具，并注册按 agent 隔离工具可见性的 context hook
+// 注册 11 个 supervisor_* 工具，并注册按 agent 隔离工具可见性的 context hook
 import {
   logError,
   isNonEmptyString,
   normalizeSessionList,
   normalizeMessages,
+  normalizeModelRef,
+  normalizeModelEntries,
   parseModel,
   formatModel,
+  formatModelList,
+  findModelInfo,
   resolveAgentKeyFromList,
   buildSupervisorEnvelope,
   findLastAssistantText,
@@ -22,6 +26,7 @@ import {
 
 export const SUPERVISOR_TOOL_NAMES = [
   "supervisor_list_sessions",
+  "supervisor_list_models",
   "supervisor_get_session_status",
   "supervisor_get_session_details",
   "supervisor_read_messages",
@@ -29,6 +34,7 @@ export const SUPERVISOR_TOOL_NAMES = [
   "supervisor_create_session",
   "supervisor_interrupt_session",
   "supervisor_set_subagent_model",
+  "supervisor_delete_session",
   "supervisor_watch",
 ];
 
@@ -102,6 +108,76 @@ function makeExecutor(ctx, toolName, handler) {
 /* -------------------------------------------------------------------------- */
 
 function makeHandlers(ctx, { config, store, state, watch }) {
+  async function lookupModelDisplayInfo(modelRef, directory) {
+    const ref = normalizeModelRef(modelRef);
+    if (!ref || !ctx.model || typeof ctx.model.list !== "function") return null;
+    const attempts = [];
+    if (directory) attempts.push({ location: { directory } });
+    attempts.push(undefined);
+    for (const input of attempts) {
+      try {
+        const res = input ? await ctx.model.list(input) : await ctx.model.list();
+        const info = findModelInfo(res, ref);
+        if (info) return info;
+      } catch {
+        // 仅用于附加模型名，失败不影响主流程
+      }
+    }
+    return null;
+  }
+
+  /* 0. supervisor_list_models */
+  async function listModels(input) {
+    const directory = optionalString(input.directory, "directory") || ctx.location?.directory || null;
+    const provider = optionalString(input.provider, "provider");
+    const filter = optionalString(input.filter, "filter");
+    const includeVariants = input.include_variants !== false;
+    const includeDisabled = input.include_disabled === true;
+
+    if (!ctx.model || typeof ctx.model.list !== "function") {
+      throw new Error("宿主未提供 ctx.model.list，无法列出可用模型");
+    }
+
+    const attempts = [];
+    if (directory) attempts.push({ location: { directory } });
+    attempts.push(undefined);
+    let sawResponse = false;
+    let lastError = null;
+    let lastEntries = [];
+    for (const arg of attempts) {
+      try {
+        const res = arg ? await ctx.model.list(arg) : await ctx.model.list();
+        sawResponse = true;
+        const entries = normalizeModelEntries(res);
+        if (entries.length > 0) {
+          return formatModelList({
+            entries,
+            directory,
+            provider,
+            filter,
+            includeVariants,
+            includeDisabled,
+          });
+        }
+        lastEntries = entries;
+      } catch (err) {
+        lastError = err;
+        logError(ctx, `读取模型列表失败${arg ? `（${arg.location?.directory}）` : "（全局）"}:`, err);
+      }
+    }
+    if (!sawResponse && lastError) {
+      throw new Error(`读取模型列表失败：${lastError instanceof Error ? lastError.message : String(lastError)}`);
+    }
+    return formatModelList({
+      entries: lastEntries,
+      directory,
+      provider,
+      filter,
+      includeVariants,
+      includeDisabled,
+    });
+  }
+
   /* 1. supervisor_list_sessions */
   async function listSessions(input) {
     const directory = optionalString(input.directory, "directory");
@@ -358,13 +434,53 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     if (!created || typeof created !== "object" || !created.id) {
       throw new Error("创建会话失败：session.create 未返回有效的会话 ID");
     }
+    created = { ...created, id: created.id };
+
+    // 创建后 model 可能尚未填入：回读一次；仍缺失且未显式指定 model 时解析默认模型
+    if (!normalizeModelRef(created.model)) {
+      try {
+        const readRes = await ctx.session.get({ sessionID: created.id });
+        const refreshed = readRes?.data ?? readRes;
+        if (refreshed && typeof refreshed === "object") {
+          created = { ...created, ...refreshed, id: created.id };
+        }
+      } catch (err) {
+        logError(ctx, `创建会话后回读会话信息失败 ${created.id}:`, err);
+      }
+    }
+
+    let resolvedModel = normalizeModelRef(created.model);
+    let modelSource = resolvedModel ? "session" : null;
+    if (!resolvedModel) {
+      if (modelRef) {
+        resolvedModel = modelRef;
+        modelSource = "requested";
+      } else if (typeof state.resolveDefaultModelForAgent === "function") {
+        try {
+          const fallback = await state.resolveDefaultModelForAgent(agentName, targetDirectory);
+          const fbModel = normalizeModelRef(fallback?.model ?? fallback);
+          if (fbModel) {
+            resolvedModel = fbModel;
+            modelSource =
+              fallback && typeof fallback === "object" && fallback.source
+                ? fallback.source
+                : "agent_default";
+          }
+        } catch (err) {
+          logError(ctx, `解析默认模型失败（agent=${agentName}）:`, err);
+        }
+      }
+    }
+    const resolvedModelInfo = resolvedModel
+      ? await lookupModelDisplayInfo(resolvedModel, targetDirectory)
+      : null;
 
     state.cacheSession({
       ...created,
       id: created.id,
       title: created.title ?? title,
       agent: created.agent ?? agentName,
-      model: created.model ?? modelRef ?? undefined,
+      model: resolvedModel ?? created.model ?? modelRef ?? undefined,
       location: created.location ?? { directory: targetDirectory },
     });
 
@@ -388,17 +504,23 @@ function makeHandlers(ctx, { config, store, state, watch }) {
       }
     }
 
-    const modelText = created.model
-      ? formatModel(created.model)
-      : modelRef
-        ? `${formatModel(modelRef)}（请求值）`
-        : "继承 agent 默认模型（未显式指定）";
+    let modelLine;
+    if (resolvedModel) {
+      const meta = [];
+      if (modelSource) meta.push(`来源: ${modelSource}`);
+      if (resolvedModelInfo?.name) meta.push(`模型名: ${resolvedModelInfo.name}`);
+      modelLine = `- 模型 ID: ${formatModel(resolvedModel)}${
+        meta.length > 0 ? `（${meta.join("，")}）` : ""
+      }`;
+    } else {
+      modelLine = "- 模型 ID: 未知（无法解析默认模型；可用 supervisor_list_models 查询可用模型 ID 后指定 model）";
+    }
     return [
       "已创建会话：",
       `- id: ${created.id}`,
       `- title: ${created.title ?? title ?? "(无标题)"}`,
       `- agent: ${created.agent ?? agentName}`,
-      `- model: ${modelText}`,
+      modelLine,
       `- directory: ${created.location?.directory ?? targetDirectory}`,
       `- 初始消息: ${promptStatus}`,
     ].join("\n");
@@ -431,6 +553,161 @@ function makeHandlers(ctx, { config, store, state, watch }) {
       `会话 ${title} (${id})：${interruptedText}`,
       `当前状态: ${derived.state}（outcome: ${derived.outcome ?? "-"}）`,
     ].join("\n");
+  }
+
+  /* supervisor_delete_session */
+  async function deleteSession(input, context) {
+    const id = requiredString(input.session_id, "session_id");
+    if (id === context.sessionID) {
+      throw new Error("不能删除 supervisor 自身会话");
+    }
+    const dryRun = input.dry_run === true;
+
+    // 确认目标存在并取信息
+    let info;
+    try {
+      const res = await ctx.session.get({ sessionID: id });
+      info = res?.data ?? res;
+    } catch (err) {
+      throw new Error(
+        `目标会话不存在或无法读取：${id}（${err instanceof Error ? err.message : String(err)}）`,
+      );
+    }
+    if (
+      !info ||
+      typeof info !== "object" ||
+      Object.keys(info).length === 0 ||
+      ((info.id || info.sessionID) && (info.id || info.sessionID) !== id)
+    ) {
+      throw new Error(`目标会话不存在：${id}`);
+    }
+
+    // 级联删除的后代（优先 state.getDescendants，缺失时用 session.list 兜底）
+    let descendants = [];
+    if (typeof state.getDescendants === "function") {
+      try {
+        descendants = await state.getDescendants(id, { rootInfo: info });
+      } catch (err) {
+        logError(ctx, `读取待删除会话的子会话失败 ${id}:`, err);
+        descendants = [];
+      }
+    } else if (typeof ctx.session.list === "function") {
+      try {
+        const raw = await ctx.session.list({ parentID: id, limit: 100 });
+        descendants = normalizeSessionList(raw)
+          .filter((s) => s && (s.id || s.sessionID))
+          .map((s) => ({
+            id: s.id || s.sessionID,
+            title: s.title || "",
+            agent: s.agent ?? null,
+            state: state.deriveState?.(s.id || s.sessionID, s)?.state || "unknown",
+            depth: 1,
+          }));
+      } catch (err) {
+        logError(ctx, `列出待删除会话的子会话失败 ${id}:`, err);
+        descendants = [];
+      }
+    }
+    descendants = (Array.isArray(descendants) ? descendants : []).filter((d) => d && d.id);
+    const descendantIds = descendants.map((d) => d.id);
+    const allIds = [id, ...descendantIds];
+    const targetModel = normalizeModelRef(info.model);
+
+    const lines = [
+      "目标会话：",
+      `- 标题: ${info.title || "(无标题)"}`,
+      `- ID: ${id}`,
+      `- agent: ${info.agent ?? "未知"}`,
+      `- 模型 ID: ${targetModel ? formatModel(targetModel) : "未知"}`,
+      `- 目录: ${info.location?.directory ?? "未知"}`,
+    ];
+    if (info.agent === "supervisor" || state.isSupervisorSession?.(id)) {
+      lines.push("- 警告：目标是 supervisor 会话；只有用户明确要求时才应删除");
+    }
+    lines.push(`级联删除的子会话（共 ${descendants.length} 个）：`);
+    if (descendants.length === 0) {
+      lines.push("（无子会话）");
+    } else {
+      for (const d of descendants) {
+        lines.push(
+          `- [${d.state || "unknown"}] ${d.title || "(无标题)"} (${d.id}) agent=${d.agent ?? "-"}`,
+        );
+      }
+    }
+    lines.push("注意：删除会话会级联删除所有子会话且不可恢复。");
+
+    if (dryRun) {
+      return [`【dry_run 预览】未执行删除。`, ...lines, "如需执行删除，请设置 dry_run=false 重新调用。"].join(
+        "\n",
+      );
+    }
+
+    if (typeof ctx.session.remove !== "function") {
+      throw new Error("宿主不支持 ctx.session.remove，无法删除会话");
+    }
+    try {
+      await ctx.session.remove({ sessionID: id });
+    } catch (err) {
+      throw new Error(`删除会话失败 ${id}：${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    // 清理本地状态缓存
+    try {
+      if (typeof state.forgetSessions === "function") {
+        state.forgetSessions(allIds);
+      } else if (typeof state.forgetSession === "function") {
+        for (const x of allIds) state.forgetSession(x);
+      }
+    } catch (err) {
+      logError(ctx, "清理本地会话缓存失败:", err);
+    }
+    // 尽力清理本 supervisor 的相关 watch 规则（失败不影响删除结果）
+    try {
+      if (store && typeof store.removeWatchRules === "function") {
+        await store.removeWatchRules(context.sessionID, allIds);
+        if (watch && typeof watch.syncTimers === "function") watch.syncTimers(ctx);
+      }
+    } catch (err) {
+      logError(ctx, "清理 watch 规则失败（不影响删除结果）:", err);
+    }
+
+    // 删除后核对：目标与已列出的子会话逐个 get，抛错/返回空视为已不存在
+    async function isGone(sessionID) {
+      try {
+        const res = await ctx.session.get({ sessionID });
+        const got = res?.data ?? res;
+        if (!got) return true;
+        if (typeof got === "object" && Object.keys(got).length === 0) return true;
+        return false;
+      } catch {
+        return true;
+      }
+    }
+    const targetGone = await isGone(id);
+    const stillReadableChildren = [];
+    for (const child of descendants) {
+      if (!(await isGone(child.id))) stillReadableChildren.push(child.id);
+    }
+    const goneChildren = descendants.length - stillReadableChildren.length;
+
+    const resultLines = [
+      ...lines,
+      "删除结果：成功（已调用 ctx.session.remove）",
+      targetGone ? "目标会话：已不存在" : "目标会话：仍可读取（需检查）",
+    ];
+    if (descendants.length === 0) {
+      resultLines.push("子会话核对：无子会话（0/0）");
+    } else if (stillReadableChildren.length === 0) {
+      resultLines.push(`子会话全部已不存在 ${goneChildren}/${descendants.length}`);
+    } else {
+      resultLines.push(
+        `子会话核对：已不存在 ${goneChildren}/${descendants.length}；仍可读取（需检查）：${stillReadableChildren.join(
+          ", ",
+        )}`,
+      );
+    }
+    resultLines.push("提示：删除不可恢复。");
+    return resultLines.join("\n");
   }
 
   /* 7. supervisor_set_subagent_model */
@@ -574,6 +851,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
 
   return {
     supervisor_list_sessions: listSessions,
+    supervisor_list_models: listModels,
     supervisor_get_session_status: getSessionStatus,
     supervisor_get_session_details: getSessionDetails,
     supervisor_read_messages: readMessages,
@@ -581,6 +859,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     supervisor_create_session: createSession,
     supervisor_interrupt_session: interruptSession,
     supervisor_set_subagent_model: setSubagentModel,
+    supervisor_delete_session: deleteSession,
     supervisor_watch: watchTool,
   };
 }
@@ -607,6 +886,21 @@ function buildToolDefinitions() {
       },
     },
     {
+      name: "supervisor_list_models",
+      description:
+        "列出可用模型及其变体，用于在 supervisor_create_session(model=...) 或 supervisor_set_subagent_model 前获取准确的 `provider/model` 或 `provider/model#variant` 写法。支持 directory（默认当前目录）、provider（按 providerID 精确/不区分大小写过滤）、filter（对 provider/model 与名称做不区分大小写子串过滤）、include_variants（默认 true）、include_disabled（默认 false，隐藏的禁用模型会在末尾注明数量）。",
+      input: {
+        type: "object",
+        properties: {
+          directory: { type: "string", description: "模型列表所在目录（默认 ctx.location.directory）" },
+          provider: { type: "string", description: "按 providerID 过滤（精确、不区分大小写）" },
+          filter: { type: "string", description: "对 provider/model 与名称做不区分大小写子串过滤" },
+          include_variants: { type: "boolean", description: "是否显示变体（默认 true）" },
+          include_disabled: { type: "boolean", description: "是否包含禁用模型（默认 false）" },
+        },
+      },
+    },
+    {
       name: "supervisor_get_session_status",
       description:
         "查询一个或多个会话的当前状态快照：状态（running/idle/interrupted/failed/permission-waiting/unknown）、outcome、settled（输出就绪候选信号）、权限等待、活跃子会话、最近活动时间，以及默认返回最后 assistant 输出摘要（约 500 字符，全文用 supervisor_read_messages）。若目标仍在运行且需要等待结果，推荐调用 supervisor_watch(events=[\"settled\",\"failed\"]) 并结束回合等待通知，不必反复查询。",
@@ -627,7 +921,7 @@ function buildToolDefinitions() {
     {
       name: "supervisor_get_session_details",
       description:
-        "返回单个会话的详细信息：状态/outcome/settled、agent、模型与模型上下文限制、会话累计 tokens（input/output/reasoning/cache_read/cache_write/total）与 cost、缓存命中率、最近一次模型调用 tokens/cost、基于最近一次调用的上下文占用估算、子会话数量等；数据不可用时标注未知。需要深入用量分析（而非只查状态）时使用；聊天内容仍用 supervisor_read_messages。",
+        "返回单个会话的详细信息：状态/outcome/settled、agent、模型 ID 与模型上下文限制（模型名仅附加信息，另标注模型 ID 来源）、会话累计 tokens（input/output/reasoning/cache_read/cache_write/total）与 cost、缓存命中率、最近一次模型调用 tokens/cost、基于最近一次调用的上下文占用估算、子会话数量等；数据不可用时标注未知。需要深入用量分析（而非只查状态）时使用；聊天内容仍用 supervisor_read_messages。",
       input: {
         type: "object",
         properties: {
@@ -669,7 +963,7 @@ function buildToolDefinitions() {
     {
       name: "supervisor_create_session",
       description:
-        "在指定目录新建一个顶层托管会话（默认 agent 来自配置，初始为 orchestrator；不指定 model 时继承该 agent 的默认模型）。可同时提供 prompt，创建后用来源信封发送初始消息。返回新会话的 id/title/agent/model/directory。如需等待新会话完成，推荐用 supervisor_watch 观察并在通知后再汇总。",
+        "在指定目录新建一个顶层托管会话（默认 agent 来自配置，初始为 orchestrator；不指定 model 时继承该 agent 的默认模型，可能解析为 agent 默认或全局默认模型）。指定 model 前可先用 supervisor_list_models 查准确的 provider/model#variant。可同时提供 prompt，创建后用来源信封发送初始消息。返回新会话的 id/title/agent/模型 ID（含来源）/directory。如需等待新会话完成，推荐用 supervisor_watch 观察并在通知后再汇总。",
       input: {
         type: "object",
         properties: {
@@ -702,6 +996,18 @@ function buildToolDefinitions() {
           session_id: { type: "string", description: "托管会话 ID（必填）" },
           subagent: { type: "string", description: "子代理 agent id/别名，如 oracle（必填）" },
           model: { description: "模型字符串 provider/model 或 provider/model#variant；null 表示清除策略（必填）" },
+        },
+      },
+    },
+    {
+      name: "supervisor_delete_session",
+      description:
+        "删除一个会话。仅当用户明确要求删除某个具体会话时才可调用；不得自行清理/删除会话，不得以整理或节省空间等理由删除。会级联删除该会话的所有子会话且不可恢复；不能删除 supervisor 自身会话。可先用 dry_run=true 预览目标与将被级联删除的子会话；执行后会核对目标与子会话是否已不存在，并提示删除不可恢复。",
+      input: {
+        type: "object",
+        properties: {
+          session_id: { type: "string", description: "要删除的会话 ID（必填）" },
+          dry_run: { type: "boolean", description: "true 时只返回预览，不执行删除" },
         },
       },
     },

@@ -1,6 +1,6 @@
 # opencode-simple-supervisor
 
-Lightweight supervisor plugin for [OpenCode](https://opencode.ai) V2. It adds a coordination-only `supervisor` agent plus nine `supervisor_*` tools for managing multiple top-level sessions.
+Lightweight supervisor plugin for [OpenCode](https://opencode.ai) V2. It adds a coordination-only `supervisor` agent plus eleven `supervisor_*` tools for managing multiple top-level sessions.
 
 一个轻量的 OpenCode V2 监督插件：通过一个只做协调的 `supervisor` agent 管理多个顶层会话——分派任务、查看进度与用量、按需开启 watch、设置子代理模型策略。
 
@@ -12,7 +12,9 @@ Lightweight supervisor plugin for [OpenCode](https://opencode.ai) V2. It adds a 
 
 - **协调者，不干活**：`supervisor` 只负责分派、查看、汇总；被禁止写文件、编辑、运行命令、调用 `subagent`。仅开放只读文件工具 `read` / `glob` / `grep` 用于了解项目与核验结果。
 - **会话管理**：列出/查找会话、读取状态与输出、发送带来源信封的消息、新建/中断会话。
-- **会话详情与用量**：状态、`settled`（输出就绪候选）、模型上下文限制、累计 tokens / cost、缓存命中率、最近一次调用用量与上下文占用估算。
+- **会话详情与用量**：状态、`settled`（输出就绪候选）、模型 ID 与上下文限制（模型名仅附加信息）、累计 tokens / cost、缓存命中率、最近一次调用用量与上下文占用估算。
+- **模型列表与解析兜底**：`supervisor_list_models` 查询准确 `provider/model#variant`；会话无 `model` 时按“会话信息 → 最新 assistant 消息 → agent 默认模型 → 全局默认模型”解析并标注来源。
+- **谨慎删除会话**：`supervisor_delete_session` 仅在用户明确要求删除某个具体会话时使用；会级联删除子会话且不可恢复，支持 `dry_run` 预览与删除后核对，不能删除 supervisor 自身会话。
 - **子代理模型策略**：为某个会话的某个子代理（如 `oracle`）固定模型；新子代理从创建时生效，旧模型子会话会被拒绝复用并给出原因与正确做法，不会中途切换模型。
 - **按需 watch**：默认关闭；可选事件通知（`settled` / `failed` / `interrupted` / `permission-waiting`）与周期反馈；多 location 只通知一次。
 - **提示词可扩展**：`supervisor_append.md` 追加自定义规则，**下一次模型请求生效、不唤醒会话**。
@@ -107,23 +109,45 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 
 ## 工具
 
+共 11 个 `supervisor_*` 工具：
+
 | 工具 | 参数 | 说明 |
 |---|---|---|
 | `supervisor_list_sessions` | `directory?`, `project?`, `filter?`, `include_children?`, `limit?` | 列出会话；**自动忽略所有 `agent === "supervisor"` 的会话**并在输出注明忽略数量。默认当前目录顶层会话；`limit` 默认 20，最大 100 |
-| `supervisor_get_session_status` | `session_id?`, `session_ids?`, `include_descendants?`, `include_output?` | 查询一个或多个会话快照：状态、`settled`、权限等待、活跃子会话、最后输出摘要（约 500 字符） |
-| `supervisor_get_session_details` | `session_id` | 单个会话详细信息：模型与上下文限制、累计 tokens/cost、缓存命中率、最近一次调用用量、上下文占用估算、子会话数量 |
+| `supervisor_list_models` | `directory?`, `provider?`, `filter?`, `include_variants?`, `include_disabled?` | 列出可用模型与变体（`provider/model` 或 `provider/model#variant`），用于在 `supervisor_create_session(model=...)` / `supervisor_set_subagent_model` 前获取准确模型 ID；默认隐藏禁用模型并在末尾注明数量 |
+| `supervisor_get_session_status` | `session_id?`, `session_ids?`, `include_descendants?`, `include_output?` | 查询一个或多个会话快照：状态、`settled`、权限等待、活跃子会话、最后输出摘要（约 500 字符）；模型行显示 `模型 ID` |
+| `supervisor_get_session_details` | `session_id` | 单个会话详细信息：模型 ID（含来源）与上下文限制、模型名（附加信息）、累计 tokens/cost、缓存命中率、最近一次调用用量、上下文占用估算、子会话数量 |
 | `supervisor_read_messages` | `session_id`, `limit?`, `last_assistant_only?` | 读取最近消息（默认 10，最大 50）或最后一条 assistant 文本全文（最长 12000 字符） |
 | `supervisor_send_message` | `session_id?`, `session_ids?`, `message`, `interrupt?` | 以 `[SUPERVISOR MESSAGE]` 来源信封向目标会话发消息（`delivery: "queue"`）；立即返回，不等待执行；不能发给 supervisor 自身 |
-| `supervisor_create_session` | `title?`, `prompt?`, `agent?`, `model?`, `directory?` | 新建顶层会话；`agent` 默认配置的 `default_agent`（初始 `orchestrator`）；不传 `model` 时继承 agent 默认模型 |
+| `supervisor_create_session` | `title?`, `prompt?`, `agent?`, `model?`, `directory?` | 新建顶层会话；`agent` 默认配置的 `default_agent`（初始 `orchestrator`）；不传 `model` 时继承/解析默认模型；返回 `模型 ID`、来源与目录；指定 model 前可用 `supervisor_list_models` 查准确 ID |
 | `supervisor_interrupt_session` | `session_id` | 中断指定会话的当前执行；不能中断 supervisor 自身 |
 | `supervisor_set_subagent_model` | `session_id`, `subagent`, `model` | 设置/清除 `(会话, 子代理) -> model` 策略；`model: null` 清除 |
+| `supervisor_delete_session` | `session_id`, `dry_run?` | **仅当用户明确要求删除某个具体会话时才可调用**；不得自行清理/删除会话；会级联删除所有子会话且不可恢复；不能删除 supervisor 自身会话；`dry_run=true` 只预览；删除后核对目标与子会话是否已不存在 |
 | `supervisor_watch` | `session_ids`, `enabled`, `events?`, `interval_minutes?` | 按需开启/关闭观察。`events` 可选 `settled` / `failed` / `interrupted` / `permission-waiting`；`interval_minutes > 0` 开启周期反馈 |
 
 三个查看工具的定位：
 
 - `supervisor_list_sessions`：快速浏览/查找会话（标题、ID、状态、agent、model、目录）。
-- `supervisor_get_session_status`：某个/多个会话的当前状态快照（状态、`settled`、权限等待、子会话、最后输出摘要）。
-- `supervisor_get_session_details`：单个会话的用量与元数据（模型上下文限制、tokens、成本、缓存命中、最近一次调用、上下文占用）。
+- `supervisor_get_session_status`：某个/多个会话的当前状态快照（状态、`settled`、权限等待、子会话、最后输出摘要、模型 ID）。
+- `supervisor_get_session_details`：单个会话的用量与元数据（模型 ID 与来源、上下文限制、tokens、成本、缓存命中、最近一次调用、上下文占用）。
+
+### 模型 ID 与解析兜底
+
+- 模型 ID 统一写法 `provider/model` 或 `provider/model#variant`（模型 `id` 自身可包含 `/`，如 `magpie/opencode-go/deepseek-v4.1-flash`）；模型名只作附加信息。
+- 状态/详情输出使用 `模型 ID: ...`；缺失时显示 `未知`（不再使用含糊的“未指定”）。
+- 会话 `model` 缺失时按优先级解析并记录来源（`modelSource`）：
+  1. 会话信息 `info.model` → `session`
+  2. 最新一条带 `model` 的 assistant 消息 → `latest_message`
+  3. `ctx.agent.list()` 中该会话 agent 的默认 `model` → `agent_default`
+  4. `ctx.model.default` 全局默认 → `global_default`
+- 所有兜底调用都有 try/catch（失败记录日志且不让工具失败）；`ctx.model.list` 先按会话目录查询，抛错或返回空时回退无参全局查询。
+- `supervisor_create_session` 创建后会回读会话信息；仍无 `model` 且未显式指定时用上述 agent 默认 → 全局默认解析并写入缓存；显式指定但创建结果未回读到时标注来源 `requested`；完全无法解析时显示 `未知` 并提示用 `supervisor_list_models` 查询。
+
+### 删除会话安全约束
+
+- 只有用户明确要求删除某个具体会话时才允许调用 `supervisor_delete_session`；不得以清理、整理、节省空间等理由自行删除会话；永远不删除 supervisor 自身会话。
+- 删除会级联删除所有子会话（`ctx.session.remove` 语义）且不可恢复；`dry_run=true` 只展示目标信息与级联子会话列表。
+- 执行后会清理本地状态缓存（`forgetSessions`）并尽力清理当前 supervisor 的对应 watch 规则；随后逐个核对目标与已列出的子会话，输出“已不存在”或“仍可读取（需检查）”。
 
 ### 状态与 `settled`
 
@@ -236,14 +260,14 @@ npm run build
 node --check dist/opencode-simple-supervisor.js
 ```
 
-- 单元测试：104 项通过。
+- 单元测试：118 项通过。
 - 构建需要 `bun`（`bun build`）。
 - 源码结构：
 
 ```text
 src/index.js    插件入口（id: opencode-simple-supervisor）
 src/agent.js    supervisor agent 注册、提示词模板、append 加载与热更新
-src/tools.js    9 个 supervisor_* 工具与工具可见性 hook
+src/tools.js    11 个 supervisor_* 工具与工具可见性 hook
 src/state.js    事件订阅、状态缓存、settled、会话详情、固定标题
 src/policy.js   子代理模型策略与 execute.before 拦截
 src/watch.js    watch 事件通知、去重与周期 timer

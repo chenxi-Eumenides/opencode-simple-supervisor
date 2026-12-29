@@ -865,3 +865,116 @@ test("watch manager 收到事件与 settled 触发调用", async () => {
   // failed 不应触发 settled 检查
   assert.equal(seen.filter((s) => s === "settled:ses_parent").length, 1);
 });
+
+test("forgetSession / forgetSessions 清理运行态、权限、job/shell、缓存与父子引用", async () => {
+  const ctx = createFakeCtx({
+    sessions: {
+      ses_parent: baseParent(),
+      ses_child: { ...baseParent({ id: "ses_child" }), parentID: "ses_parent" },
+    },
+  });
+  const state = createStateTracker(ctx);
+
+  await state.handleEvent({
+    type: "session.created",
+    data: { sessionID: "ses_parent", title: "父", agent: "orchestrator" },
+  });
+  await state.handleEvent({
+    type: "session.created",
+    data: { sessionID: "ses_child", parentID: "ses_parent", title: "子", agent: "oracle" },
+  });
+  await state.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_parent" } });
+  await state.handleEvent({
+    type: "permission.asked",
+    data: { sessionID: "ses_parent", id: "perm_1", action: "bash" },
+  });
+  await state.handleEvent({
+    type: "experimental.job.updated",
+    data: { info: { id: "job_1", sessionID: "ses_parent", status: "running", kind: "shell" } },
+  });
+  await state.handleEvent({
+    type: "session.shell.started",
+    data: { sessionID: "ses_parent", shell: { id: "sh_1" } },
+  });
+  await state.handleEvent({
+    type: "session.created",
+    data: { sessionID: "ses_sup", title: "demo supervisor", agent: "supervisor" },
+  });
+  let internals = state.getInternals();
+  assert.equal(internals.running.has("ses_parent"), true);
+  assert.equal(internals.pendingPermissions.size, 1);
+  assert.equal(internals.jobs.size, 1);
+  assert.equal(internals.shells.size, 1);
+  assert.equal(internals.sessions.has("ses_child"), true);
+  assert.equal(internals.supervisorIds.has("ses_sup"), true);
+
+  state.forgetSessions(["ses_parent", "ses_child", "ses_sup"]);
+  internals = state.getInternals();
+  assert.equal(internals.running.size, 0);
+  assert.equal(internals.pendingPermissions.size, 0);
+  assert.equal(internals.outcomes.size, 0);
+  assert.equal(internals.jobs.size, 0);
+  assert.equal(internals.shells.size, 0);
+  assert.equal(internals.sessions.size, 0);
+  assert.equal(internals.children.size, 0);
+  assert.equal(internals.supervisorIds.size, 0);
+  assert.equal(state.hasPendingPermissions("ses_parent"), false);
+  assert.equal(state.isSupervisorSession("ses_sup"), false);
+
+  // forgetSession 单个也生效
+  state.cacheSession(baseParent({ id: "ses_one" }));
+  assert.ok(state.peekSession("ses_one"));
+  state.forgetSession("ses_one");
+  assert.equal(state.peekSession("ses_one"), null);
+});
+
+test("resolveDefaultModelForAgent：agent 默认优先，其次全局默认，容错缺失", async () => {
+  const ctx = createFakeCtx();
+  ctx.agent = {
+    async list() {
+      return {
+        data: [
+          { id: "orchestrator", name: "Orchestrator", model: { providerID: "p", id: "agent-m", variant: "high" } },
+          { id: "other", name: "Other", model: null },
+        ],
+      };
+    },
+  };
+  ctx.model = {
+    async default() {
+      return { data: { providerID: "g", id: "global-m" } };
+    },
+  };
+  const state = createStateTracker(ctx);
+  assert.deepEqual(await state.resolveDefaultModelForAgent("orchestrator", "/tmp/demo"), {
+    model: { providerID: "p", id: "agent-m", variant: "high" },
+    source: "agent_default",
+  });
+  assert.deepEqual(await state.resolveDefaultModelForAgent("other", "/tmp/demo"), {
+    model: { providerID: "g", id: "global-m" },
+    source: "global_default",
+  });
+
+  // agent.list / model.default 报错 -> 返回 null，不抛出
+  const badCtx = createFakeCtx();
+  badCtx.agent = {
+    async list() {
+      throw new Error("agent list failed");
+    },
+  };
+  badCtx.model = {
+    async default() {
+      throw new Error("default failed");
+    },
+  };
+  const badState = createStateTracker(badCtx);
+  const originalError = console.error;
+  console.error = () => {};
+  let badResult;
+  try {
+    badResult = await badState.resolveDefaultModelForAgent("orchestrator", "/tmp/demo");
+  } finally {
+    console.error = originalError;
+  }
+  assert.deepEqual(badResult, { model: null, source: null });
+});

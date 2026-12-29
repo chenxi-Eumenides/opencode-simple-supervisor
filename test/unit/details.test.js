@@ -5,6 +5,7 @@ import {
   findLatestAssistantUsage,
   findModelInfo,
   formatSessionDetails,
+  formatStatusDetails,
 } from "../../src/format.js";
 import { createStateTracker } from "../../src/state.js";
 
@@ -98,6 +99,7 @@ test("formatSessionDetails 输出关键用量字段并容忍缺失数据", () =>
     directory: "/tmp/demo",
     parentID: null,
     model: { providerID: "p", id: "m", variant: "high" },
+    modelSource: "session",
     modelName: "Model M",
     modelLimit: { context: 85000, input: 90000, output: 4096 },
     cumulativeTokens: summarizeTokenUsage(SESSION_TOKENS),
@@ -124,7 +126,7 @@ test("formatSessionDetails 输出关键用量字段并容忍缺失数据", () =>
     "【托管A】 (ses_a)",
     "状态: idle | outcome: succeeded | settled: true",
     "agent: orchestrator | directory: /tmp/demo | 父会话: （无）",
-    "模型: p/m#high | 模型名: Model M | 上下文限制: context=85000 | input=90000 | output=4096",
+    "模型 ID: p/m#high | 模型名: Model M | 上下文限制: context=85000 | input=90000 | output=4096 | 来源: session",
     "会话累计: input=1000 | output=200 | reasoning=50 | cache_read=300 | cache_write=50 | total=1600",
     "累计成本: $0.0123",
     "缓存命中率: 22.2%",
@@ -158,7 +160,8 @@ test("formatSessionDetails 输出关键用量字段并容忍缺失数据", () =>
     permissionWaiting: true,
     pendingPermissionCount: 2,
   });
-  assert.ok(sparse.includes("模型: 未知"), sparse);
+  assert.ok(sparse.includes("模型 ID: 未知"), sparse);
+  assert.ok(!sparse.includes("（未指定）"), sparse);
   assert.ok(sparse.includes("会话累计: 未知"), sparse);
   assert.ok(sparse.includes("累计成本: 未知"), sparse);
   assert.ok(sparse.includes("缓存命中率: 未知"), sparse);
@@ -173,10 +176,14 @@ function createDetailsCtx({
   modelList,
   modelListError = null,
   contextError = null,
+  agents = null,
+  agentListError = null,
+  modelDefault = null,
+  modelDefaultError = null,
 } = {}) {
-  const calls = { modelList: [] };
+  const calls = { modelList: [], agentList: [], modelDefault: [] };
   const sessionMap = new Map([["ses_a", info]]);
-  return {
+  const ctx = {
     calls,
     location: { directory: "/tmp/demo" },
     session: {
@@ -199,8 +206,23 @@ function createDetailsCtx({
         if (modelListError) throw modelListError;
         return modelList;
       },
+      async default(input) {
+        calls.modelDefault.push(input);
+        if (modelDefaultError) throw modelDefaultError;
+        return modelDefault;
+      },
     },
   };
+  if (agents !== null) {
+    ctx.agent = {
+      async list() {
+        calls.agentList.push(true);
+        if (agentListError) throw agentListError;
+        return { data: agents };
+      },
+    };
+  }
+  return ctx;
 }
 
 test("state.getSessionDetails 组合状态、累计 tokens、最新调用与模型限制", async () => {
@@ -270,6 +292,7 @@ test("state.getSessionDetails 组合状态、累计 tokens、最新调用与模�
   assert.equal(details.contextLimit, 85000);
   assert.ok(Math.abs(details.contextUsagePercent - 1.0) < 1e-9);
   assert.equal(details.modelName, "Model M");
+  assert.equal(details.modelSource, "session");
   assert.deepEqual(ctx.calls.modelList[0], { location: { directory: "/tmp/demo" } });
 
   const text = formatSessionDetails(details);
@@ -329,5 +352,141 @@ test("state.getSessionDetails 对缺失 model.list / context / tokens 容错", a
 
   assert.equal(limitDetails.modelLimit, null);
   assert.equal(limitDetails.latestInputContext, null);
-  assert.ok(formatSessionDetails(details).includes("模型: p/missing | 模型名: 未知 | 上下文限制: 未知"));
+  const missingText = formatSessionDetails(details);
+  assert.ok(missingText.includes("模型 ID: p/missing"), missingText);
+  assert.ok(missingText.includes("模型名: 未知"), missingText);
+  assert.ok(missingText.includes("上下文限制: 未知"), missingText);
+});
+
+test("state.getSessionDetails 模型解析兜底：latest_message > agent_default > global_default（含 modelSource）", async () => {
+  const modelList = {
+    data: [
+      { id: "mod", modelID: "mod", providerID: "prov", name: "Latest Model", limit: { context: 5000 } },
+      { id: "agent-m", modelID: "agent-m", providerID: "p", name: "Agent Model", limit: { context: 6000 } },
+      { id: "global-m", modelID: "global-m", providerID: "g", name: "Global Model", limit: { context: 7000 } },
+    ],
+  };
+
+  // 1) info.model 缺失 -> 用最新 assistant 消息（不要求带 tokens）
+  const infoNoModel = {
+    id: "ses_a",
+    title: "无模型会话",
+    agent: "orchestrator",
+    location: { directory: "/tmp/demo" },
+    outcome: "succeeded",
+    time: { created: 1, updated: 2 },
+  };
+  const latestMsg = [
+    { type: "user", text: "hi" },
+    {
+      type: "assistant",
+      model: { provider: "prov", modelID: "mod", variant: "high" },
+      content: [{ type: "text", text: "ok" }],
+      time: { created: 10 },
+    },
+  ];
+  const ctxLatest = createDetailsCtx({
+    info: { ...infoNoModel },
+    messages: latestMsg,
+    modelList,
+    agents: [],
+    modelDefault: { data: { providerID: "g", id: "global-m" } },
+  });
+  const latestDetails = await createStateTracker(ctxLatest).getSessionDetails("ses_a");
+  assert.deepEqual(latestDetails.model, { providerID: "prov", id: "mod", variant: "high" });
+  assert.equal(latestDetails.modelSource, "latest_message");
+  assert.equal(latestDetails.modelName, "Latest Model");
+  assert.equal(latestDetails.contextLimit, 5000);
+  const latestText = formatSessionDetails(latestDetails);
+  assert.ok(latestText.includes("模型 ID: prov/mod#high"), latestText);
+  assert.ok(latestText.includes("来源: latest_message"), latestText);
+
+  // 2) 无 session model、无消息 model -> agent 默认模型
+  const ctxAgent = createDetailsCtx({
+    info: { ...infoNoModel },
+    messages: [],
+    modelList,
+    agents: [{ id: "orchestrator", name: "Orchestrator", model: { providerID: "p", id: "agent-m", variant: "low" } }],
+    modelDefault: { data: { providerID: "g", id: "global-m" } },
+  });
+  const agentDetails = await createStateTracker(ctxAgent).getSessionDetails("ses_a");
+  assert.deepEqual(agentDetails.model, { providerID: "p", id: "agent-m", variant: "low" });
+  assert.equal(agentDetails.modelSource, "agent_default");
+  assert.equal(agentDetails.modelName, "Agent Model");
+  assert.ok(formatSessionDetails(agentDetails).includes("来源: agent_default"));
+
+  // 3) agent 也没有默认模型 -> 全局默认模型
+  const ctxGlobal = createDetailsCtx({
+    info: { ...infoNoModel },
+    messages: [],
+    modelList,
+    agents: [{ id: "orchestrator", name: "Orchestrator", model: null }],
+    modelDefault: { data: { providerID: "g", id: "global-m" } },
+  });
+  const globalDetails = await createStateTracker(ctxGlobal).getSessionDetails("ses_a");
+  assert.deepEqual(globalDetails.model, { providerID: "g", id: "global-m" });
+  assert.equal(globalDetails.modelSource, "global_default");
+  assert.equal(globalDetails.modelName, "Global Model");
+
+  // 4) 全部缺失 -> model null, source null
+  const ctxNone = createDetailsCtx({ info: { ...infoNoModel }, messages: [] });
+  const noneDetails = await createStateTracker(ctxNone).getSessionDetails("ses_a");
+  assert.equal(noneDetails.model, null);
+  assert.equal(noneDetails.modelSource, null);
+  assert.ok(formatSessionDetails(noneDetails).includes("模型 ID: 未知"));
+});
+
+test("getStatusDetails 模型解析：优先 session，其次（已读消息时）latest_message；includeOutput=false 时不读消息而回退 agent_default", async () => {
+  const modelList = {
+    data: [
+      { id: "msg-m", modelID: "msg-m", providerID: "p", name: "Msg Model" },
+      { id: "agent-m", modelID: "agent-m", providerID: "p", name: "Agent Model" },
+    ],
+  };
+  const baseInfo = {
+    id: "ses_a",
+    title: "状态会话",
+    agent: "orchestrator",
+    location: { directory: "/tmp/demo" },
+    outcome: "succeeded",
+    time: { created: 1, updated: 2 },
+  };
+  const messages = [
+    {
+      type: "assistant",
+      model: { providerID: "p", modelID: "msg-m" },
+      content: [{ type: "text", text: "done" }],
+    },
+  ];
+  const ctx = createDetailsCtx({
+    info: { ...baseInfo },
+    messages,
+    modelList,
+    agents: [{ id: "orchestrator", model: { providerID: "p", id: "agent-m" } }],
+  });
+  const state = createStateTracker(ctx);
+
+  const withOutput = await state.getStatusDetails("ses_a", { includeOutput: true });
+  assert.deepEqual(withOutput.model, { providerID: "p", id: "msg-m" });
+  assert.equal(withOutput.modelSource, "latest_message");
+  assert.equal(withOutput.modelName, "Msg Model");
+  const withOutputText = formatStatusDetails(withOutput);
+  assert.ok(withOutputText.includes("模型 ID: p/msg-m（Msg Model）"), withOutputText);
+
+  // includeOutput=false：不读 context，用 agent 默认模型兜底
+  const withoutOutput = await state.getStatusDetails("ses_a", { includeOutput: false });
+  assert.deepEqual(withoutOutput.model, { providerID: "p", id: "agent-m" });
+  assert.equal(withoutOutput.modelSource, "agent_default");
+
+  // info.model 存在时优先 session
+  const infoWithModel = { ...baseInfo, model: { providerID: "p", id: "session-m" } };
+  const ctxSession = createDetailsCtx({
+    info: infoWithModel,
+    messages,
+    modelList,
+    agents: [{ id: "orchestrator", model: { providerID: "p", id: "agent-m" } }],
+  });
+  const sessionDetails = await createStateTracker(ctxSession).getStatusDetails("ses_a");
+  assert.deepEqual(sessionDetails.model, { providerID: "p", id: "session-m" });
+  assert.equal(sessionDetails.modelSource, "session");
 });

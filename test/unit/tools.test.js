@@ -7,9 +7,38 @@ import {
   SUPERVISOR_READONLY_TOOLS,
 } from "../../src/tools.js";
 
-function createHarness({ sessions = [], detailsById = {}, statusDetails, sessionDetailsById = {} } = {}) {
+function createHarness({
+  sessions = [],
+  detailsById = {},
+  statusDetails,
+  sessionDetailsById = {},
+  modelListResult,
+  modelListImpl = null,
+  modelDefaultResult = null,
+  agents = [],
+  defaultModelResult = null,
+  removeError = null,
+  hasModelApi = true,
+  hasRemove = true,
+  removeNoop = false,
+  createPersistModel = true,
+} = {}) {
   const tools = {};
-  const calls = { prompt: [], synthetic: [], list: [], watchRules: [] };
+  const calls = {
+    prompt: [],
+    synthetic: [],
+    list: [],
+    watchRules: [],
+    removedWatches: [],
+    remove: [],
+    modelList: [],
+    modelDefault: [],
+    agentList: [],
+    forgetSessions: [],
+    cacheSessions: [],
+    syncTimers: 0,
+    create: [],
+  };
   const sessionMap = new Map(sessions.map((s) => [s.id, s]));
 
   const defaultDetails = (id) => {
@@ -74,17 +103,101 @@ function createHarness({ sessions = [], detailsById = {}, statusDetails, session
         return { interrupted: true };
       },
       async update() {},
+      async create(input) {
+        calls.create.push(input);
+        const id = `ses_created_${calls.create.length}`;
+        const created = {
+          id,
+          title: input.title,
+          agent: input.agent,
+          location: input.location,
+          model: createPersistModel ? input.model : undefined,
+        };
+        sessionMap.set(id, { ...created });
+        return created;
+      },
+    },
+    agent: {
+      async list() {
+        calls.agentList.push(true);
+        return { data: agents };
+      },
+    },
+    model: {
+      async list(input) {
+        calls.modelList.push(input);
+        if (modelListImpl) return modelListImpl(input);
+        if (modelListResult !== undefined) return modelListResult;
+        return { data: [] };
+      },
+      async default(input) {
+        calls.modelDefault.push(input);
+        return modelDefaultResult;
+      },
     },
   };
+  if (!hasRemove) delete ctx.session.remove;
+  if (!hasModelApi) delete ctx.model;
+
+  ctx.session.remove = async function removeSession(input) {
+    calls.remove.push(input);
+    if (removeError) throw removeError;
+    if (removeNoop) return;
+    const toDelete = new Set([input.sessionID]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const s of sessionMap.values()) {
+        if (s.parentID && toDelete.has(s.parentID) && !toDelete.has(s.id)) {
+          toDelete.add(s.id);
+          changed = true;
+        }
+      }
+    }
+    for (const id of toDelete) sessionMap.delete(id);
+    sessions = sessions.filter((s) => !toDelete.has(s.id));
+  };
+  if (!hasRemove) delete ctx.session.remove;
 
   const state = {
-    cacheSession() {},
+    cacheSession(info) {
+      calls.cacheSessions.push(info);
+    },
     peekSession(id) {
       const s = sessionMap.get(id);
       return s ? { title: s.title } : null;
     },
     deriveState() {
       return { state: "idle", outcome: "succeeded" };
+    },
+    isSupervisorSession(id) {
+      return sessionMap.get(id)?.agent === "supervisor";
+    },
+    async getDescendants(id) {
+      const out = [];
+      const walk = (parentID, depth) => {
+        for (const s of sessionMap.values()) {
+          if (s.parentID === parentID) {
+            out.push({
+              id: s.id,
+              title: s.title || "",
+              agent: s.agent ?? null,
+              state: "idle",
+              depth,
+            });
+            walk(s.id, depth + 1);
+          }
+        }
+      };
+      walk(id, 1);
+      return out;
+    },
+    forgetSessions(ids) {
+      calls.forgetSessions.push(ids);
+    },
+    async resolveDefaultModelForAgent(agentName, directory) {
+      if (defaultModelResult) return defaultModelResult;
+      return { model: null, source: null };
     },
     async getSessionInfo(id) {
       return sessionMap.get(id) || { id, title: id };
@@ -102,6 +215,7 @@ function createHarness({ sessions = [], detailsById = {}, statusDetails, session
         ...base,
         parentID: null,
         model: base.model || { providerID: "p", id: "m" },
+        modelSource: "session",
         modelName: "Test Model",
         modelLimit: { context: 100000, input: null, output: 4096 },
         cumulativeTokens: {
@@ -151,7 +265,8 @@ function createHarness({ sessions = [], detailsById = {}, statusDetails, session
       calls.watchRules.push(...rules);
       return rules;
     },
-    async removeWatchRules() {
+    async removeWatchRules(sup, targets) {
+      calls.removedWatches.push({ sup, targets });
       return [];
     },
     listWatchesForSupervisor() {
@@ -160,7 +275,9 @@ function createHarness({ sessions = [], detailsById = {}, statusDetails, session
   };
 
   const watch = {
-    syncTimers() {},
+    syncTimers() {
+      calls.syncTimers += 1;
+    },
     clearFlagsForSupervisor() {},
   };
 
@@ -179,10 +296,10 @@ function createHarness({ sessions = [], detailsById = {}, statusDetails, session
 
 const supCtx = { agent: "supervisor", sessionID: "ses_sup" };
 
-test("注册 9 个工具且 description 包含相应用法提示", async () => {
+test("注册 11 个工具且 description 包含相应用法提示", async () => {
   const h = createHarness({ sessions: [{ id: "ses_a", agent: "orchestrator" }] });
   await h.register();
-  assert.equal(SUPERVISOR_TOOL_NAMES.length, 9);
+  assert.equal(SUPERVISOR_TOOL_NAMES.length, 11);
   assert.deepEqual(Object.keys(h.tools).sort(), [...SUPERVISOR_TOOL_NAMES].sort());
 
   const d = (name) => h.tools[name].description;
@@ -202,6 +319,19 @@ test("注册 9 个工具且 description 包含相应用法提示", async () => {
   assert.ok(d("supervisor_set_subagent_model").includes("拒绝"));
   assert.ok(d("supervisor_watch").includes("不会自动启用"));
   assert.ok(d("supervisor_watch").includes('events=["settled","failed"]'));
+
+  // 新工具 description 关键约束
+  const listModelsDesc = d("supervisor_list_models");
+  assert.ok(listModelsDesc.includes("provider/model#variant"));
+  assert.ok(listModelsDesc.includes("supervisor_create_session"));
+  assert.ok(listModelsDesc.includes("supervisor_set_subagent_model"));
+  const deleteDesc = d("supervisor_delete_session");
+  assert.ok(deleteDesc.includes("仅当用户明确要求删除某个具体会话时才可调用"));
+  assert.ok(deleteDesc.includes("不得自行"));
+  assert.ok(deleteDesc.includes("级联删除"));
+  assert.ok(deleteDesc.includes("不可恢复"));
+  assert.ok(deleteDesc.includes("supervisor 自身会话"));
+  assert.ok(deleteDesc.includes("dry_run"));
 });
 
 test("supervisor_list_sessions 忽略所有 supervisor 会话并注明数量", async () => {
@@ -350,6 +480,309 @@ test("supervisor_get_session_details 返回用量/模型信息且校验调用方
   } finally {
     console.error = originalError;
   }
+});
+
+test("supervisor_list_models 列出模型/变体并支持 provider/filter/include_disabled/include_variants", async () => {
+  const modelListResult = {
+    location: {},
+    data: [
+      {
+        id: "m1",
+        modelID: "m1",
+        providerID: "provA",
+        name: "Model One",
+        enabled: true,
+        status: "active",
+        variants: [{ id: "low" }, { id: "high" }],
+        limit: { context: 1000, output: 100 },
+      },
+      {
+        id: "m2",
+        modelID: "m2",
+        providerID: "provA",
+        name: "Disabled Model",
+        enabled: false,
+        status: "disabled",
+        variants: [],
+      },
+      {
+        id: "m3",
+        modelID: "m3",
+        providerID: "provB",
+        name: "Beta Model",
+        enabled: true,
+        status: "beta",
+        variants: ["max"],
+      },
+      { providerID: "provA", name: "Bad" }, // 缺 id/modelID -> 跳过
+      { providerID: "provC", modelID: "m4", name: "NoEnabledField" },
+    ],
+  };
+  const h = createHarness({ modelListResult });
+  await h.register();
+
+  const all = await h.tools.supervisor_list_models.execute({}, supCtx);
+  assert.deepEqual(h.calls.modelList[0], { location: { directory: "/tmp/demo" } });
+  assert.ok(all.content.includes("provA/m1 | 名称: Model One | 变体: #low, #high | 状态: active"), all.content);
+  assert.ok(all.content.includes("provB/m3 | 名称: Beta Model | 变体: #max | 状态: beta"), all.content);
+  assert.ok(all.content.includes("provC/m4 | 名称: NoEnabledField | 变体: 无 | 状态: active"), all.content);
+  assert.ok(all.content.includes("命中 3 个"), all.content);
+  assert.ok(all.content.includes("已隐藏 1 个禁用模型"), all.content);
+  assert.ok(!all.content.includes("provA/m2"), all.content);
+  assert.ok(!all.content.includes("bad"), all.content);
+  assert.ok(all.content.includes("model 写法: provider/model 或 provider/model#variant"), all.content);
+
+  // provider 精确、不区分大小写；禁用仍隐藏
+  const byProvider = await h.tools.supervisor_list_models.execute({ provider: "PROVA" }, supCtx);
+  assert.ok(byProvider.content.includes("provA/m1"), byProvider.content);
+  assert.ok(!byProvider.content.includes("provB/m3"), byProvider.content);
+  assert.ok(byProvider.content.includes("已隐藏 1 个禁用模型"), byProvider.content);
+
+  // include_disabled=true 显示禁用模型
+  const withDisabled = await h.tools.supervisor_list_models.execute(
+    { provider: "prova", include_disabled: true },
+    supCtx,
+  );
+  assert.ok(withDisabled.content.includes("provA/m2 | 名称: Disabled Model | 变体: 无 | 状态: disabled"), withDisabled.content);
+  assert.ok(!withDisabled.content.includes("已隐藏"), withDisabled.content);
+
+  // filter 对 provider/model 与名称子串匹配（不区分大小写）
+  const byName = await h.tools.supervisor_list_models.execute({ filter: "beta" }, supCtx);
+  assert.ok(byName.content.includes("provB/m3"), byName.content);
+  assert.ok(!byName.content.includes("provA/m1"), byName.content);
+  const byId = await h.tools.supervisor_list_models.execute({ filter: "PROVA/M1" }, supCtx);
+  assert.ok(byId.content.includes("provA/m1"), byId.content);
+  assert.ok(!byId.content.includes("provB/m3"), byId.content);
+
+  // include_variants=false 省略变体段
+  const noVariants = await h.tools.supervisor_list_models.execute(
+    { filter: "Model One", include_variants: false },
+    supCtx,
+  );
+  assert.ok(noVariants.content.includes("- provA/m1 | 名称: Model One | 状态: active"), noVariants.content);
+  assert.ok(!noVariants.content.includes("变体:"), noVariants.content);
+
+  // 过滤后为空
+  const empty = await h.tools.supervisor_list_models.execute({ filter: "no-such-model" }, supCtx);
+  assert.ok(empty.content.includes("没有匹配的模型"), empty.content);
+
+  // 指定 directory 传递
+  await h.tools.supervisor_list_models.execute({ directory: "/other" }, supCtx);
+  assert.deepEqual(h.calls.modelList.at(-1), { location: { directory: "/other" } });
+
+  // ctx.model.list 不可用 -> 明确报错
+  const noModel = createHarness({ hasModelApi: false });
+  await noModel.register();
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    await assert.rejects(
+      () => noModel.tools.supervisor_list_models.execute({}, supCtx),
+      /ctx\.model\.list/,
+    );
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test("supervisor_list_models 目录调用失败或为空时回退无参调用", async () => {
+  let call = 0;
+  const h = createHarness({
+    modelListImpl(input) {
+      call += 1;
+      if (call === 1) throw new Error("location list failed");
+      return { data: [{ id: "m", modelID: "m", providerID: "p", name: "Fallback", enabled: true, status: "active" }] };
+    },
+  });
+  await h.register();
+  const originalError = console.error;
+  console.error = () => {};
+  let res;
+  try {
+    res = await h.tools.supervisor_list_models.execute({}, supCtx);
+  } finally {
+    console.error = originalError;
+  }
+  assert.ok(res.content.includes("p/m"), res.content);
+  assert.equal(h.calls.modelList.length, 2);
+  assert.equal(h.calls.modelList[1], undefined);
+
+  // 两个调用都抛错 -> 明确报错
+  const allFail = createHarness({
+    modelListImpl() {
+      throw new Error("all list failed");
+    },
+  });
+  await allFail.register();
+  console.error = () => {};
+  try {
+    await assert.rejects(
+      () => allFail.tools.supervisor_list_models.execute({}, supCtx),
+      /读取模型列表失败/,
+    );
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test("supervisor_delete_session：拒绝 self/不存在，dry_run 预览子会话不删除", async () => {
+  const sessions = [
+    { id: "ses_target", title: "目标会话", agent: "orchestrator", model: { providerID: "p", id: "m" }, location: { directory: "/tmp/demo" } },
+    { id: "ses_child", parentID: "ses_target", title: "子会话", agent: "oracle" },
+    { id: "ses_sup_child", title: "另一个 supervisor", agent: "supervisor" },
+  ];
+  const h = createHarness({ sessions });
+  await h.register();
+
+  await assert.rejects(
+    () => h.tools.supervisor_delete_session.execute({ session_id: "ses_sup" }, supCtx),
+    /自身会话/,
+  );
+  await assert.rejects(
+    () => h.tools.supervisor_delete_session.execute({ session_id: "ses_missing" }, supCtx),
+    /不存在|无法读取/,
+  );
+
+  const preview = await h.tools.supervisor_delete_session.execute(
+    { session_id: "ses_target", dry_run: true },
+    supCtx,
+  );
+  assert.ok(preview.content.includes("dry_run"), preview.content);
+  assert.ok(preview.content.includes("目标会话"), preview.content);
+  assert.ok(preview.content.includes("模型 ID: p/m"), preview.content);
+  assert.ok(preview.content.includes("级联删除的子会话（共 1 个）"), preview.content);
+  assert.ok(preview.content.includes("子会话 (ses_child)"), preview.content);
+  assert.equal(h.calls.remove.length, 0);
+  assert.equal(h.calls.forgetSessions.length, 0);
+  assert.ok(h.sessionMap.has("ses_target"));
+
+  // 目标是 supervisor 会话时给出警告
+  const supPreview = await h.tools.supervisor_delete_session.execute(
+    { session_id: "ses_sup_child", dry_run: true },
+    supCtx,
+  );
+  assert.ok(supPreview.content.includes("警告"), supPreview.content);
+});
+
+test("supervisor_delete_session：实际删除调用 remove、清理缓存/watch 并核对级联子会话", async () => {
+  const sessions = [
+    { id: "ses_target", title: "目标会话", agent: "orchestrator", location: { directory: "/tmp/demo" } },
+    { id: "ses_child", parentID: "ses_target", title: "子会话", agent: "oracle" },
+    { id: "ses_keep", title: "保留会话", agent: "orchestrator" },
+  ];
+  const h = createHarness({ sessions });
+  await h.register();
+  const res = await h.tools.supervisor_delete_session.execute(
+    { session_id: "ses_target" },
+    supCtx,
+  );
+  assert.deepEqual(h.calls.remove, [{ sessionID: "ses_target" }]);
+  assert.ok(res.content.includes("删除结果：成功"), res.content);
+  assert.ok(res.content.includes("目标会话：已不存在"), res.content);
+  assert.ok(res.content.includes("子会话全部已不存在 1/1"), res.content);
+  assert.ok(res.content.includes("不可恢复"), res.content);
+  assert.deepEqual(h.calls.forgetSessions, [["ses_target", "ses_child"]]);
+  assert.deepEqual(h.calls.removedWatches, [
+    { sup: "ses_sup", targets: ["ses_target", "ses_child"] },
+  ]);
+  assert.equal(h.calls.syncTimers, 1);
+  assert.ok(!h.sessionMap.has("ses_target"));
+  assert.ok(!h.sessionMap.has("ses_child"));
+  assert.ok(h.sessionMap.has("ses_keep"));
+
+  // 删除后仍可读取时给出“需检查”提示（remove 未真正删除）
+  const noop = createHarness({
+    sessions: [
+      { id: "ses_target", title: "目标", agent: "orchestrator" },
+      { id: "ses_child", parentID: "ses_target", title: "子", agent: "oracle" },
+    ],
+    removeNoop: true,
+  });
+  await noop.register();
+  const still = await noop.tools.supervisor_delete_session.execute(
+    { session_id: "ses_target" },
+    supCtx,
+  );
+  assert.ok(still.content.includes("仍可读取（需检查）"), still.content);
+  assert.ok(still.content.includes("仍可读取（需检查）：ses_child"), still.content);
+
+  // 宿主不支持 remove
+  const noRemove = createHarness({ sessions: [{ id: "ses_x", agent: "orchestrator" }], hasRemove: false });
+  await noRemove.register();
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    await assert.rejects(
+      () => noRemove.tools.supervisor_delete_session.execute({ session_id: "ses_x" }, supCtx),
+      /ctx\.session\.remove/,
+    );
+  } finally {
+    console.error = originalError;
+  }
+
+  // 非 supervisor 拒绝
+  console.error = () => {};
+  try {
+    await assert.rejects(
+      () =>
+        h.tools.supervisor_delete_session.execute(
+          { session_id: "ses_keep" },
+          { agent: "orchestrator", sessionID: "ses_keep" },
+        ),
+      /supervisor_delete_session/,
+    );
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test("supervisor_create_session：省略 model 时回读并用 agent 默认模型解析，输出模型 ID", async () => {
+  const h = createHarness({
+    defaultModelResult: { model: { providerID: "p", id: "agent-m" }, source: "agent_default" },
+    modelListResult: {
+      data: [
+        {
+          id: "agent-m",
+          modelID: "agent-m",
+          providerID: "p",
+          name: "Agent Model",
+          enabled: true,
+          status: "active",
+        },
+      ],
+    },
+  });
+  await h.register();
+  const res = await h.tools.supervisor_create_session.execute({ title: "新任务" }, supCtx);
+  assert.ok(res.content.includes("- 模型 ID: p/agent-m"), res.content);
+  assert.ok(res.content.includes("来源: agent_default"), res.content);
+  assert.ok(res.content.includes("模型名: Agent Model"), res.content);
+  assert.ok(!res.content.includes("（未指定）"), res.content);
+  assert.equal(h.calls.create.length, 1);
+  assert.ok(h.sessionMap.get("ses_created_1"));
+  // 解析后的 model 写入 cacheSession
+  const cached = h.calls.cacheSessions.at(-1);
+  assert.equal(cached.model.providerID, "p");
+  assert.equal(cached.model.id, "agent-m");
+});
+
+test("supervisor_create_session：显式 model 且创建结果无 model 时标注 requested；解析不到显示未知并提示 list_models", async () => {
+  const h = createHarness({ createPersistModel: false });
+  await h.register();
+  const explicit = await h.tools.supervisor_create_session.execute(
+    { title: "显式模型", model: "prov/x#high" },
+    supCtx,
+  );
+  assert.ok(explicit.content.includes("- 模型 ID: prov/x#high"), explicit.content);
+  assert.ok(explicit.content.includes("来源: requested"), explicit.content);
+
+  const unknown = await h.tools.supervisor_create_session.execute(
+    { title: "无模型" },
+    supCtx,
+  );
+  assert.ok(unknown.content.includes("- 模型 ID: 未知"), unknown.content);
+  assert.ok(unknown.content.includes("supervisor_list_models"), unknown.content);
+  assert.ok(!unknown.content.includes("（未指定）"), unknown.content);
 });
 
 test("工具可见性 hook：supervisor 保留 supervisor_* 与 read/glob/grep，非 supervisor 只移除 supervisor_*", async () => {

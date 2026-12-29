@@ -20,6 +20,7 @@ import {
 
 const TOOL_NAMES = [
   "supervisor_list_sessions",
+  "supervisor_list_models",
   "supervisor_get_session_status",
   "supervisor_get_session_details",
   "supervisor_read_messages",
@@ -27,6 +28,7 @@ const TOOL_NAMES = [
   "supervisor_create_session",
   "supervisor_interrupt_session",
   "supervisor_set_subagent_model",
+  "supervisor_delete_session",
   "supervisor_watch",
 ];
 
@@ -56,7 +58,7 @@ function writeAppendFile(rootDir, content, kind = "project") {
   return filePath;
 }
 
-test("buildSupervisorPrompt 包含 XML 分段、9 个工具与关键规则", () => {
+test("buildSupervisorPrompt 包含 XML 分段、11 个工具与关键规则", () => {
   const prompt = buildSupervisorPrompt();
   for (const tag of ["Role", "Tools", "Workflow", "StateAndCompletion", "Watch", "Reporting"]) {
     assert.ok(prompt.includes(`<${tag}>`), `缺少 <${tag}>`);
@@ -93,7 +95,14 @@ test("buildSupervisorPrompt 包含 XML 分段、9 个工具与关键规则", () 
   assert.ok(prompt.includes("permission-waiting"), "状态语义");
   assert.ok(prompt.includes("supervisor_list_sessions") && prompt.includes("supervisor_watch"));
   assert.ok(prompt.includes("supervisor_get_session_details"), "包含用量详情工具");
-  assert.ok(prompt.includes("9 个 supervisor_* 工具"), "工具数量描述为 9");
+  assert.ok(prompt.includes("supervisor_list_models"), "包含模型列表工具");
+  assert.ok(prompt.includes("supervisor_delete_session"), "包含删除会话工具");
+  assert.ok(prompt.includes("11 个 supervisor_* 工具"), "工具数量描述为 11");
+  assert.ok(prompt.includes("不主动删除"), "包含不主动删除硬规则");
+  assert.ok(prompt.includes("只有用户明确要求"), "包含只有用户明确要求才可删除");
+  assert.ok(prompt.includes("不得自行"), "包含不得自行清理/删除");
+  assert.ok(prompt.includes("永远不删除 supervisor 自身会话"), "包含不删除自身会话");
+  assert.ok(prompt.includes("supervisor_list_models"), "模型 ID 查询提示");
   assert.equal(SUPERVISOR_SYSTEM_PROMPT, prompt);
 });
 

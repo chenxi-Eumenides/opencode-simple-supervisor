@@ -88,6 +88,130 @@ export function normalizeModelList(result) {
   return [];
 }
 
+/**
+ * 规范化 ctx.model.list() 条目（供 supervisor_list_models 使用）：
+ * 跳过缺少 providerID/modelID 的条目；variants 支持 {id} 对象或字符串数组。
+ */
+export function normalizeModelEntries(result) {
+  const out = [];
+  for (const item of normalizeModelList(result)) {
+    if (!item || typeof item !== "object") continue;
+    const providerID =
+      typeof item.providerID === "string" && item.providerID.trim()
+        ? item.providerID.trim()
+        : typeof item.provider === "string" && item.provider.trim()
+          ? item.provider.trim()
+          : "";
+    const modelID =
+      typeof item.modelID === "string" && item.modelID.trim()
+        ? item.modelID.trim()
+        : typeof item.id === "string" && item.id.trim()
+          ? item.id.trim()
+          : "";
+    if (!providerID || !modelID) continue;
+
+    const variants = [];
+    if (Array.isArray(item.variants)) {
+      for (const v of item.variants) {
+        const vid =
+          typeof v === "string"
+            ? v.trim()
+            : v && typeof v === "object" && typeof v.id === "string"
+              ? v.id.trim()
+              : "";
+        if (vid && !variants.includes(vid)) variants.push(vid);
+      }
+    }
+    const enabled = item.enabled !== false && item.status !== "disabled";
+    const status =
+      typeof item.status === "string" && item.status.trim()
+        ? item.status.trim()
+        : enabled
+          ? "active"
+          : "disabled";
+    out.push({
+      providerID,
+      modelID,
+      id: modelID,
+      name: typeof item.name === "string" ? item.name : null,
+      variants,
+      enabled,
+      status,
+    });
+  }
+  return out;
+}
+
+/**
+ * 格式化 supervisor_list_models 输出。
+ * 过滤顺序：provider（精确、不区分大小写）→ filter（provider/model 与名称子串）→ disabled。
+ */
+export function formatModelList({
+  entries = [],
+  directory = null,
+  provider = null,
+  filter = null,
+  includeVariants = true,
+  includeDisabled = false,
+} = {}) {
+  const providerFilter =
+    typeof provider === "string" && provider.trim() ? provider.trim().toLowerCase() : null;
+  const textFilter =
+    typeof filter === "string" && filter.trim() ? filter.trim().toLowerCase() : null;
+
+  let hiddenDisabledCount = 0;
+  const matched = [];
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (!entry || !entry.providerID || !entry.modelID) continue;
+    if (providerFilter && entry.providerID.toLowerCase() !== providerFilter) continue;
+    const fullId = `${entry.providerID}/${entry.modelID}`;
+    const name = typeof entry.name === "string" ? entry.name : "";
+    if (textFilter) {
+      const inId = fullId.toLowerCase().includes(textFilter);
+      const inName = name.toLowerCase().includes(textFilter);
+      if (!inId && !inName) continue;
+    }
+    const isEnabled = entry.enabled !== false && entry.status !== "disabled";
+    if (!includeDisabled && !isEnabled) {
+      hiddenDisabledCount += 1;
+      continue;
+    }
+    matched.push(entry);
+  }
+
+  const scope = [];
+  if (directory) scope.push(`directory=${directory}`);
+  if (providerFilter) scope.push(`provider=${provider}`);
+  if (textFilter) scope.push(`filter=${filter}`);
+  scope.push(`命中 ${matched.length} 个`);
+  scope.push("model 写法: provider/model 或 provider/model#variant");
+  const lines = [`模型列表（${scope.join("，")}）：`];
+
+  if (matched.length === 0) {
+    lines.push("（没有匹配的模型）");
+  } else {
+    for (const entry of matched) {
+      const parts = [
+        `- ${entry.providerID}/${entry.modelID}`,
+        `名称: ${entry.name && entry.name.trim() ? entry.name : "未知"}`,
+      ];
+      if (includeVariants) {
+        const variantList = Array.isArray(entry.variants) ? entry.variants : [];
+        parts.push(
+          `变体: ${variantList.length > 0 ? variantList.map((v) => `#${v}`).join(", ") : "无"}`,
+        );
+      }
+      const status = entry.status || (entry.enabled === false ? "disabled" : "active");
+      parts.push(`状态: ${status}`);
+      lines.push(parts.join(" | "));
+    }
+  }
+  if (hiddenDisabledCount > 0) {
+    lines.push(`（已隐藏 ${hiddenDisabledCount} 个禁用模型；include_disabled=true 可显示）`);
+  }
+  return lines.join("\n");
+}
+
 /* -------------------------------------------------------------------------- */
 /* 模型解析与比较                                                              */
 /* -------------------------------------------------------------------------- */
@@ -146,8 +270,18 @@ export function normalizeModelRef(ref) {
     }
   }
   if (typeof ref !== "object") return null;
-  const providerID = typeof ref.providerID === "string" ? ref.providerID.trim() : "";
-  const id = typeof ref.id === "string" ? ref.id.trim() : "";
+  const providerID =
+    typeof ref.providerID === "string" && ref.providerID.trim()
+      ? ref.providerID.trim()
+      : typeof ref.provider === "string" && ref.provider.trim()
+        ? ref.provider.trim()
+        : "";
+  const id =
+    typeof ref.id === "string" && ref.id.trim()
+      ? ref.id.trim()
+      : typeof ref.modelID === "string" && ref.modelID.trim()
+        ? ref.modelID.trim()
+        : "";
   if (!providerID || !id) return null;
   const out = { providerID, id };
   const variant = typeof ref.variant === "string" ? ref.variant.trim() : "";
@@ -260,6 +394,21 @@ export function summarizeTokenUsage(raw) {
   const inputContext = t.input + t.cacheRead + t.cacheWrite;
   const cacheHitRate = inputContext > 0 ? (t.cacheRead / inputContext) * 100 : null;
   return { ...t, total, inputContext, cacheHitRate };
+}
+
+/**
+ * 从消息数组中找出最后一条带 model 的 assistant 消息的模型引用（不要求带 tokens）。
+ * 无可用数据时返回 null。
+ */
+export function findLatestAssistantModel(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const msg = list[i];
+    if (!msg || msg.type !== "assistant") continue;
+    const model = normalizeModelRef(msg.model);
+    if (model) return model;
+  }
+  return null;
 }
 
 /**
@@ -508,6 +657,14 @@ export function formatSessionList({
   return lines.join("\n");
 }
 
+function formatModelIdForDisplay(modelRef, modelName) {
+  const normalized = normalizeModelRef(modelRef);
+  if (!normalized) return "未知";
+  const id = formatModel(normalized);
+  const name = typeof modelName === "string" && modelName.trim() ? modelName.trim() : null;
+  return name ? `${id}（${name}）` : id;
+}
+
 export function formatStatusDetails(d, { includeDescendants = false } = {}) {
   if (!d || typeof d !== "object") return "（无状态信息）";
   const lines = [];
@@ -518,7 +675,9 @@ export function formatStatusDetails(d, { includeDescendants = false } = {}) {
     }`,
   );
   lines.push(
-    `agent: ${d.agent ?? "-"} | model: ${formatModel(d.model)} | directory: ${d.directory ?? "-"}`,
+    `agent: ${d.agent ?? "-"} | 模型 ID: ${formatModelIdForDisplay(d.model, d.modelName)} | directory: ${
+      d.directory ?? "-"
+    }`,
   );
   lines.push(
     `最近活动: ${formatTime(d.updatedAt)}${d.busy ? " (busy)" : ""} | 创建: ${formatTime(d.createdAt)}`,
@@ -592,7 +751,9 @@ export function formatSessionDetails(d) {
     ? `context=${fmtCount(modelLimit.context)} | input=${fmtCount(modelLimit.input)} | output=${fmtCount(modelLimit.output)}`
     : "未知";
   lines.push(
-    `模型: ${d.model ? formatModel(d.model) : "未知"} | 模型名: ${d.modelName ?? "未知"} | 上下文限制: ${limitText}`,
+    `模型 ID: ${formatModelIdForDisplay(d.model)} | 模型名: ${d.modelName ?? "未知"} | 上下文限制: ${limitText} | 来源: ${
+      d.modelSource ?? "未知"
+    }`,
   );
 
   const cumulative = d.cumulativeTokens || null;

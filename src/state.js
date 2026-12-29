@@ -5,8 +5,11 @@ import {
   logError,
   normalizeSessionList,
   normalizeMessages,
+  normalizeAgentList,
+  normalizeModelRef,
   extractAssistantText,
   findLastAssistantText,
+  findLatestAssistantModel,
   summarizeTokenUsage,
   findLatestAssistantUsage,
   findModelInfo,
@@ -267,6 +270,129 @@ export function createStateTracker(ctx, _options = {}) {
       if (cached) return cached;
     }
     return refreshSession(sessionID);
+  }
+
+  /* ----------------------------- 清理会话状态 ------------------------------ */
+
+  // 清理单个会话的本地缓存/运行态/父子引用（删除会话或收到 session.deleted 时使用）
+  function forgetSession(sessionID) {
+    if (!sessionID) return;
+    running.delete(sessionID);
+    outcomes.delete(sessionID);
+    supervisorIds.delete(sessionID);
+    clearPermissionsForSession(sessionID);
+    for (const job of Array.from(jobs.values())) {
+      if (job.sessionID === sessionID) jobs.delete(job.id);
+    }
+    for (const [shellID, sid] of Array.from(shells.entries())) {
+      if (sid === sessionID) shells.delete(shellID);
+    }
+    const cached = sessions.get(sessionID);
+    sessions.delete(sessionID);
+    if (cached?.parentID) removeChild(cached.parentID, sessionID);
+    // 清理 children 关系：既作为父节点也作为子节点
+    for (const [parentID, set] of Array.from(children.entries())) {
+      if (parentID === sessionID) {
+        children.delete(parentID);
+        continue;
+      }
+      if (set.has(sessionID)) {
+        set.delete(sessionID);
+        if (set.size === 0) children.delete(parentID);
+      }
+    }
+  }
+
+  function forgetSessions(sessionIDs) {
+    if (!Array.isArray(sessionIDs)) {
+      if (sessionIDs) forgetSession(sessionIDs);
+      return;
+    }
+    for (const id of sessionIDs) forgetSession(id);
+  }
+
+  /* ----------------------------- 模型解析兜底 ------------------------------ */
+
+  async function fetchAgentDefaultModel(agentName) {
+    if (!agentName || typeof ctx?.agent?.list !== "function") return null;
+    try {
+      const res = await ctx.agent.list();
+      const agents = normalizeAgentList(res);
+      const key = String(agentName).trim().toLowerCase();
+      let found = agents.find(
+        (a) => a && typeof a.id === "string" && a.id.trim().toLowerCase() === key,
+      );
+      if (!found) {
+        found = agents.find(
+          (a) => a && typeof a.name === "string" && a.name.trim().toLowerCase() === key,
+        );
+      }
+      if (!found) return null;
+      return normalizeModelRef(found.model);
+    } catch (err) {
+      logError(ctx, `读取 agent 默认模型失败（agent=${agentName}）:`, err);
+      return null;
+    }
+  }
+
+  async function fetchGlobalDefaultModel(directory) {
+    if (!ctx?.model || typeof ctx.model.default !== "function") return null;
+    const calls = [];
+    if (directory) calls.push(() => ctx.model.default({ location: { directory } }));
+    calls.push(() => ctx.model.default());
+    for (const call of calls) {
+      try {
+        const res = await call();
+        const model = normalizeModelRef(res?.data ?? res);
+        if (model) return model;
+      } catch (err) {
+        logError(ctx, `读取全局默认模型失败${directory ? `（${directory}）` : ""}:`, err);
+      }
+    }
+    return null;
+  }
+
+  // 模型解析优先级：session info.model > 最新 assistant 消息 > agent 默认 > 全局默认
+  async function resolveModelWithFallback(info, { latestModel = null, directory = null } = {}) {
+    const dir = directory || resolveDirectory(info) || null;
+    const infoModel = normalizeModelRef(info?.model);
+    if (infoModel) return { model: infoModel, source: "session" };
+    const latest = normalizeModelRef(latestModel);
+    if (latest) return { model: latest, source: "latest_message" };
+    const agentModel = await fetchAgentDefaultModel(info?.agent);
+    if (agentModel) return { model: agentModel, source: "agent_default" };
+    const globalModel = await fetchGlobalDefaultModel(dir);
+    if (globalModel) return { model: globalModel, source: "global_default" };
+    return { model: null, source: null };
+  }
+
+  // agent 默认 > 全局默认（供 supervisor_create_session 等在会话尚未创建/无 model 时解析）
+  async function resolveDefaultModelForAgent(agentName, directory) {
+    const dir = directory || ctx?.location?.directory || null;
+    const agentModel = await fetchAgentDefaultModel(agentName);
+    if (agentModel) return { model: agentModel, source: "agent_default" };
+    const globalModel = await fetchGlobalDefaultModel(dir);
+    if (globalModel) return { model: globalModel, source: "global_default" };
+    return { model: null, source: null };
+  }
+
+  // 查模型信息（名称/limit）：先按目录查，失败或找不到回退无参全局查询
+  async function fetchModelInfoFor(modelRef, directory) {
+    const ref = normalizeModelRef(modelRef);
+    if (!ref || !ctx?.model || typeof ctx.model.list !== "function") return null;
+    const attempts = [];
+    if (directory) attempts.push({ location: { directory } });
+    attempts.push(undefined);
+    for (const input of attempts) {
+      try {
+        const res = input ? await ctx.model.list(input) : await ctx.model.list();
+        const info = findModelInfo(res, ref);
+        if (info) return info;
+      } catch (err) {
+        logError(ctx, `读取模型信息失败${directory ? `（${directory}）` : ""}:`, err);
+      }
+    }
+    return null;
   }
 
   /* --------------------------- supervisor 固定标题 --------------------------- */
@@ -548,10 +674,12 @@ export function createStateTracker(ctx, _options = {}) {
 
     let lastOutput = null;
     let lastOutputError = null;
+    let contextMessages = null;
     if (includeOutput) {
       try {
         const raw = await ctx.session.context({ sessionID });
         const messages = normalizeMessages(raw);
+        contextMessages = messages;
         const text = findLastAssistantText(messages);
         if (text) {
           lastOutput = {
@@ -567,12 +695,25 @@ export function createStateTracker(ctx, _options = {}) {
       }
     }
 
+    const directory = resolveDirectory(info);
+    // 模型兜底：info.model > 最新 assistant 消息（仅已读取消息时） > agent 默认 > 全局默认
+    const modelResolution = await resolveModelWithFallback(info, {
+      latestModel: contextMessages ? findLatestAssistantModel(contextMessages) : null,
+      directory,
+    });
+    const modelInfo = modelResolution.model
+      ? await fetchModelInfoFor(modelResolution.model, directory)
+      : null;
+
     return {
       sessionID,
       title: info?.title || "(无标题)",
       agent: info?.agent ?? null,
-      model: info?.model ?? null,
-      directory: resolveDirectory(info),
+      model: modelResolution.model,
+      modelSource: modelResolution.source,
+      modelName: modelInfo?.name ?? null,
+      modelLimit: modelInfo?.limit ?? null,
+      directory,
       state: derived.state,
       outcome: derived.outcome,
       settled,
@@ -603,7 +744,6 @@ export function createStateTracker(ctx, _options = {}) {
       includeOutput: false,
     });
     const info = (await getSessionInfo(sessionID)) || {};
-    const modelRef = info.model ?? base.model ?? null;
     const directory = base.directory || resolveDirectory(info) || null;
 
     const cumulativeTokens = summarizeTokenUsage(info.tokens);
@@ -611,23 +751,23 @@ export function createStateTracker(ctx, _options = {}) {
       typeof info.cost === "number" && Number.isFinite(info.cost) ? info.cost : null;
 
     let latestCall = null;
+    let messages = null;
     try {
       const raw = await ctx.session.context({ sessionID });
-      latestCall = findLatestAssistantUsage(normalizeMessages(raw));
+      messages = normalizeMessages(raw);
+      latestCall = findLatestAssistantUsage(messages);
     } catch (err) {
       logError(ctx, `读取会话最近调用用量失败 ${sessionID}:`, err);
     }
 
-    let modelInfo = null;
-    if (modelRef && typeof ctx.model?.list === "function") {
-      try {
-        const listInput = directory ? { location: { directory } } : undefined;
-        const modelList = await ctx.model.list(listInput);
-        modelInfo = findModelInfo(modelList, modelRef);
-      } catch (err) {
-        logError(ctx, `读取模型列表失败 ${sessionID}:`, err);
-      }
-    }
+    // 模型解析兜底：info.model > 最新 assistant 消息（含无 tokens 的） > agent 默认 > 全局默认
+    const latestMessageModel = messages ? findLatestAssistantModel(messages) : null;
+    const modelResolution = await resolveModelWithFallback(info, {
+      latestModel: latestMessageModel ?? latestCall?.model ?? null,
+      directory,
+    });
+    const modelRef = modelResolution.model;
+    const modelInfo = modelRef ? await fetchModelInfoFor(modelRef, directory) : null;
 
     const contextLimit =
       modelInfo?.limit?.context != null && Number.isFinite(Number(modelInfo.limit.context))
@@ -644,6 +784,7 @@ export function createStateTracker(ctx, _options = {}) {
       ...base,
       parentID: info.parentID ?? null,
       model: modelRef,
+      modelSource: modelResolution.source,
       modelName: modelInfo?.name ?? null,
       modelLimit: modelInfo?.limit ?? null,
       cumulativeTokens,
@@ -722,20 +863,7 @@ export function createStateTracker(ctx, _options = {}) {
       case "session.deleted": {
         const id = data.sessionID || data.id;
         if (!id) break;
-        running.delete(id);
-        outcomes.delete(id);
-        supervisorIds.delete(id);
-        clearPermissionsForSession(id);
-        for (const job of Array.from(jobs.values())) {
-          if (job.sessionID === id) jobs.delete(job.id);
-        }
-        for (const [shellID, sid] of Array.from(shells.entries())) {
-          if (sid === id) shells.delete(shellID);
-        }
-        const cached = sessions.get(id);
-        sessions.delete(id);
-        if (cached?.parentID) removeChild(cached.parentID, id);
-        children.delete(id);
+        forgetSession(id);
         break;
       }
       case "session.execution.started": {
@@ -944,6 +1072,9 @@ export function createStateTracker(ctx, _options = {}) {
     getDescendants,
     getStatusDetails,
     getSessionDetails,
+    forgetSession,
+    forgetSessions,
+    resolveDefaultModelForAgent,
     refreshSession,
     getSessionInfo,
     cacheSession,

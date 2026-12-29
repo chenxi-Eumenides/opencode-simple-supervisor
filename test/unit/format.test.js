@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import {
   parseModel,
   normalizeModelRef,
+  normalizeModelEntries,
   formatModel,
+  formatModelList,
+  findLatestAssistantModel,
   modelsEqual,
   resolveAgentKeyFromList,
   shorten,
@@ -58,6 +61,109 @@ test("formatModel 与 normalizeModelRef", () => {
   assert.equal(formatModel(null), "（未指定）");
   assert.equal(normalizeModelRef("bad"), null);
   assert.deepEqual(normalizeModelRef("a/b#x"), { providerID: "a", id: "b", variant: "x" });
+  // 兼容 modelID / provider 字段，且模型 id 可包含 /
+  assert.deepEqual(
+    normalizeModelRef({
+      provider: "magpie",
+      modelID: "opencode-go/deepseek-v4.1-flash",
+      variant: "high",
+    }),
+    { providerID: "magpie", id: "opencode-go/deepseek-v4.1-flash", variant: "high" },
+  );
+  assert.deepEqual(
+    normalizeModelRef({ providerID: "magpie", id: "opencode-go/deepseek-v4.1-flash" }),
+    { providerID: "magpie", id: "opencode-go/deepseek-v4.1-flash" },
+  );
+  assert.equal(formatModel({ provider: "p", modelID: "a/b" }), "p/a/b");
+});
+
+test("normalizeModelEntries 规范化模型条目并跳过缺 providerID/modelID 的项", () => {
+  const entries = normalizeModelEntries({
+    data: [
+      {
+        id: "m1",
+        modelID: "m1",
+        providerID: "provA",
+        name: "Model One",
+        enabled: true,
+        status: "active",
+        variants: [{ id: "low" }, { id: "high" }, "low", "max"],
+      },
+      { providerID: "provB", id: "m2", modelID: "m2", variants: ["x"] }, // enabled 缺省 -> true
+      { id: "m3", modelID: "m3", providerID: "provC", enabled: false, status: "disabled" },
+      { providerID: "provA", name: "Missing ID" },
+      { id: "m4", modelID: "m4", name: "Missing Provider" },
+      null,
+    ],
+  });
+  assert.equal(entries.length, 3);
+  assert.deepEqual(entries[0], {
+    providerID: "provA",
+    modelID: "m1",
+    id: "m1",
+    name: "Model One",
+    variants: ["low", "high", "max"],
+    enabled: true,
+    status: "active",
+  });
+  assert.equal(entries[1].enabled, true);
+  assert.equal(entries[1].status, "active");
+  assert.equal(entries[1].variants[0], "x");
+  assert.equal(entries[2].enabled, false);
+  assert.equal(entries[2].status, "disabled");
+});
+
+test("formatModelList 过滤 provider/filter/disabled/variants 并输出可读列表", () => {
+  const entries = normalizeModelEntries({
+    data: [
+      { id: "m1", modelID: "m1", providerID: "provA", name: "Model One", enabled: true, status: "active", variants: [{ id: "low" }, { id: "high" }] },
+      { id: "m2", modelID: "m2", providerID: "provA", name: "Disabled Model", enabled: false, status: "disabled", variants: [] },
+      { id: "m3", modelID: "m3", providerID: "provB", name: "Beta Model", enabled: true, status: "beta", variants: ["max"] },
+      { id: "m4", modelID: "m4", providerID: "provC", name: "", enabled: true, status: "active", variants: [] },
+    ],
+  });
+
+  const all = formatModelList({ entries, directory: "/tmp/demo" });
+  assert.ok(all.includes("directory=/tmp/demo"));
+  assert.ok(all.includes("命中 3 个"));
+  assert.ok(all.includes("model 写法: provider/model 或 provider/model#variant"));
+  assert.ok(all.includes("- provA/m1 | 名称: Model One | 变体: #low, #high | 状态: active"));
+  assert.ok(all.includes("- provC/m4 | 名称: 未知 | 变体: 无 | 状态: active"));
+  assert.ok(!all.includes("provA/m2"));
+  assert.ok(all.includes("（已隐藏 1 个禁用模型；include_disabled=true 可显示）"));
+
+  const disabled = formatModelList({ entries, provider: "PROVA", includeDisabled: true });
+  assert.ok(disabled.includes("provA/m1"));
+  assert.ok(disabled.includes("provA/m2"));
+  assert.ok(!disabled.includes("provB/m3"));
+  assert.ok(!disabled.includes("已隐藏"));
+
+  const filtered = formatModelList({ entries, filter: "beta" });
+  assert.ok(filtered.includes("provB/m3"));
+  assert.ok(!filtered.includes("provA/m1"));
+
+  const noVariants = formatModelList({ entries, filter: "Model One", includeVariants: false });
+  assert.ok(noVariants.includes("- provA/m1 | 名称: Model One | 状态: active"));
+  assert.ok(!noVariants.includes("变体:"));
+
+  const empty = formatModelList({ entries, filter: "nothing" });
+  assert.ok(empty.includes("（没有匹配的模型）"));
+});
+
+test("findLatestAssistantModel 取最后一条带 model 的 assistant 消息（不要求 tokens）", () => {
+  const messages = [
+    { type: "assistant", model: { providerID: "p", id: "old" }, tokens: { input: 1 } },
+    { type: "assistant", content: [{ type: "text", text: "no model" }] },
+    { type: "assistant", model: { provider: "magpie", modelID: "opencode-go/deepseek-v4.1-flash", variant: "high" } },
+    { type: "user", text: "hi" },
+  ];
+  assert.deepEqual(findLatestAssistantModel(messages), {
+    providerID: "magpie",
+    id: "opencode-go/deepseek-v4.1-flash",
+    variant: "high",
+  });
+  assert.equal(findLatestAssistantModel([{ type: "assistant", content: [] }]), null);
+  assert.equal(findLatestAssistantModel(null), null);
 });
 
 test("modelsEqual：variant 缺省/default 等价，大小写不敏感", () => {
@@ -189,6 +295,7 @@ test("formatStatusDetails / formatSessionList 输出关键字段", () => {
     title: "演示会话",
     agent: "orchestrator",
     model: { providerID: "openai", id: "gpt-4o" },
+    modelName: "GPT-4o",
     directory: "/tmp/demo",
     state: "idle",
     outcome: "succeeded",
@@ -209,7 +316,7 @@ test("formatStatusDetails / formatSessionList 输出关键字段", () => {
   assert.ok(text.includes("演示会话"));
   assert.ok(text.includes("ses_1"));
   assert.ok(text.includes("settled: true"));
-  assert.ok(text.includes("openai/gpt-4o"));
+  assert.ok(text.includes("模型 ID: openai/gpt-4o（GPT-4o）"));
   assert.ok(text.includes("ses_child"));
   assert.ok(text.includes("任务完成摘要"));
 
@@ -310,4 +417,25 @@ test("formatTime 处理毫秒/秒与非法值", () => {
   assert.equal(formatTime(1700000000), "2023-11-14 22:13:20Z");
   assert.equal(formatTime(null), "-");
   assert.equal(formatTime("not-a-date"), "-");
+});
+
+test("formatStatusDetails 模型 ID 兜底：无法解析显示 未知（不显示 未指定）", () => {
+  const text = formatStatusDetails({
+    sessionID: "ses_x",
+    title: "无模型",
+    agent: null,
+    model: null,
+    directory: "/tmp/demo",
+    state: "idle",
+    outcome: "succeeded",
+    settled: true,
+    permissionWaiting: false,
+    createdAt: 1,
+    updatedAt: 2,
+    descendantCount: 0,
+    activeDescendants: [],
+    lastOutputOmitted: true,
+  });
+  assert.ok(text.includes("模型 ID: 未知"), text);
+  assert.ok(!text.includes("（未指定）"), text);
 });

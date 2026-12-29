@@ -647,6 +647,22 @@ export function formatSessionDetails(d) {
 /* Watch 通知模板                                                              */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * 提取权限请求的稳定 ID（state 的 pending 记录与 watch 去重需保持一致）：
+ * data.id / permissionID / requestID > ev.id > 事件时间（created）> 动作+资源摘要退化 key。
+ */
+export function getPermissionRequestId(ev, data, sessionID) {
+  const d = data && typeof data === "object" ? data : {};
+  const base = (d.id || d.permissionID || d.requestID || "").toString().trim();
+  if (base) return base;
+  if (ev && ev.id != null && String(ev.id).trim() !== "") return String(ev.id);
+  const stamp = ev?.created ?? d.created ?? null;
+  if (stamp != null && stamp !== "") return `perm:${sessionID}:${stamp}`;
+  const action = typeof d.action === "string" && d.action ? d.action : "unknown";
+  const resources = Array.isArray(d.resources) ? d.resources.slice(0, 3).join(",") : "";
+  return `perm:${sessionID}:${action}:${resources}`;
+}
+
 export function formatWatchEventMessage({ event, targetDetails, extra = {} }) {
   const title = targetDetails?.title || "(无标题)";
   const id = targetDetails?.sessionID || extra.sessionID || "(未知ID)";
@@ -658,11 +674,16 @@ export function formatWatchEventMessage({ event, targetDetails, extra = {} }) {
     `session: ${title} (${id})`,
     `state: ${state} (outcome: ${outcome})`,
   ];
-  if (event === "permission-waiting" && extra.action) {
-    const res = Array.isArray(extra.resources) && extra.resources.length > 0
-      ? ` (${extra.resources.slice(0, 3).join(", ")})`
-      : "";
-    lines.push(`permission: ${extra.action}${res}`);
+  if (event === "permission-waiting") {
+    if (extra.action) {
+      const res = Array.isArray(extra.resources) && extra.resources.length > 0
+        ? ` (${extra.resources.slice(0, 3).join(", ")})`
+        : "";
+      lines.push(`permission: ${extra.action}${res}`);
+    }
+    if (extra.requestID) {
+      lines.push(`request: ${extra.requestID}`);
+    }
   }
   lines.push("请判断是否需要向用户汇报或做后续处理。");
   return lines.join("\n");

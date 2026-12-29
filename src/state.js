@@ -10,6 +10,7 @@ import {
   summarizeTokenUsage,
   findLatestAssistantUsage,
   findModelInfo,
+  getPermissionRequestId,
   shorten,
 } from "./format.js";
 
@@ -774,7 +775,7 @@ export function createStateTracker(ctx, _options = {}) {
       case "permission.asked": {
         const sessionID = data.sessionID || data.sessionId;
         if (!sessionID) break;
-        const permissionID = data.id || data.permissionID || ev.id || `perm:${sessionID}:${ev.created ?? Date.now()}`;
+        const permissionID = getPermissionRequestId(ev, data, sessionID);
         pendingPermissions.set(permissionID, sessionID);
         break;
       }

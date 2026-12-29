@@ -187,7 +187,7 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 
 ## 子代理模型策略
 
-通过 `supervisor_set_subagent_model` 设置 `(session_id, subagent) -> provider/model[#variant]`，持久化在 `ctx.storage` 的 `policies` 键。
+通过 `supervisor_set_subagent_model` 设置 `(session_id, subagent) -> provider/model[#variant]`，持久化在 `ctx.storage` 的按 location 隔离键 `policies:<locationKey>`（旧 `policies` 键兼容读取，写入后清理同 key 旧项）。
 
 - 拦截 `subagent` 调用（兼容 `task`）：
   - **新建子代理**（无 `input.sessionID`）：注入策略模型，子会话从创建起使用新模型。
@@ -201,8 +201,9 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 - 通知通过 `ctx.session.synthetic` 注入 supervisor 会话：
   - 事件通知以 `[opencode-simple-supervisor watch]` 开头（`event`、`session: 标题 (ID)`、`state (outcome)`）；
   - 周期反馈以 `[opencode-simple-supervisor periodic check]` 开头。
-- `settled` 每轮只通知一次（目标重新进入 running 后重置）；`permission-waiting` 去重。
-- **多 location 去重**：规则记录 `supervisor_directory`，只有 supervisor 会话所在 location 的插件实例处理与发送通知（规范化路径比较），避免多个工作区实例重复唤醒。
+- `settled` 每轮只通知一次（目标重新进入 running 后重置）。**发送前实时复核**：重新读取会话详情，仅当当前 `state === "idle"`、`outcome === "succeeded"` 且 `settled === true` 才发送，通知文本使用最新状态（不会出现 `event: settled` 与 `state: running` 矛盾）；若复核发现目标又进入 running/未就绪，不发送并做有限次短延迟重查（默认 800ms、最多 2 次，同一目标不叠加定时器，目标重新 started 时清理旧重查，迟到定时器不会重复通知）。
+- `permission-waiting` 按**权限请求 id** 去重（`permission.asked` 的 id；无 id 时退化用 sessionID+时间；通知 key 为 `<supervisorSessionID>|<targetSessionID>|<requestID>`）：`permission.asked` 后延迟约 1.5s 再确认该请求仍 pending 才通知（快速已 replied 的瞬时请求不打扰；`permission.replied` 取消待检查与去重记录）；同一请求重复 asked 不重复通知，新请求 id 会再次通知。通知文本包含 `permission: <动作> (资源摘要)` 与 `request: <id>`（有则显示）。
+- **多 location 隔离与去重**：存储按 location 分 key（`watches:<locationKey>` / `policies:<locationKey>`，见下节），各实例只读写自己的 key，不再互相覆盖规则；规则仍记录 `supervisor_directory`，只有 supervisor 会话所在 location 的插件实例处理与发送通知（规范化路径比较）。旧全局 `watches` 条目按 `supervisor_directory` 归属迁移到对应 location 的 key（无 directory 的旧规则兼容读取，不复制成多份）。
 - 若宿主事件流不提供 `experimental.job.updated` / shell 事件，`settled` 判定降级为执行事件 + 子会话 + 上下文中的 shell 消息。
 
 ## 权限与安全
@@ -210,7 +211,10 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 - `supervisor` 工具可见性：在 `session.hook("context")` 中按 `event.agent` 过滤——非 `supervisor` 删除全部 `supervisor_*`；`supervisor` 只保留 `supervisor_*` 与 `read` / `glob` / `grep`。工具 `execute` 内再次校验 `context.agent === "supervisor"`。
 - 不提供 shell / edit / write / apply_patch / subagent 给 supervisor。
 - 消息来源以 `[SUPERVISOR MESSAGE]` 信封标注；策略错误的拦截消息会说明原因与正确调用方式。
-- 不存储消息正文；`ctx.storage` 只保存 `policies` 与 `watches` 配置。
+- 不存储消息正文；`ctx.storage` 只保存 `policies` 与 `watches` 配置：
+  - 按 location 分 key：`policies:<locationKey>`、`watches:<locationKey>`（`locationKey` 为规范化 `ctx.location.directory` 的路径哈希；无 location 时为 `default`），避免多 location 插件实例共享同一 key 时互相覆盖规则/策略；
+  - 旧全局 `policies` / `watches` 兼容读取：带 `supervisor_directory` 的旧 watch 规则在加载时按目录归属迁移到本 location 的 key（保留其他 location 与无 directory 的旧规则）；无 `supervisor_directory` 的旧 watch 规则兼容所有 location 且不会被复制到各 location key（避免双通知），在对应规则被显式更新/删除时才清理旧 key 中同项；
+  - 旧 `policies` 条目兼容读取（session id 唯一），写入/删除时更新本 location key 并清理旧 key 中同项。
 
 ## 兼容性与限制
 
@@ -232,7 +236,7 @@ npm run build
 node --check dist/opencode-simple-supervisor.js
 ```
 
-- 单元测试：100 项通过。
+- 单元测试：104 项通过。
 - 构建需要 `bun`（`bun build`）。
 - 源码结构：
 

@@ -541,6 +541,20 @@ function formatSessionDetails(d) {
   return lines.join(`
 `);
 }
+function getPermissionRequestId(ev, data, sessionID) {
+  const d = data && typeof data === "object" ? data : {};
+  const base = (d.id || d.permissionID || d.requestID || "").toString().trim();
+  if (base)
+    return base;
+  if (ev && ev.id != null && String(ev.id).trim() !== "")
+    return String(ev.id);
+  const stamp = ev?.created ?? d.created ?? null;
+  if (stamp != null && stamp !== "")
+    return `perm:${sessionID}:${stamp}`;
+  const action = typeof d.action === "string" && d.action ? d.action : "unknown";
+  const resources = Array.isArray(d.resources) ? d.resources.slice(0, 3).join(",") : "";
+  return `perm:${sessionID}:${action}:${resources}`;
+}
 function formatWatchEventMessage({ event, targetDetails, extra = {} }) {
   const title = targetDetails?.title || "(\u65E0\u6807\u9898)";
   const id = targetDetails?.sessionID || extra.sessionID || "(\u672A\u77E5ID)";
@@ -552,9 +566,14 @@ function formatWatchEventMessage({ event, targetDetails, extra = {} }) {
     `session: ${title} (${id})`,
     `state: ${state} (outcome: ${outcome})`
   ];
-  if (event === "permission-waiting" && extra.action) {
-    const res = Array.isArray(extra.resources) && extra.resources.length > 0 ? ` (${extra.resources.slice(0, 3).join(", ")})` : "";
-    lines.push(`permission: ${extra.action}${res}`);
+  if (event === "permission-waiting") {
+    if (extra.action) {
+      const res = Array.isArray(extra.resources) && extra.resources.length > 0 ? ` (${extra.resources.slice(0, 3).join(", ")})` : "";
+      lines.push(`permission: ${extra.action}${res}`);
+    }
+    if (extra.requestID) {
+      lines.push(`request: ${extra.requestID}`);
+    }
   }
   lines.push("\u8BF7\u5224\u65AD\u662F\u5426\u9700\u8981\u5411\u7528\u6237\u6C47\u62A5\u6216\u505A\u540E\u7EED\u5904\u7406\u3002");
   return lines.join(`
@@ -684,11 +703,39 @@ function loadConfig(ctx) {
 }
 
 // src/store.js
+import path2 from "path";
+import { createHash } from "crypto";
 var POLICY_STORAGE_KEY = "policies";
 var WATCH_STORAGE_KEY = "watches";
 var STORE_VERSION = 1;
 function isPlainObject(v) {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+function normalizeLocationDirectory(directory) {
+  if (typeof directory !== "string" || directory.trim() === "")
+    return null;
+  const trimmed = directory.trim();
+  try {
+    return path2.resolve(trimmed);
+  } catch {
+    return trimmed;
+  }
+}
+function getLocationKey(directory) {
+  const normalized = normalizeLocationDirectory(directory);
+  if (!normalized)
+    return "default";
+  return createHash("sha256").update(normalized).digest("hex").slice(0, 16);
+}
+function getScopedStorageKey(baseKey, directory) {
+  return `${baseKey}:${getLocationKey(directory)}`;
+}
+function sameLocationDirectory(a, b) {
+  const na = normalizeLocationDirectory(a);
+  const nb = normalizeLocationDirectory(b);
+  if (!na || !nb)
+    return false;
+  return na === nb;
 }
 function parseEntries(raw, keyName) {
   if (raw == null)
@@ -719,6 +766,12 @@ function serializeEntries(map) {
     entries[key] = value;
   return { version: STORE_VERSION, entries };
 }
+function mergeMaps(baseMap, overrideMap) {
+  const merged = new Map(baseMap);
+  for (const [key, value] of overrideMap)
+    merged.set(key, value);
+  return merged;
+}
 function policyKey(sessionID, subagentKey) {
   return `${sessionID}|${subagentKey}`;
 }
@@ -727,7 +780,14 @@ function watchKey(supervisorSessionID, targetSessionID) {
 }
 function createStore(ctx) {
   const storage = ctx?.storage;
+  const ctxDirectory = ctx?.location?.directory ?? null;
+  const policyStorageKey = getScopedStorageKey(POLICY_STORAGE_KEY, ctxDirectory);
+  const watchStorageKey = getScopedStorageKey(WATCH_STORAGE_KEY, ctxDirectory);
+  let scopedPolicies = new Map;
+  let legacyPolicies = new Map;
   let policies = new Map;
+  let scopedWatches = new Map;
+  let legacyWatches = new Map;
   let watches = new Map;
   let loaded = false;
   let writeQueue = Promise.resolve();
@@ -746,21 +806,112 @@ function createStore(ctx) {
     }
     await storage.set(keyName, serializeEntries(map));
   }
+  async function removeKeyFromLegacyStorage(legacyKey, key) {
+    try {
+      if (!storage || typeof storage.get !== "function")
+        return false;
+      const raw = await storage.get(legacyKey);
+      const all = parseEntries(raw, legacyKey);
+      if (!all.has(key))
+        return false;
+      all.delete(key);
+      if (all.size === 0 && typeof storage.remove === "function") {
+        await storage.remove(legacyKey);
+      } else {
+        await storage.set(legacyKey, serializeEntries(all));
+      }
+      return true;
+    } catch (err) {
+      logError(ctx, `\u66F4\u65B0\u65E7 storage key "${legacyKey}" \u5931\u8D25:`, err);
+      return false;
+    }
+  }
+  function refreshMerged() {
+    policies = mergeMaps(legacyPolicies, scopedPolicies);
+    watches = mergeMaps(legacyWatches, scopedWatches);
+  }
   async function load() {
     try {
-      const rawPolicies = await storage?.get?.(POLICY_STORAGE_KEY);
-      policies = parseEntries(rawPolicies, POLICY_STORAGE_KEY);
+      const rawScopedPolicies = await storage?.get?.(policyStorageKey);
+      scopedPolicies = parseEntries(rawScopedPolicies, policyStorageKey);
     } catch (err) {
-      logError(ctx, `\u8BFB\u53D6 storage "${POLICY_STORAGE_KEY}" \u5931\u8D25\uFF0C\u4F7F\u7528\u7A7A\u7B56\u7565:`, err);
-      policies = new Map;
+      logError(ctx, `\u8BFB\u53D6 storage "${policyStorageKey}" \u5931\u8D25\uFF0C\u4F7F\u7528\u7A7A\u7B56\u7565:`, err);
+      scopedPolicies = new Map;
     }
     try {
-      const rawWatches = await storage?.get?.(WATCH_STORAGE_KEY);
-      watches = parseEntries(rawWatches, WATCH_STORAGE_KEY);
+      const rawLegacyPolicies = await storage?.get?.(POLICY_STORAGE_KEY);
+      legacyPolicies = parseEntries(rawLegacyPolicies, POLICY_STORAGE_KEY);
     } catch (err) {
-      logError(ctx, `\u8BFB\u53D6 storage "${WATCH_STORAGE_KEY}" \u5931\u8D25\uFF0C\u4F7F\u7528\u7A7A watch \u89C4\u5219:`, err);
-      watches = new Map;
+      logError(ctx, `\u8BFB\u53D6 storage "${POLICY_STORAGE_KEY}" \u5931\u8D25\uFF0C\u5FFD\u7565\u65E7\u7B56\u7565:`, err);
+      legacyPolicies = new Map;
     }
+    try {
+      const rawScopedWatches = await storage?.get?.(watchStorageKey);
+      scopedWatches = parseEntries(rawScopedWatches, watchStorageKey);
+    } catch (err) {
+      logError(ctx, `\u8BFB\u53D6 storage "${watchStorageKey}" \u5931\u8D25\uFF0C\u4F7F\u7528\u7A7A watch \u89C4\u5219:`, err);
+      scopedWatches = new Map;
+    }
+    const inheritedLegacyWatches = new Map;
+    try {
+      const rawLegacyWatches = await storage?.get?.(WATCH_STORAGE_KEY);
+      const allLegacyWatches = parseEntries(rawLegacyWatches, WATCH_STORAGE_KEY);
+      const toMigrate = new Map;
+      for (const [key, rule] of allLegacyWatches) {
+        const ruleDir = typeof rule.supervisor_directory === "string" ? rule.supervisor_directory.trim() : "";
+        if (!ruleDir) {
+          inheritedLegacyWatches.set(key, rule);
+        } else if (sameLocationDirectory(ruleDir, ctxDirectory)) {
+          toMigrate.set(key, rule);
+        }
+      }
+      if (toMigrate.size > 0) {
+        const nextScoped = new Map(scopedWatches);
+        const migratedKeys = [];
+        for (const [key, rule] of toMigrate) {
+          if (!nextScoped.has(key)) {
+            nextScoped.set(key, rule);
+            migratedKeys.push(key);
+          }
+        }
+        if (migratedKeys.length > 0) {
+          try {
+            await persist(watchStorageKey, nextScoped);
+            scopedWatches = nextScoped;
+            try {
+              if (storage && typeof storage.get === "function") {
+                const latestRaw = await storage.get(WATCH_STORAGE_KEY);
+                const latestAll = parseEntries(latestRaw, WATCH_STORAGE_KEY);
+                let removedAny = false;
+                for (const key of migratedKeys) {
+                  if (latestAll.delete(key))
+                    removedAny = true;
+                }
+                if (removedAny) {
+                  if (latestAll.size === 0 && typeof storage.remove === "function") {
+                    await storage.remove(WATCH_STORAGE_KEY);
+                  } else {
+                    await storage.set(WATCH_STORAGE_KEY, serializeEntries(latestAll));
+                  }
+                }
+              }
+            } catch (err) {
+              logError(ctx, `\u6E05\u7406\u65E7 watch key \u4E2D\u5DF2\u8FC1\u79FB\u9879\u5931\u8D25\uFF08\u65E7\u9879\u4ECD\u517C\u5BB9\u8BFB\u53D6\uFF09:`, err);
+            }
+          } catch (err) {
+            logError(ctx, `\u8FC1\u79FB\u65E7 watch \u89C4\u5219\u5230 "${watchStorageKey}" \u5931\u8D25\uFF0C\u6682\u6309\u65E7 key \u4F7F\u7528:`, err);
+            for (const key of migratedKeys) {
+              if (!scopedWatches.has(key))
+                inheritedLegacyWatches.set(key, toMigrate.get(key));
+            }
+          }
+        }
+      }
+    } catch (err) {
+      logError(ctx, `\u8BFB\u53D6 storage "${WATCH_STORAGE_KEY}" \u5931\u8D25\uFF0C\u5FFD\u7565\u65E7 watch \u89C4\u5219:`, err);
+    }
+    legacyWatches = inheritedLegacyWatches;
+    refreshMerged();
     loaded = true;
     return getStateSnapshot();
   }
@@ -799,10 +950,13 @@ function createStore(ctx) {
       updated_at: new Date().toISOString()
     };
     return enqueue(async () => {
-      const next = new Map(policies);
+      const next = new Map(scopedPolicies);
       next.set(key, entry);
-      await persist(POLICY_STORAGE_KEY, next);
-      policies = next;
+      await persist(policyStorageKey, next);
+      scopedPolicies = next;
+      legacyPolicies.delete(key);
+      await removeKeyFromLegacyStorage(POLICY_STORAGE_KEY, key);
+      refreshMerged();
       return { ...entry, session_id: sessionID, subagent: normalizedSubagent };
     });
   }
@@ -810,13 +964,21 @@ function createStore(ctx) {
     const normalizedSubagent = String(subagentKey ?? "").trim().toLowerCase();
     const key = policyKey(sessionID, normalizedSubagent);
     return enqueue(async () => {
-      if (!policies.has(key))
-        return false;
-      const next = new Map(policies);
-      next.delete(key);
-      await persist(POLICY_STORAGE_KEY, next);
-      policies = next;
-      return true;
+      const hadScoped = scopedPolicies.has(key);
+      const hadLegacy = legacyPolicies.has(key);
+      let removed = false;
+      if (hadScoped) {
+        const next = new Map(scopedPolicies);
+        next.delete(key);
+        await persist(policyStorageKey, next);
+        scopedPolicies = next;
+        removed = true;
+      }
+      legacyPolicies.delete(key);
+      if (await removeKeyFromLegacyStorage(POLICY_STORAGE_KEY, key))
+        removed = true;
+      refreshMerged();
+      return removed;
     });
   }
   function listWatches() {
@@ -834,14 +996,15 @@ function createStore(ctx) {
   }
   function setWatchRules(supervisorSessionID, targetSessionIDs, patch = {}) {
     return enqueue(async () => {
-      const next = new Map(watches);
+      const next = new Map(scopedWatches);
       const now = new Date().toISOString();
       const updated = [];
+      const touchedKeys = [];
       for (const targetSessionID of targetSessionIDs) {
         if (!targetSessionID || targetSessionID === supervisorSessionID)
           continue;
         const key = watchKey(supervisorSessionID, targetSessionID);
-        const prev = next.get(key) || null;
+        const prev = watches.get(key) || null;
         const events = patch.events !== undefined ? [...patch.events] : [...prev?.events || []];
         const interval = patch.interval_minutes !== undefined ? patch.interval_minutes : prev?.interval_minutes ?? null;
         let supervisorDirectory = patch.supervisor_directory !== undefined ? patch.supervisor_directory : prev?.supervisor_directory ?? null;
@@ -860,28 +1023,48 @@ function createStore(ctx) {
         };
         next.set(key, entry);
         updated.push({ ...entry, events: [...entry.events] });
+        touchedKeys.push(key);
       }
-      await persist(WATCH_STORAGE_KEY, next);
-      watches = next;
+      await persist(watchStorageKey, next);
+      scopedWatches = next;
+      for (const key of touchedKeys) {
+        legacyWatches.delete(key);
+        await removeKeyFromLegacyStorage(WATCH_STORAGE_KEY, key);
+      }
+      refreshMerged();
       return updated;
     });
   }
   function removeWatchRules(supervisorSessionID, targetSessionIDs) {
     return enqueue(async () => {
-      const next = new Map(watches);
+      const next = new Map(scopedWatches);
       const removed = [];
+      const removedKeys = [];
       for (const targetSessionID of targetSessionIDs) {
         const key = watchKey(supervisorSessionID, targetSessionID);
+        let existed = false;
         if (next.delete(key)) {
+          existed = true;
+        }
+        if (legacyWatches.has(key)) {
+          legacyWatches.delete(key);
+          existed = true;
+        }
+        if (existed) {
           removed.push({
             supervisor_session_id: supervisorSessionID,
             target_session_id: targetSessionID
           });
+          removedKeys.push(key);
         }
       }
       if (removed.length > 0) {
-        await persist(WATCH_STORAGE_KEY, next);
-        watches = next;
+        await persist(watchStorageKey, next);
+        scopedWatches = next;
+        for (const key of removedKeys) {
+          await removeKeyFromLegacyStorage(WATCH_STORAGE_KEY, key);
+        }
+        refreshMerged();
       }
       return removed;
     });
@@ -890,6 +1073,12 @@ function createStore(ctx) {
     load,
     isLoaded: () => loaded,
     getStateSnapshot,
+    storageKeys: () => ({
+      policies: policyStorageKey,
+      watches: watchStorageKey,
+      legacyPolicies: POLICY_STORAGE_KEY,
+      legacyWatches: WATCH_STORAGE_KEY
+    }),
     getPolicy,
     listPolicies,
     setPolicy,
@@ -906,7 +1095,7 @@ function createStore(ctx) {
 // src/agent.js
 import fs2 from "fs";
 import os2 from "os";
-import path2 from "path";
+import path3 from "path";
 var SUPERVISOR_AGENT_ID = "supervisor";
 var SUPERVISOR_AGENT_DESCRIPTION = "\u534F\u8C03\u8005\uFF1A\u7BA1\u7406\u591A\u4E2A\u4F1A\u8BDD\uFF08\u67E5\u770B\u72B6\u6001/\u8F93\u51FA\u3001\u5206\u6D3E\u6D88\u606F\u3001\u65B0\u5EFA/\u4E2D\u65AD\u4F1A\u8BDD\u3001\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u3001\u6309\u9700 watch\uFF09\uFF0C\u53EF\u7528\u53EA\u8BFB\u6587\u4EF6\u5DE5\u5177\uFF08read/glob/grep\uFF09\u67E5\u9879\u76EE\u4FE1\u606F\u4E0E\u6838\u9A8C\u7ED3\u679C\uFF0C\u4E0D\u76F4\u63A5\u6267\u884C\u4EFB\u52A1\u3002";
 var SUPERVISOR_PROMPT_MARKER = "\u4F60\u662F supervisor\uFF08\u534F\u8C03\u8005\uFF09";
@@ -1013,13 +1202,13 @@ function buildSupervisorPrompt(options = {}) {
 ${append}` : prompt;
 }
 function getUserAppendPromptPath() {
-  const base = typeof process.env.XDG_CONFIG_HOME === "string" && process.env.XDG_CONFIG_HOME.trim() ? process.env.XDG_CONFIG_HOME.trim() : path2.join(os2.homedir(), ".config");
-  return path2.join(base, "opencode", APPEND_PROMPT_DIR, APPEND_PROMPT_FILE);
+  const base = typeof process.env.XDG_CONFIG_HOME === "string" && process.env.XDG_CONFIG_HOME.trim() ? process.env.XDG_CONFIG_HOME.trim() : path3.join(os2.homedir(), ".config");
+  return path3.join(base, "opencode", APPEND_PROMPT_DIR, APPEND_PROMPT_FILE);
 }
 function getProjectAppendPromptPath(directory) {
   if (typeof directory !== "string" || directory.trim() === "")
     return null;
-  return path2.join(directory, ".opencode", APPEND_PROMPT_DIR, APPEND_PROMPT_FILE);
+  return path3.join(directory, ".opencode", APPEND_PROMPT_DIR, APPEND_PROMPT_FILE);
 }
 function loadSupervisorAppendPrompt(ctx) {
   const candidates = [];
@@ -2506,7 +2695,7 @@ function createStateTracker(ctx, _options = {}) {
         const sessionID = data.sessionID || data.sessionId;
         if (!sessionID)
           break;
-        const permissionID = data.id || data.permissionID || ev.id || `perm:${sessionID}:${ev.created ?? Date.now()}`;
+        const permissionID = getPermissionRequestId(ev, data, sessionID);
         pendingPermissions.set(permissionID, sessionID);
         break;
       }
@@ -2701,7 +2890,7 @@ function createStateTracker(ctx, _options = {}) {
 }
 
 // src/watch.js
-import path3 from "path";
+import path4 from "path";
 function ruleBelongsToLocation(ctx, rule) {
   const ruleDir = rule?.supervisor_directory;
   const ctxDir = ctx?.location?.directory;
@@ -2709,28 +2898,40 @@ function ruleBelongsToLocation(ctx, rule) {
     return true;
   if (typeof ctxDir !== "string" || ctxDir.trim() === "")
     return true;
-  return path3.resolve(ruleDir.trim()) === path3.resolve(ctxDir.trim());
+  return path4.resolve(ruleDir.trim()) === path4.resolve(ctxDir.trim());
 }
 function ruleKey(supervisorSessionID, targetSessionID) {
   return `${supervisorSessionID}|${targetSessionID}`;
 }
+function permissionRuleKey(supervisorSessionID, targetSessionID, requestID) {
+  return `${supervisorSessionID}|${targetSessionID}|${requestID}`;
+}
+function scheduledPermissionKey(targetSessionID, requestID) {
+  return `${targetSessionID}|${requestID}`;
+}
 function keyMatchesTarget(key, targetSessionID) {
-  const idx = key.indexOf("|");
-  if (idx === -1)
-    return false;
-  return key.slice(idx + 1) === targetSessionID;
+  return key.split("|")[1] === targetSessionID;
 }
 function keyMatchesSupervisor(key, supervisorSessionID) {
-  const idx = key.indexOf("|");
-  if (idx === -1)
-    return false;
-  return key.slice(0, idx) === supervisorSessionID;
+  return key.split("|")[0] === supervisorSessionID;
 }
-function createWatchManager(ctx, { store, stateApi }) {
+function extractPermissionRequestId(ev, data, sessionID) {
+  return getPermissionRequestId(ev, data, sessionID);
+}
+var DEFAULT_TIMINGS = {
+  settledRetryDelayMs: 800,
+  settledRetryMax: 2,
+  permissionDelayMs: 1500
+};
+function createWatchManager(ctx, { store, stateApi, timings } = {}) {
+  const timing = { ...DEFAULT_TIMINGS, ...timings || {} };
   let disposed = false;
   const timers = new Map;
   const notifiedSettled = new Set;
   const notifiedPermission = new Set;
+  const settledRetryTimers = new Map;
+  const scheduledPermissionChecks = new Map;
+  const repliedPermissions = new Set;
   function clearTimer(key) {
     const entry = timers.get(key);
     if (entry?.timer != null) {
@@ -2747,6 +2948,9 @@ function createWatchManager(ctx, { store, stateApi }) {
       delivery: "queue",
       metadata: { source: "opencode-simple-supervisor", ...metadata }
     });
+  }
+  function getTargetRules(targetSessionID, eventName) {
+    return store.listWatchesForTarget(targetSessionID).filter((r) => ruleBelongsToLocation(ctx, r) && r.supervisor_session_id !== targetSessionID && Array.isArray(r.events) && r.events.includes(eventName));
   }
   function scheduleRule(rule) {
     if (disposed)
@@ -2825,10 +3029,261 @@ function createWatchManager(ctx, { store, stateApi }) {
         scheduleRule(rule);
     }
   }
+  function clearSettledRetryTimer(targetSessionID) {
+    const entry = settledRetryTimers.get(targetSessionID);
+    if (!entry)
+      return;
+    if (entry.timer != null) {
+      try {
+        clearTimeout(entry.timer);
+      } catch {}
+    }
+    settledRetryTimers.delete(targetSessionID);
+  }
+  function scheduleSettledRetry(targetSessionID, nextAttempt) {
+    if (disposed)
+      return;
+    if (nextAttempt > timing.settledRetryMax)
+      return;
+    if (settledRetryTimers.has(targetSessionID))
+      return;
+    const timer = setTimeout(async () => {
+      if (disposed)
+        return;
+      if (!settledRetryTimers.has(targetSessionID))
+        return;
+      settledRetryTimers.delete(targetSessionID);
+      try {
+        await handleSettledCheck(ctx, targetSessionID, stateApi, { retryAttempt: nextAttempt });
+      } catch (err) {
+        logError(ctx, `watch settled \u91CD\u67E5\u5931\u8D25 ${targetSessionID}:`, err);
+      }
+    }, timing.settledRetryDelayMs);
+    if (timer && typeof timer.unref === "function")
+      timer.unref();
+    settledRetryTimers.set(targetSessionID, { timer, attempt: nextAttempt });
+  }
+  function clearSettledFlagsForTarget(targetSessionID) {
+    for (const key of Array.from(notifiedSettled)) {
+      if (keyMatchesTarget(key, targetSessionID))
+        notifiedSettled.delete(key);
+    }
+  }
+  async function handleSettledCheck(_ctxArg, sessionID, _stateApiArg, meta = {}) {
+    if (disposed || !sessionID)
+      return;
+    const target = sessionID;
+    const rules = getTargetRules(target, "settled");
+    if (rules.length === 0) {
+      clearSettledRetryTimer(target);
+      return;
+    }
+    let check;
+    try {
+      check = await stateApi.isSettledDetailed(target);
+    } catch (err) {
+      logError(ctx, `watch settled \u68C0\u67E5\u5F02\u5E38 ${target}:`, err);
+      return;
+    }
+    if (!check?.settled) {
+      log(ctx, `settled \u672A\u6EE1\u8DB3 ${target}: ${check?.reason || "unknown"}`);
+      const attempt = meta.retryAttempt ?? 0;
+      if (attempt < timing.settledRetryMax)
+        scheduleSettledRetry(target, attempt + 1);
+      return;
+    }
+    let details = null;
+    try {
+      details = await stateApi.getStatusDetails(target, {
+        includeOutput: true,
+        includeDescendants: false
+      });
+    } catch (err) {
+      logError(ctx, `watch \u8BFB\u53D6\u5DF2\u5C31\u7EEA\u4F1A\u8BDD\u8BE6\u60C5\u5931\u8D25 ${target}:`, err);
+      details = null;
+    }
+    const currentlySettled = Boolean(details && details.state === "idle" && details.outcome === "succeeded" && details.settled === true);
+    if (!currentlySettled) {
+      log(ctx, `watch settled \u53D1\u9001\u524D\u590D\u6838\u672A\u901A\u8FC7 ${target}: state=${details?.state ?? "unknown"} outcome=${details?.outcome ?? "unknown"} settled=${details?.settled}`);
+      const attempt = meta.retryAttempt ?? 0;
+      if (attempt < timing.settledRetryMax)
+        scheduleSettledRetry(target, attempt + 1);
+      return;
+    }
+    clearSettledRetryTimer(target);
+    const latestRules = getTargetRules(target, "settled");
+    for (const rule of latestRules) {
+      const key = ruleKey(rule.supervisor_session_id, target);
+      if (notifiedSettled.has(key))
+        continue;
+      notifiedSettled.add(key);
+      const text = formatWatchEventMessage({
+        event: "settled",
+        targetDetails: details
+      });
+      try {
+        await sendToSupervisor(rule.supervisor_session_id, text, {
+          kind: "watch-event",
+          event: "settled",
+          targetSessionID: target
+        });
+      } catch (err) {
+        logError(ctx, `watch settled \u901A\u77E5\u53D1\u9001\u5931\u8D25 supervisor=${rule.supervisor_session_id} target=${target}:`, err);
+        notifiedSettled.delete(key);
+      }
+    }
+  }
+  function cancelScheduledPermissionCheck(scheduleKey) {
+    const entry = scheduledPermissionChecks.get(scheduleKey);
+    if (!entry)
+      return false;
+    if (entry.timer != null) {
+      try {
+        clearTimeout(entry.timer);
+      } catch {}
+    }
+    scheduledPermissionChecks.delete(scheduleKey);
+    return true;
+  }
+  function cancelAllScheduledPermissionsForTarget(targetSessionID) {
+    for (const key of Array.from(scheduledPermissionChecks.keys())) {
+      if (key.split("|")[0] === targetSessionID)
+        cancelScheduledPermissionCheck(key);
+    }
+  }
+  function removeNotifiedPermissionForRequest(targetSessionID, requestID) {
+    const suffix = `|${targetSessionID}|${requestID}`;
+    for (const key of Array.from(notifiedPermission)) {
+      if (key.endsWith(suffix))
+        notifiedPermission.delete(key);
+    }
+  }
+  function clearPermissionFlagsForTarget(targetSessionID) {
+    for (const key of Array.from(notifiedPermission)) {
+      if (keyMatchesTarget(key, targetSessionID))
+        notifiedPermission.delete(key);
+    }
+  }
+  function hasNotifiedPermissionForRequest(targetSessionID, requestID) {
+    const suffix = `|${targetSessionID}|${requestID}`;
+    for (const key of notifiedPermission) {
+      if (key.endsWith(suffix))
+        return true;
+    }
+    return false;
+  }
+  function isRequestPending(targetSessionID, requestID) {
+    if (repliedPermissions.has(scheduledPermissionKey(targetSessionID, requestID)))
+      return false;
+    if (typeof stateApi.getPendingPermissionIds === "function") {
+      try {
+        const ids = stateApi.getPendingPermissionIds(targetSessionID);
+        if (Array.isArray(ids))
+          return ids.includes(requestID);
+      } catch (err) {
+        logError(ctx, `watch \u67E5\u8BE2 pending \u6743\u9650\u5931\u8D25 ${targetSessionID}:`, err);
+      }
+    }
+    if (typeof stateApi.hasPendingPermissions === "function") {
+      try {
+        return Boolean(stateApi.hasPendingPermissions(targetSessionID));
+      } catch (err) {
+        logError(ctx, `watch \u67E5\u8BE2 pending \u6743\u9650\u5931\u8D25 ${targetSessionID}:`, err);
+        return false;
+      }
+    }
+    return false;
+  }
+  async function checkAndNotifyPermission(targetSessionID, requestID, payload = {}) {
+    if (disposed)
+      return;
+    if (!isRequestPending(targetSessionID, requestID))
+      return;
+    if (getTargetRules(targetSessionID, "permission-waiting").length === 0)
+      return;
+    let details = null;
+    try {
+      details = await stateApi.getStatusDetails(targetSessionID, {
+        includeOutput: false,
+        includeDescendants: false
+      });
+    } catch (err) {
+      logError(ctx, `watch \u8BFB\u53D6\u6743\u9650\u7B49\u5F85\u4F1A\u8BDD\u72B6\u6001\u5931\u8D25 ${targetSessionID}:`, err);
+      details = null;
+    }
+    if (disposed || !isRequestPending(targetSessionID, requestID))
+      return;
+    const latestRules = getTargetRules(targetSessionID, "permission-waiting");
+    if (latestRules.length === 0)
+      return;
+    const baseDetails = details || {};
+    const targetDetails = {
+      ...baseDetails,
+      sessionID: targetSessionID,
+      title: baseDetails.title || stateApi.peekSession?.(targetSessionID)?.title || "(\u65E0\u6807\u9898)",
+      state: "permission-waiting"
+    };
+    const extra = {
+      sessionID: targetSessionID,
+      state: "permission-waiting",
+      action: typeof payload.action === "string" ? payload.action : null,
+      resources: Array.isArray(payload.resources) ? payload.resources : [],
+      requestID
+    };
+    for (const rule of latestRules) {
+      const key = permissionRuleKey(rule.supervisor_session_id, targetSessionID, requestID);
+      if (notifiedPermission.has(key))
+        continue;
+      notifiedPermission.add(key);
+      const text = formatWatchEventMessage({
+        event: "permission-waiting",
+        targetDetails,
+        extra
+      });
+      try {
+        await sendToSupervisor(rule.supervisor_session_id, text, {
+          kind: "watch-event",
+          event: "permission-waiting",
+          targetSessionID,
+          requestID
+        });
+      } catch (err) {
+        logError(ctx, `watch \u6743\u9650\u7B49\u5F85\u901A\u77E5\u53D1\u9001\u5931\u8D25 supervisor=${rule.supervisor_session_id} target=${targetSessionID}:`, err);
+        notifiedPermission.delete(key);
+      }
+    }
+  }
+  function schedulePermissionCheck(targetSessionID, requestID, payload) {
+    if (disposed)
+      return;
+    const sKey = scheduledPermissionKey(targetSessionID, requestID);
+    if (scheduledPermissionChecks.has(sKey))
+      return;
+    if (hasNotifiedPermissionForRequest(targetSessionID, requestID))
+      return;
+    if (getTargetRules(targetSessionID, "permission-waiting").length === 0)
+      return;
+    repliedPermissions.delete(sKey);
+    const timer = setTimeout(async () => {
+      if (disposed)
+        return;
+      if (!scheduledPermissionChecks.has(sKey))
+        return;
+      scheduledPermissionChecks.delete(sKey);
+      try {
+        await checkAndNotifyPermission(targetSessionID, requestID, payload);
+      } catch (err) {
+        logError(ctx, `watch \u6743\u9650\u7B49\u5F85\u901A\u77E5\u5904\u7406\u5931\u8D25 target=${targetSessionID}:`, err);
+      }
+    }, timing.permissionDelayMs);
+    if (timer && typeof timer.unref === "function")
+      timer.unref();
+    scheduledPermissionChecks.set(sKey, { timer });
+  }
   async function notifyEvent(eventName, targetSessionID, extra = {}) {
     if (!targetSessionID)
       return;
-    const rules = store.listWatchesForTarget(targetSessionID).filter((r) => ruleBelongsToLocation(ctx, r) && r.supervisor_session_id !== targetSessionID && Array.isArray(r.events) && r.events.includes(eventName));
+    const rules = getTargetRules(targetSessionID, eventName);
     if (rules.length === 0)
       return;
     let details = null;
@@ -2839,23 +3294,18 @@ function createWatchManager(ctx, { store, stateApi }) {
       });
     } catch (err) {
       logError(ctx, `watch \u8BFB\u53D6\u76EE\u6807\u4F1A\u8BDD\u72B6\u6001\u5931\u8D25 ${targetSessionID}:`, err);
-      details = {
-        sessionID: targetSessionID,
-        title: stateApi.peekSession?.(targetSessionID)?.title || "(\u65E0\u6807\u9898)",
-        state: eventName === "permission-waiting" ? "permission-waiting" : extra.state || eventName,
-        outcome: extra.outcome ?? null
-      };
+      details = null;
     }
+    const targetDetails = details || {
+      sessionID: targetSessionID,
+      title: stateApi.peekSession?.(targetSessionID)?.title || "(\u65E0\u6807\u9898)",
+      state: extra.state || eventName,
+      outcome: extra.outcome ?? null
+    };
     for (const rule of rules) {
-      const key = ruleKey(rule.supervisor_session_id, targetSessionID);
-      if (eventName === "permission-waiting") {
-        if (notifiedPermission.has(key))
-          continue;
-        notifiedPermission.add(key);
-      }
       const text = formatWatchEventMessage({
         event: eventName,
-        targetDetails: details,
+        targetDetails,
         extra: { ...extra, sessionID: targetSessionID }
       });
       try {
@@ -2866,21 +3316,7 @@ function createWatchManager(ctx, { store, stateApi }) {
         });
       } catch (err) {
         logError(ctx, `watch \u901A\u77E5\u53D1\u9001\u5931\u8D25 supervisor=${rule.supervisor_session_id} target=${targetSessionID} event=${eventName}:`, err);
-        if (eventName === "permission-waiting")
-          notifiedPermission.delete(key);
       }
-    }
-  }
-  function clearSettledFlagsForTarget(targetSessionID) {
-    for (const key of Array.from(notifiedSettled)) {
-      if (keyMatchesTarget(key, targetSessionID))
-        notifiedSettled.delete(key);
-    }
-  }
-  function clearPermissionFlagsForTarget(targetSessionID) {
-    for (const key of Array.from(notifiedPermission)) {
-      if (keyMatchesTarget(key, targetSessionID))
-        notifiedPermission.delete(key);
     }
   }
   function clearFlagsForSupervisor(supervisorSessionID, targetSessionIDs) {
@@ -2903,14 +3339,17 @@ function createWatchManager(ctx, { store, stateApi }) {
     const data = ev.data && typeof ev.data === "object" ? ev.data : {};
     const target = data.sessionID || data.id;
     if (type === "session.execution.started") {
-      if (target)
+      if (target) {
         clearSettledFlagsForTarget(target);
+        clearSettledRetryTimer(target);
+      }
       return;
     }
     if (type === "session.status") {
       const status = typeof data.status === "string" ? data.status : data.info?.status;
       if (target && (status === "running" || status === "busy")) {
         clearSettledFlagsForTarget(target);
+        clearSettledRetryTimer(target);
       }
       return;
     }
@@ -2923,73 +3362,29 @@ function createWatchManager(ctx, { store, stateApi }) {
       return;
     }
     if (type === "permission.asked") {
-      await notifyEvent("permission-waiting", target, {
-        state: "permission-waiting",
+      if (!target)
+        return;
+      const requestID = extractPermissionRequestId(ev, data, target);
+      schedulePermissionCheck(target, requestID, {
         action: typeof data.action === "string" ? data.action : null,
         resources: Array.isArray(data.resources) ? data.resources : []
       });
       return;
     }
     if (type === "permission.replied") {
-      if (target && !stateApi.hasPendingPermissions(target)) {
+      if (!target)
+        return;
+      const requestID = data.id || data.permissionID || data.requestID || null;
+      if (requestID) {
+        const sKey = scheduledPermissionKey(target, requestID);
+        cancelScheduledPermissionCheck(sKey);
+        repliedPermissions.add(sKey);
+        removeNotifiedPermissionForRequest(target, requestID);
+      } else {
+        cancelAllScheduledPermissionsForTarget(target);
         clearPermissionFlagsForTarget(target);
       }
       return;
-    }
-  }
-  async function handleSettledCheck(_ctxArg, sessionID, _stateApiArg) {
-    if (disposed || !sessionID)
-      return;
-    const target = sessionID;
-    const rules = store.listWatchesForTarget(target).filter((r) => ruleBelongsToLocation(ctx, r) && r.supervisor_session_id !== target && Array.isArray(r.events) && r.events.includes("settled"));
-    if (rules.length === 0)
-      return;
-    let check;
-    try {
-      check = await stateApi.isSettledDetailed(target);
-    } catch (err) {
-      logError(ctx, `watch settled \u68C0\u67E5\u5F02\u5E38 ${target}:`, err);
-      return;
-    }
-    if (!check?.settled) {
-      log(ctx, `settled \u672A\u6EE1\u8DB3 ${target}: ${check?.reason || "unknown"}`);
-      return;
-    }
-    let details;
-    try {
-      details = await stateApi.getStatusDetails(target, {
-        includeOutput: true,
-        includeDescendants: false
-      });
-    } catch (err) {
-      logError(ctx, `watch \u8BFB\u53D6\u5DF2\u5C31\u7EEA\u4F1A\u8BDD\u8BE6\u60C5\u5931\u8D25 ${target}:`, err);
-      details = {
-        sessionID: target,
-        title: stateApi.peekSession?.(target)?.title || "(\u65E0\u6807\u9898)",
-        state: "idle",
-        outcome: "succeeded",
-        lastOutput: null
-      };
-    }
-    for (const rule of rules) {
-      const key = ruleKey(rule.supervisor_session_id, target);
-      if (notifiedSettled.has(key))
-        continue;
-      notifiedSettled.add(key);
-      const text = formatWatchEventMessage({
-        event: "settled",
-        targetDetails: details
-      });
-      try {
-        await sendToSupervisor(rule.supervisor_session_id, text, {
-          kind: "watch-event",
-          event: "settled",
-          targetSessionID: target
-        });
-      } catch (err) {
-        logError(ctx, `watch settled \u901A\u77E5\u53D1\u9001\u5931\u8D25 supervisor=${rule.supervisor_session_id} target=${target}:`, err);
-        notifiedSettled.delete(key);
-      }
     }
   }
   function dispose() {
@@ -2997,8 +3392,16 @@ function createWatchManager(ctx, { store, stateApi }) {
     for (const key of Array.from(timers.keys()))
       clearTimer(key);
     timers.clear();
+    for (const target of Array.from(settledRetryTimers.keys()))
+      clearSettledRetryTimer(target);
+    settledRetryTimers.clear();
+    for (const key of Array.from(scheduledPermissionChecks.keys())) {
+      cancelScheduledPermissionCheck(key);
+    }
+    scheduledPermissionChecks.clear();
     notifiedSettled.clear();
     notifiedPermission.clear();
+    repliedPermissions.clear();
   }
   return {
     syncTimers,
@@ -3008,6 +3411,7 @@ function createWatchManager(ctx, { store, stateApi }) {
     clearSettledFlagsForTarget,
     dispose,
     _getTimerCount: () => timers.size,
+    _getPendingRetryCount: () => settledRetryTimers.size + scheduledPermissionChecks.size,
     _getNotifiedState: () => ({
       settled: new Set(notifiedSettled),
       permission: new Set(notifiedPermission)

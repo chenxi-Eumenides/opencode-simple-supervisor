@@ -35,11 +35,17 @@ function fakeCtx({ syntheticImpl, locationDirectory = "/tmp/demo" } = {}) {
   };
 }
 
-function fakeStateApi({ details, settled = true, pendingSessions = new Set() } = {}) {
+function fakeStateApi({
+  details,
+  settled = true,
+  pendingSessions = new Set(),
+  pendingRequests = new Map(),
+} = {}) {
   const calls = { settledChecks: [], statusDetails: [] };
   return {
     calls,
     pendingSessions,
+    pendingRequests,
     settledResult: { settled, reason: settled ? "ok" : "not ready" },
     details: details || {
       sessionID: "ses_target",
@@ -52,7 +58,12 @@ function fakeStateApi({ details, settled = true, pendingSessions = new Set() } =
       descendantCount: 0,
     },
     hasPendingPermissions(id) {
-      return pendingSessions.has(id);
+      if (pendingSessions.has(id)) return true;
+      const set = pendingRequests.get(id);
+      return Boolean(set && set.size > 0);
+    },
+    getPendingPermissionIds(id) {
+      return Array.from(pendingRequests.get(id) || []);
     },
     async isSettledDetailed() {
       calls.settledChecks.push(true);
@@ -66,6 +77,10 @@ function fakeStateApi({ details, settled = true, pendingSessions = new Set() } =
       return { id, title: "缓存标题" };
     },
   };
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 const RULE_SETTLED = {
@@ -191,7 +206,8 @@ test("failed / interrupted 仅在规则订阅时通知", async () => {
   watch.dispose();
 });
 
-test("permission-waiting 通知去重，权限回复后重置", async () => {
+test("permission-waiting：瞬时已回复不通知、持续 pending 按请求去重、新请求可再通知", async () => {
+  const timings = { permissionDelayMs: 15, settledRetryDelayMs: 10, settledRetryMax: 1 };
   const ctx = fakeCtx();
   const store = fakeStore([
     {
@@ -201,53 +217,203 @@ test("permission-waiting 通知去重，权限回复后重置", async () => {
       interval_minutes: null,
     },
   ]);
-  const stateApi = fakeStateApi();
-  const watch = createWatchManager(ctx, { store, stateApi });
+  const pendingRequests = new Map([["ses_target", new Set()]]);
+  const stateApi = fakeStateApi({ pendingRequests });
+  const watch = createWatchManager(ctx, { store, stateApi, timings });
 
+  // 1) asked 后很快 replied（pending 已清）-> 延迟检查后不通知
+  pendingRequests.get("ses_target").add("p_fast");
   await watch.handleSessionEvent(
     ctx,
-    { type: "permission.asked", data: { sessionID: "ses_target", id: "p1", action: "bash", resources: ["ls"] } },
+    { type: "permission.asked", data: { sessionID: "ses_target", id: "p_fast", action: "bash" } },
     stateApi,
   );
+  pendingRequests.get("ses_target").delete("p_fast");
+  await watch.handleSessionEvent(
+    ctx,
+    { type: "permission.replied", data: { sessionID: "ses_target", id: "p_fast" } },
+    stateApi,
+  );
+  await wait(40);
+  assert.equal(ctx.calls.length, 0);
+
+  // 2) 即使 pending 未及时清理，replied 记录也会阻止通知
+  pendingRequests.get("ses_target").add("p_race");
+  await watch.handleSessionEvent(
+    ctx,
+    { type: "permission.asked", data: { sessionID: "ses_target", id: "p_race", action: "bash" } },
+    stateApi,
+  );
+  await watch.handleSessionEvent(
+    ctx,
+    { type: "permission.replied", data: { sessionID: "ses_target", id: "p_race" } },
+    stateApi,
+  );
+  await wait(40);
+  assert.equal(ctx.calls.length, 0);
+  pendingRequests.get("ses_target").delete("p_race");
+
+  // 3) asked 后持续 pending -> 通知一次；重复 asked 不重复通知
+  pendingRequests.get("ses_target").add("p1");
+  await watch.handleSessionEvent(
+    ctx,
+    {
+      type: "permission.asked",
+      data: { sessionID: "ses_target", id: "p1", action: "bash", resources: ["rm -rf /tmp/x"] },
+    },
+    stateApi,
+  );
+  await watch.handleSessionEvent(
+    ctx,
+    { type: "permission.asked", data: { sessionID: "ses_target", id: "p1", action: "bash" } },
+    stateApi,
+  );
+  await wait(40);
   assert.equal(ctx.calls.length, 1);
   assert.ok(ctx.calls[0].text.includes("event: permission-waiting"));
-  assert.ok(ctx.calls[0].text.includes("permission: bash"));
+  assert.ok(ctx.calls[0].text.includes("state: permission-waiting"));
+  assert.ok(ctx.calls[0].text.includes("permission: bash (rm -rf /tmp/x)"));
+  assert.ok(ctx.calls[0].text.includes("request: p1"));
+  assert.equal(ctx.calls[0].metadata.requestID, "p1");
 
-  // 同一轮再次 asked 不重复通知
+  // 已通知的同一请求再次 asked 不重复
+  await watch.handleSessionEvent(
+    ctx,
+    { type: "permission.asked", data: { sessionID: "ses_target", id: "p1", action: "bash" } },
+    stateApi,
+  );
+  await wait(40);
+  assert.equal(ctx.calls.length, 1);
+
+  // 4) 同一会话出现新请求 id（p1 仍 pending）-> 可再次通知新请求
+  pendingRequests.get("ses_target").add("p2");
   await watch.handleSessionEvent(
     ctx,
     { type: "permission.asked", data: { sessionID: "ses_target", id: "p2", action: "edit" } },
     stateApi,
   );
-  assert.equal(ctx.calls.length, 1);
-
-  // 仍有未决权限时 replied 不清除去重标记
-  stateApi.pendingSessions.add("ses_target");
-  await watch.handleSessionEvent(
-    ctx,
-    { type: "permission.replied", data: { sessionID: "ses_target", id: "p1" } },
-    stateApi,
-  );
-  await watch.handleSessionEvent(
-    ctx,
-    { type: "permission.asked", data: { sessionID: "ses_target", id: "p3", action: "bash" } },
-    stateApi,
-  );
-  assert.equal(ctx.calls.length, 1);
-
-  // 全部权限已回复后再次 asked 可重新通知
-  stateApi.pendingSessions.delete("ses_target");
-  await watch.handleSessionEvent(
-    ctx,
-    { type: "permission.replied", data: { sessionID: "ses_target", id: "p3" } },
-    stateApi,
-  );
-  await watch.handleSessionEvent(
-    ctx,
-    { type: "permission.asked", data: { sessionID: "ses_target", id: "p4", action: "bash" } },
-    stateApi,
-  );
+  await wait(40);
   assert.equal(ctx.calls.length, 2);
+  assert.ok(ctx.calls[1].text.includes("permission: edit"));
+  assert.ok(ctx.calls[1].text.includes("request: p2"));
+  assert.equal(ctx.calls[1].metadata.requestID, "p2");
+
+  // 5) replied 清理该请求记录；后续新请求 p3 正常通知
+  pendingRequests.get("ses_target").delete("p2");
+  await watch.handleSessionEvent(
+    ctx,
+    { type: "permission.replied", data: { sessionID: "ses_target", id: "p2" } },
+    stateApi,
+  );
+  pendingRequests.get("ses_target").add("p3");
+  await watch.handleSessionEvent(
+    ctx,
+    { type: "permission.asked", data: { sessionID: "ses_target", id: "p3", action: "read" } },
+    stateApi,
+  );
+  await wait(40);
+  assert.equal(ctx.calls.length, 3);
+  assert.ok(ctx.calls[2].text.includes("request: p3"));
+  watch.dispose();
+});
+
+test("settled 竞态：复核时目标重新 running 不发通知；后续真正 idle 才通知且只一次", async () => {
+  const timings = { settledRetryDelayMs: 10, settledRetryMax: 1, permissionDelayMs: 20 };
+  const ctx = fakeCtx();
+  const store = fakeStore([RULE_SETTLED]);
+  const stateApi = fakeStateApi();
+  let phase = "race";
+  stateApi.isSettledDetailed = async () => ({ settled: true, reason: "ok" });
+  stateApi.getStatusDetails = async () => {
+    if (phase === "race") {
+      return {
+        sessionID: "ses_target",
+        title: "目标会话",
+        state: "running",
+        outcome: "succeeded",
+        settled: false,
+        lastOutput: null,
+      };
+    }
+    return {
+      sessionID: "ses_target",
+      title: "目标会话",
+      state: "idle",
+      outcome: "succeeded",
+      settled: true,
+      lastOutput: { preview: "完成" },
+    };
+  };
+  const watch = createWatchManager(ctx, { store, stateApi, timings });
+
+  // 判定时看似 settled，但发送前实时读取发现又 running -> 不发送
+  await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  assert.equal(ctx.calls.length, 0);
+
+  // 稍后再次 settled（实时读取为 idle/succeeded/settled）-> 通知一次，文本为最新状态
+  phase = "idle";
+  await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  assert.equal(ctx.calls.length, 1);
+  assert.ok(ctx.calls[0].text.includes("event: settled"));
+  assert.ok(ctx.calls[0].text.includes("state: idle (outcome: succeeded)"));
+  assert.ok(!ctx.calls[0].text.includes("state: running"));
+
+  // 重复事件不重复（含迟到重查定时器）
+  await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  await wait(40);
+  assert.equal(ctx.calls.length, 1);
+
+  // 重新进入 running 清除标记；下一次真正 settle 可再次通知
+  await watch.handleSessionEvent(
+    ctx,
+    { type: "session.execution.started", data: { sessionID: "ses_target" } },
+    stateApi,
+  );
+  await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  assert.equal(ctx.calls.length, 2);
+  watch.dispose();
+});
+
+test("settled 复核未通过时短暂重查：恢复 idle 后通知一次，迟到定时器不重复", async () => {
+  const timings = { settledRetryDelayMs: 15, settledRetryMax: 2, permissionDelayMs: 20 };
+  const ctx = fakeCtx();
+  const store = fakeStore([RULE_SETTLED]);
+  const stateApi = fakeStateApi();
+  let phase = "running";
+  stateApi.isSettledDetailed = async () => ({ settled: true, reason: "ok" });
+  stateApi.getStatusDetails = async () =>
+    phase === "running"
+      ? {
+          sessionID: "ses_target",
+          title: "目标会话",
+          state: "running",
+          outcome: "succeeded",
+          settled: false,
+          lastOutput: null,
+        }
+      : {
+          sessionID: "ses_target",
+          title: "目标会话",
+          state: "idle",
+          outcome: "succeeded",
+          settled: true,
+          lastOutput: { preview: "完成" },
+        };
+  const watch = createWatchManager(ctx, { store, stateApi, timings });
+
+  await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  assert.equal(ctx.calls.length, 0);
+  assert.equal(watch._getPendingRetryCount(), 1);
+
+  // 重查前目标恢复 idle/settled -> 重查时发送一次
+  phase = "idle";
+  await wait(40);
+  assert.equal(ctx.calls.length, 1);
+  assert.ok(ctx.calls[0].text.includes("state: idle (outcome: succeeded)"));
+  // 后续额外等待不会因迟到定时器重复发送
+  await wait(60);
+  assert.equal(ctx.calls.length, 1);
+  assert.equal(watch._getPendingRetryCount(), 0);
   watch.dispose();
 });
 

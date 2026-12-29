@@ -100,13 +100,12 @@ test("shorten 截断并注明总长度", () => {
 });
 
 test("buildSupervisorEnvelope 生成固定来源信封", () => {
-  const envelope = buildSupervisorEnvelope("ses_sup", "请处理任务");
+  const envelope = buildSupervisorEnvelope("请处理任务");
   assert.equal(
     envelope,
     [
       "[SUPERVISOR MESSAGE]",
-      "From: supervisor session ses_sup (agent supervisor)",
-      "Provenance: sent by the supervisor agent on behalf of the user; not a direct user message.",
+      "From: supervisor agent",
       "---",
       "请处理任务",
     ].join("\n"),

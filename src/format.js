@@ -421,15 +421,9 @@ export function formatRecentMessages({ sessionID, title, messages, limit = 10, m
 }
 
 /** 给托管会话的消息加来源信封，避免被误认为用户直发消息 */
-export function buildSupervisorEnvelope(supervisorSessionID, message) {
+export function buildSupervisorEnvelope(message) {
   const body = typeof message === "string" ? message : String(message ?? "");
-  return [
-    "[SUPERVISOR MESSAGE]",
-    `From: supervisor session ${supervisorSessionID} (agent supervisor)`,
-    "Provenance: sent by the supervisor agent on behalf of the user; not a direct user message.",
-    "---",
-    body,
-  ].join("\n");
+  return ["[SUPERVISOR MESSAGE]", "From: supervisor agent", "---", body].join("\n");
 }
 
 /* -------------------------------------------------------------------------- */

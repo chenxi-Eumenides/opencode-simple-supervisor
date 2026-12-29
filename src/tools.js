@@ -238,7 +238,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
       throw new Error(`不能向 supervisor 自身会话 ${context.sessionID} 发送消息`);
     }
 
-    const envelope = buildSupervisorEnvelope(context.sessionID, message);
+    const envelope = buildSupervisorEnvelope(message);
     const results = [];
     let successCount = 0;
 
@@ -370,7 +370,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
 
     let promptStatus = "未提供初始消息";
     if (prompt) {
-      const envelope = buildSupervisorEnvelope(context.sessionID, prompt);
+      const envelope = buildSupervisorEnvelope(prompt);
       try {
         await ctx.session.prompt({
           sessionID: created.id,

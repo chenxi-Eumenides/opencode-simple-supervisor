@@ -372,15 +372,9 @@ ${formatted.join(`
 
 `)}`;
 }
-function buildSupervisorEnvelope(supervisorSessionID, message) {
+function buildSupervisorEnvelope(message) {
   const body = typeof message === "string" ? message : String(message ?? "");
-  return [
-    "[SUPERVISOR MESSAGE]",
-    `From: supervisor session ${supervisorSessionID} (agent supervisor)`,
-    "Provenance: sent by the supervisor agent on behalf of the user; not a direct user message.",
-    "---",
-    body
-  ].join(`
+  return ["[SUPERVISOR MESSAGE]", "From: supervisor agent", "---", body].join(`
 `);
 }
 function filterOutSupervisorSessions(sessions) {
@@ -1331,7 +1325,7 @@ ${shorten(text, 12000)}`;
     if (targets.includes(context.sessionID)) {
       throw new Error(`\u4E0D\u80FD\u5411 supervisor \u81EA\u8EAB\u4F1A\u8BDD ${context.sessionID} \u53D1\u9001\u6D88\u606F`);
     }
-    const envelope = buildSupervisorEnvelope(context.sessionID, message);
+    const envelope = buildSupervisorEnvelope(message);
     const results = [];
     let successCount = 0;
     for (const target of targets) {
@@ -1455,7 +1449,7 @@ ${lines.join(`
     });
     let promptStatus = "\u672A\u63D0\u4F9B\u521D\u59CB\u6D88\u606F";
     if (prompt) {
-      const envelope = buildSupervisorEnvelope(context.sessionID, prompt);
+      const envelope = buildSupervisorEnvelope(prompt);
       try {
         await ctx.session.prompt({
           sessionID: created.id,

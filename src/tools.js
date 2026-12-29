@@ -1,4 +1,4 @@
-// 注册 17 个 supervisor_* 工具，并注册按 agent 隔离工具可见性的 context hook
+// 注册 16 个 supervisor_* 工具，并注册按 agent 隔离工具可见性的 context hook
 import path from "node:path";
 import {
   logError,
@@ -31,7 +31,6 @@ import {
 
 export const SUPERVISOR_TOOL_NAMES = [
   "supervisor_list_sessions",
-  "supervisor_list_models",
   "supervisor_get_session_status",
   "supervisor_get_session_details",
   "supervisor_read_messages",
@@ -178,11 +177,10 @@ function makeHandlers(ctx, { config, store, state, watch }) {
   }
 
   // 自动 watch：无规则则添加默认三事件；已有规则则补齐缺失的默认事件（保留其他事件与周期）；失败不阻断主流程
-  async function ensureAutoWatch(supervisorSessionID, targets, context) {
+  // 注意：不改动 interval，因此不调用 watch.syncTimers（避免频繁派发重置其他周期规则）
+  async function ensureAutoWatch(supervisorSessionID, targets) {
     const result = { added: [], updated: [], existing: [], failed: [] };
-    const supDir = resolveSupervisorDirectory(context);
     const canSet = store && typeof store.setWatchRules === "function";
-    let addedAny = false;
     for (const target of targets) {
       if (!target || target === supervisorSessionID) continue;
       let existingRule = null;
@@ -219,10 +217,8 @@ function makeHandlers(ctx, { config, store, state, watch }) {
         try {
           await store.setWatchRules(supervisorSessionID, [target], {
             events: merged,
-            supervisor_directory: existingRule.supervisor_directory ?? supDir,
           });
           result.updated.push({ target, events: merged, addedEvents });
-          addedAny = true;
         } catch (err) {
           logError(ctx, `补齐已有 watch 规则失败 ${target}:`, err);
           result.failed.push({ target, error: err instanceof Error ? err.message : String(err) });
@@ -236,20 +232,11 @@ function makeHandlers(ctx, { config, store, state, watch }) {
       try {
         await store.setWatchRules(supervisorSessionID, [target], {
           events: [...AUTO_WATCH_EVENTS],
-          supervisor_directory: supDir,
         });
         result.added.push(target);
-        addedAny = true;
       } catch (err) {
         logError(ctx, `自动开启 watch 失败 ${target}:`, err);
         result.failed.push({ target, error: err instanceof Error ? err.message : String(err) });
-      }
-    }
-    if (addedAny && watch && typeof watch.syncTimers === "function") {
-      try {
-        watch.syncTimers(ctx);
-      } catch (err) {
-        logError(ctx, "同步 watch 定时器失败:", err);
       }
     }
     return result;
@@ -295,58 +282,6 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     }
     lines.push("可用 supervisor_list_watches 查看当前监听；需要自定义事件/周期或关闭时用 supervisor_watch。");
     return lines;
-  }
-
-  /* 0. supervisor_list_models */
-  async function listModels(input) {
-    const directory = optionalString(input.directory, "directory") || ctx.location?.directory || null;
-    const provider = optionalString(input.provider, "provider");
-    const filter = optionalString(input.filter, "filter");
-    const includeVariants = input.include_variants !== false;
-    const includeDisabled = input.include_disabled === true;
-
-    if (!ctx.model || typeof ctx.model.list !== "function") {
-      throw new Error("宿主未提供 ctx.model.list，无法列出可用模型");
-    }
-
-    const attempts = [];
-    if (directory) attempts.push({ location: { directory } });
-    attempts.push(undefined);
-    let sawResponse = false;
-    let lastError = null;
-    let lastEntries = [];
-    for (const arg of attempts) {
-      try {
-        const res = arg ? await ctx.model.list(arg) : await ctx.model.list();
-        sawResponse = true;
-        const entries = normalizeModelEntries(res);
-        if (entries.length > 0) {
-          return formatModelList({
-            entries,
-            directory,
-            provider,
-            filter,
-            includeVariants,
-            includeDisabled,
-          });
-        }
-        lastEntries = entries;
-      } catch (err) {
-        lastError = err;
-        logError(ctx, `读取模型列表失败${arg ? `（${arg.location?.directory}）` : "（全局）"}:`, err);
-      }
-    }
-    if (!sawResponse && lastError) {
-      throw new Error(`读取模型列表失败：${lastError instanceof Error ? lastError.message : String(lastError)}`);
-    }
-    return formatModelList({
-      entries: lastEntries,
-      directory,
-      provider,
-      filter,
-      includeVariants,
-      includeDisabled,
-    });
   }
 
   /* 1. supervisor_list_sessions */
@@ -645,7 +580,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
       throw new Error(`所有目标均发送失败（不等待目标执行）：\n${lines.join("\n")}`);
     }
     const autoWatchResult = autoWatch
-      ? await ensureAutoWatch(context.sessionID, successTargets, context)
+      ? await ensureAutoWatch(context.sessionID, successTargets)
       : null;
     return [
       `已向 ${successCount}/${targets.length} 个会话发送消息（不等待执行完成，delivery=${delivery}）：`,
@@ -657,6 +592,9 @@ function makeHandlers(ctx, { config, store, state, watch }) {
   /* 5. supervisor_create_session */
   async function createSession(input, context) {
     const title = optionalString(input.title, "title");
+    if (title && title.length > 200) {
+      throw new Error(`title 过长（${title.length} 字符），最大 200 字符`);
+    }
     const directory = optionalString(input.directory, "directory");
     if (input.prompt !== undefined && input.prompt !== null && typeof input.prompt !== "string") {
       throw new Error("prompt 必须是字符串");
@@ -673,6 +611,11 @@ function makeHandlers(ctx, { config, store, state, watch }) {
       if (typeof input.agent !== "string") throw new Error("agent 必须是字符串");
       const trimmedAgent = input.agent.trim();
       if (trimmedAgent) agentName = trimmedAgent;
+    }
+    if (String(agentName).trim().toLowerCase() === "supervisor") {
+      throw new Error(
+        "不能通过 supervisor_create_session 创建 agent=supervisor 的会话；supervisor 自身会话由插件自动创建/管理，请使用其他 agent",
+      );
     }
 
     let modelRef = null;
@@ -703,6 +646,59 @@ function makeHandlers(ctx, { config, store, state, watch }) {
       throw new Error("创建会话失败：session.create 未返回有效的会话 ID");
     }
     created = { ...created, id: created.id };
+
+    // 传 title：创建后立即回读确认标题，不符则 update 修正并再次回读；未确认前不发 prompt（避免宿主自动命名）
+    let confirmedTitle = null;
+    if (title) {
+      try {
+        const readRes = await ctx.session.get({ sessionID: created.id });
+        const refreshed = readRes?.data ?? readRes;
+        if (refreshed && typeof refreshed === "object") {
+          created = { ...created, ...refreshed, id: created.id };
+        }
+      } catch (err) {
+        logError(ctx, `创建会话后回读会话信息失败 ${created.id}:`, err);
+      }
+      let actualTitle = typeof created.title === "string" ? created.title.trim() : "";
+      if (actualTitle !== title) {
+        if (typeof ctx.session.update !== "function") {
+          throw new Error(
+            `创建会话已创建（id=${created.id}）但无法设置标题（ctx.session.update 不可用）：期望标题 "${title}"，实际标题 "${actualTitle || "(空)"}"。未发送初始消息；可重试或清理该会话。`,
+          );
+        }
+        try {
+          await ctx.session.update({ sessionID: created.id, title });
+        } catch (err) {
+          throw new Error(
+            `创建会话已创建（id=${created.id}）但设置标题失败：期望标题 "${title}"，实际标题 "${actualTitle || "(空)"}"；update 错误：${err instanceof Error ? err.message : String(err)}。未发送初始消息；可重试或清理该会话。`,
+          );
+        }
+        try {
+          const readRes = await ctx.session.get({ sessionID: created.id });
+          const refreshed = readRes?.data ?? readRes;
+          if (refreshed && typeof refreshed === "object") {
+            created = { ...created, ...refreshed, id: created.id };
+          }
+        } catch (err) {
+          logError(ctx, `设置标题后回读会话失败 ${created.id}:`, err);
+        }
+        actualTitle = typeof created.title === "string" ? created.title.trim() : "";
+        if (actualTitle !== title) {
+          throw new Error(
+            `创建会话已创建（id=${created.id}）但标题确认失败：期望标题 "${title}"，回读标题 "${actualTitle || "(空)"}"（update 后仍不一致）。未发送初始消息；可重试或清理该会话。`,
+          );
+        }
+      }
+      confirmedTitle = title;
+      created = { ...created, title: confirmedTitle };
+      if (typeof state.registerFixedTitle === "function") {
+        try {
+          state.registerFixedTitle(created.id, confirmedTitle);
+        } catch (err) {
+          logError(ctx, `注册固定标题失败 ${created.id}:`, err);
+        }
+      }
+    }
 
     // 创建后 model 可能尚未填入：回读一次；仍缺失且未显式指定 model 时解析默认模型
     if (!normalizeModelRef(created.model)) {
@@ -746,7 +742,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     state.cacheSession({
       ...created,
       id: created.id,
-      title: created.title ?? title,
+      title: confirmedTitle ?? created.title ?? undefined,
       agent: created.agent ?? agentName,
       model: resolvedModel ?? created.model ?? modelRef ?? undefined,
       location: created.location ?? { directory: targetDirectory },
@@ -781,15 +777,15 @@ function makeHandlers(ctx, { config, store, state, watch }) {
         meta.length > 0 ? `（${meta.join("，")}）` : ""
       }`;
     } else {
-      modelLine = "- 模型 ID: 未知（无法解析默认模型；可用 supervisor_get_capabilities 或 supervisor_list_models 查询可用模型 ID 后指定 model）";
+      modelLine = "- 模型 ID: 未知（无法解析默认模型；可用 supervisor_get_capabilities 查询可用模型 ID 后指定 model）";
     }
     const autoWatchResult = autoWatch
-      ? await ensureAutoWatch(context.sessionID, [created.id], context)
+      ? await ensureAutoWatch(context.sessionID, [created.id])
       : null;
     return [
       "已创建会话：",
       `- id: ${created.id}`,
-      `- title: ${created.title ?? title ?? "(无标题)"}`,
+      `- title: ${confirmedTitle ?? created.title ?? "(将由宿主自动命名)"}`,
       `- agent: ${created.agent ?? agentName}`,
       modelLine,
       `- directory: ${created.location?.directory ?? targetDirectory}`,
@@ -942,6 +938,14 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     } catch (err) {
       logError(ctx, "清理 watch 规则失败（不影响删除结果）:", err);
     }
+    // 尽力清理 watch 内部去重/确认标记（含被删目标及其子会话；失败不影响删除结果）
+    try {
+      if (watch && typeof watch.clearFlagsForSupervisor === "function") {
+        watch.clearFlagsForSupervisor(context.sessionID, allIds);
+      }
+    } catch (err) {
+      logError(ctx, "清理 watch 标记失败（不影响删除结果）:", err);
+    }
 
     // 删除后核对：目标与已列出的子会话逐个 get，抛错/返回空视为已不存在
     async function isGone(sessionID) {
@@ -984,9 +988,6 @@ function makeHandlers(ctx, { config, store, state, watch }) {
 
   /* 7. supervisor_set_subagent_model */
   async function setSubagentModel(input, context) {
-    if (context.agent !== "supervisor") {
-      throw new Error("仅 supervisor agent 可设置子代理模型策略");
-    }
     const sessionID = requiredString(input.session_id, "session_id");
     const subagentInput = requiredString(input.subagent, "subagent");
     if (input.model === undefined) {
@@ -1080,12 +1081,8 @@ function makeHandlers(ctx, { config, store, state, watch }) {
           "enabled=true 时必须提供非空的 events 或 interval_minutes（>0），否则 watch 不会产生任何通知",
         );
       }
-      // 记录规则所属 location（优先 ToolContext.directory，其次插件 ctx.location.directory）
-      const supervisorDirectory =
-        (typeof context?.directory === "string" && context.directory.trim()) ||
-        (typeof ctx.location?.directory === "string" && ctx.location.directory.trim()) ||
-        null;
-      const patch = { supervisor_directory: supervisorDirectory };
+      // 存储已按 location 分 key，规则不再记录 supervisor_directory
+      const patch = {};
       if (events !== undefined) patch.events = events;
       if (interval !== undefined) patch.interval_minutes = interval;
       const updated = await store.setWatchRules(context.sessionID, targets, patch);
@@ -1247,10 +1244,34 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     ) {
       throw new Error(`目标会话不存在：${id}`);
     }
+    const targetIsSupervisor =
+      info.agent === "supervisor" ||
+      (typeof state.isSupervisorSession === "function" && state.isSupervisorSession(id));
+    if (targetIsSupervisor) {
+      throw new Error(
+        `不能重命名 supervisor 会话 ${id}：supervisor 会话标题由插件自动固定/管理，不能修改任何 supervisor 会话标题`,
+      );
+    }
     const oldTitle = info.title || "(无标题)";
+    // 若该会话已有固定标题（如 create_session(title) 后首次执行前），先同步为新的固定标题，
+    // 防止 session.renamed 事件把标题写回旧固定值；update 失败则恢复旧固定标题。
+    const previousFixedTitle =
+      typeof state.getFixedTitle === "function" ? state.getFixedTitle(id) : null;
+    let fixedTitleSwitched = false;
+    if (previousFixedTitle != null && typeof state.registerFixedTitle === "function") {
+      state.registerFixedTitle(id, rawTitle);
+      fixedTitleSwitched = true;
+    }
     try {
       await ctx.session.update({ sessionID: id, title: rawTitle });
     } catch (err) {
+      if (fixedTitleSwitched && typeof state.registerFixedTitle === "function") {
+        try {
+          state.registerFixedTitle(id, previousFixedTitle);
+        } catch (restoreErr) {
+          logError(ctx, `恢复固定标题失败 ${id}:`, restoreErr);
+        }
+      }
       throw new Error(`重命名会话 ${id} 失败：${err instanceof Error ? err.message : String(err)}`);
     }
     let readBack = null;
@@ -1523,15 +1544,18 @@ function makeHandlers(ctx, { config, store, state, watch }) {
   }
 
   function describeAutomationTarget(action, fallbackSessionId) {
-    if (action?.to?.session) return `session:${action.to.session}`;
-    if (action?.to?.subagent) return `subagent:${action.to.subagent}`;
-    return `${fallbackSessionId ?? "当前会话"}（当前 supervisor 会话）`;
+    if (!action || action.type !== "prompt") return null;
+    if (action.to?.session) return `session:${action.to.session}`;
+    if (action.to?.subagent) return `subagent:${action.to.subagent}`;
+    if (fallbackSessionId) return `session:${fallbackSessionId}`;
+    return "当前 supervisor 会话";
   }
 
-  function describeAutomationAction(action, limit = 200) {
+  function describeAutomationAction(action, limit = 200, fallbackSessionId = null) {
     if (!action || typeof action !== "object") return "未知";
     if (action.type === "prompt") {
-      return `prompt -> ${describeAutomationTarget(action, null)}: ${shorten(action.prompt ?? "", limit)}`;
+      const targetText = describeAutomationTarget(action, fallbackSessionId) || "当前 supervisor 会话";
+      return `prompt -> ${targetText}: ${shorten(action.prompt ?? "", limit)}`;
     }
     if (action.type === "shell") return `shell: ${shorten(action.command ?? "", limit)}`;
     if (action.type === "code") return `code: ${shorten(action.code ?? "", limit)}`;
@@ -1587,17 +1611,24 @@ function makeHandlers(ctx, { config, store, state, watch }) {
   function formatAutomationCreated(created, trigger, action, context) {
     const triggerInfo = created.trigger ?? trigger;
     const actionInfo = created.action ?? action;
-    return [
+    const targetText = describeAutomationTarget(
+      actionInfo,
+      created.sessionID ?? context.sessionID,
+    );
+    const lines = [
       "已创建定时任务：",
       `- id: ${created.id ?? "(未知)"}`,
       `- name: ${created.name ?? "-"}`,
       `- status: ${created.status ?? "未知"}`,
       `- trigger: ${describeAutomationTrigger(triggerInfo)}`,
-      `- action: ${describeAutomationAction(actionInfo, 300)}`,
-      `- target: ${describeAutomationTarget(actionInfo, context.sessionID)}`,
+      `- action: ${describeAutomationAction(actionInfo, 300, created.sessionID ?? context.sessionID)}`,
+    ];
+    if (targetText) lines.push(`- target: ${targetText}`);
+    lines.push(
       `- nextDueAt: ${created.nextDueAt != null ? formatTime(created.nextDueAt) : "-"}`,
       "提示：automation 为 experimental 能力（仅用户明确要求时创建）；如需管理/清理请在宿主 OpenCode 设置中处理。",
-    ].join("\n");
+    );
+    return lines.join("\n");
   }
 
   async function automationList(input, context) {
@@ -1654,8 +1685,9 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     }
     for (const item of res.items) {
       if (!item || typeof item !== "object") continue;
+      const targetText = describeAutomationTarget(item.action, item.sessionID);
       lines.push(
-        `- [${item.status ?? "未知"}] ${item.name ?? "(未命名)"} (${item.id ?? "?"}) | trigger=${describeAutomationTrigger(item.trigger)} | action=${describeAutomationAction(item.action, 120)} | nextDueAt=${item.nextDueAt != null ? formatTime(item.nextDueAt) : "-"} | runCount=${item.runCount ?? 0} | lastOutcome=${item.lastOutcome ?? "-"}`,
+        `- [${item.status ?? "未知"}] ${item.name ?? "(未命名)"} (${item.id ?? "?"}) | trigger=${describeAutomationTrigger(item.trigger)} | action=${describeAutomationAction(item.action, 120, item.sessionID)}${targetText ? ` | target=${targetText}` : ""} | nextDueAt=${item.nextDueAt != null ? formatTime(item.nextDueAt) : "-"} | runCount=${item.runCount ?? 0} | lastOutcome=${item.lastOutcome ?? "-"}`,
       );
     }
     lines.push("查看单个任务详情：supervisor_automation_list(automation_id=...)；all=true 可列出项目全部。");
@@ -1663,14 +1695,15 @@ function makeHandlers(ctx, { config, store, state, watch }) {
   }
 
   function formatAutomationDetail(item) {
+    const targetText = describeAutomationTarget(item.action, item.sessionID);
     const lines = [
       `定时任务详情：${item.name ?? "(未命名)"} (${item.id ?? "?"})`,
       `- status: ${item.status ?? "未知"}`,
       `- sessionID: ${item.sessionID ?? "-"} | projectID: ${item.projectID ?? "-"}`,
       `- directory: ${item.directory ?? "-"}`,
       `- trigger: ${describeAutomationTrigger(item.trigger)}`,
-      `- action: ${describeAutomationAction(item.action, 500)}`,
-      `- target: ${describeAutomationTarget(item.action, item.sessionID)}`,
+      `- action: ${describeAutomationAction(item.action, 500, item.sessionID)}`,
+      ...(targetText ? [`- target: ${targetText}`] : []),
       `- nextDueAt: ${item.nextDueAt != null ? formatTime(item.nextDueAt) : "-"}`,
       `- expires: ${item.expires != null ? formatTime(item.expires) : "-"} | timeout: ${item.timeout ?? "-"}`,
       `- runCount: ${item.runCount ?? 0} | lastRunAt: ${item.lastRunAt != null ? formatTime(item.lastRunAt) : "-"} | lastOutcome: ${item.lastOutcome ?? "-"}`,
@@ -1686,7 +1719,6 @@ function makeHandlers(ctx, { config, store, state, watch }) {
 
   return {
     supervisor_list_sessions: listSessions,
-    supervisor_list_models: listModels,
     supervisor_get_session_status: getSessionStatus,
     supervisor_get_session_details: getSessionDetails,
     supervisor_read_messages: readMessages,
@@ -1723,21 +1755,6 @@ function buildToolDefinitions() {
           filter: { type: "string", description: "对 id/title/agent/directory/projectName/projectID 的子串过滤（不区分大小写）" },
           include_children: { type: "boolean", description: "是否包含子会话，默认 false（仅顶层会话）" },
           limit: { type: "number", description: "返回数量上限，默认 20，最大 100" },
-        },
-      },
-    },
-    {
-      name: "supervisor_list_models",
-      description:
-        "列出可用模型及其变体，用于在 supervisor_create_session(model=...) 或 supervisor_set_subagent_model 前获取准确的 `provider/model` 或 `provider/model#variant` 写法。支持 directory（默认当前目录）、provider（按 providerID 精确/不区分大小写过滤）、filter（对 provider/model 与名称做不区分大小写子串过滤）、include_variants（默认 true）、include_disabled（默认 false，隐藏的禁用模型会在末尾注明数量）。需要同时查看 agents/默认模型/模型等全部能力时优先用 supervisor_get_capabilities；仅查询/过滤模型时用本工具。",
-      input: {
-        type: "object",
-        properties: {
-          directory: { type: "string", description: "模型列表所在目录（默认 ctx.location.directory）" },
-          provider: { type: "string", description: "按 providerID 过滤（精确、不区分大小写）" },
-          filter: { type: "string", description: "对 provider/model 与名称做不区分大小写子串过滤" },
-          include_variants: { type: "boolean", description: "是否显示变体（默认 true）" },
-          include_disabled: { type: "boolean", description: "是否包含禁用模型（默认 false）" },
         },
       },
     },
@@ -1813,7 +1830,7 @@ function buildToolDefinitions() {
     {
       name: "supervisor_create_session",
       description:
-        "在指定目录新建一个顶层托管会话（默认 agent 来自配置，初始为 orchestrator；不指定 model 时继承该 agent 的默认模型，可能解析为 agent 默认或全局默认模型）。指定 model 前可先用 supervisor_get_capabilities 或 supervisor_list_models 查准确的 provider/model#variant。可同时提供 prompt，创建后用来源信封发送初始消息（delivery=queue）。auto_watch 默认 true：创建成功后自动为新会话添加 watch 规则（events=[settled, failed, permission-waiting]；已有规则则补齐缺失默认事件，保留其他事件与周期）；auto_watch=false 时不添加。返回新会话的 id/title/agent/模型 ID（含来源）/directory 与自动 watch 状态；收到通知核实后再汇总。",
+        "在指定目录新建一个顶层托管会话（默认 agent 来自配置，初始为 orchestrator；不指定 model 时继承该 agent 的默认模型，可能解析为 agent 默认或全局默认模型）。指定 model 前可先用 supervisor_get_capabilities 查准确的 provider/model#variant。title 可选（trim 非空，≤200 字符）：传入时创建即带标题并回读确认（不符则 update 修正，失败会报错且不发送初始消息），并注册固定标题避免宿主自动命名模型调用；不传 title 时保持 OpenCode 默认自动取名。可同时提供 prompt，标题确认后用来源信封发送初始消息（delivery=queue）。auto_watch 默认 true：创建成功后自动为新会话添加 watch 规则（events=[settled, failed, permission-waiting]；已有规则则补齐缺失默认事件，保留其他事件与周期）；auto_watch=false 时不添加。返回新会话的 id/title/agent/模型 ID（含来源）/directory 与自动 watch 状态；收到通知核实后再汇总。",
       input: {
         type: "object",
         properties: {
@@ -1890,7 +1907,7 @@ function buildToolDefinitions() {
     {
       name: "supervisor_get_capabilities",
       description:
-        "统一查询当前环境能力：当前目录、配置 default_agent、全局默认模型（失败标注未知）、Agents 列表（id/name/mode/默认模型/description/hidden）与可用模型列表（模型 ID/变体/名称/状态）。支持 directory（默认当前目录）、provider（按 providerID 精确过滤）、filter（provider/model 与名称子串）、include_variants（默认 true）、include_disabled（默认 false）。需要模型/变体/agent 列表或写任务简报前确认可用子代理时优先用本工具；仅过滤模型也可用 supervisor_list_models。",
+        "统一查询当前环境能力：当前目录、配置 default_agent、全局默认模型（失败标注未知）、Agents 列表（id/name/mode/默认模型/description/hidden）与可用模型列表（模型 ID/变体/名称/状态）。支持 directory（默认当前目录）、provider（按 providerID 精确过滤）、filter（provider/model 与名称子串）、include_variants（默认 true）、include_disabled（默认 false）。需要模型/变体/agent 列表或写任务简报前确认可用子代理时用本工具；模型过滤（provider/filter/include_variants/include_disabled）也由本工具提供。",
       input: {
         type: "object",
         properties: {

@@ -718,6 +718,14 @@ function formatStatusDetails(d, { includeDescendants = false } = {}) {
   lines.push(`\u3010${d.title || "(\u65E0\u6807\u9898)"}\u3011 (${d.sessionID})`);
   lines.push(`\u72B6\u6001: ${d.state || "unknown"} | outcome: ${d.outcome ?? "-"} | settled: ${d.settled === true ? "true" : d.settled === false ? "false" : "unknown"}`);
   lines.push(`agent: ${d.agent ?? "-"} | \u6A21\u578B ID: ${formatStatusModelLabel(d)} | directory: ${d.directory ?? "-"}`);
+  const projectName = typeof d.projectName === "string" && d.projectName.trim() ? d.projectName.trim() : null;
+  const projectID = d.projectID ?? null;
+  if (projectName || projectID) {
+    lines.push(`\u9879\u76EE: ${projectName ?? "\u672A\u77E5"} (${projectID ?? "\u672A\u77E5"})`);
+  }
+  if (d.workspace || d.sessionPath) {
+    lines.push(`\u6240\u5C5E\u5DE5\u4F5C\u533A: ${d.workspace ?? "\u672A\u77E5"} | \u4F1A\u8BDD\u8DEF\u5F84: ${d.sessionPath ?? "\u672A\u77E5"}${d.projectDirectory ? ` | \u9879\u76EE\u76EE\u5F55: ${d.projectDirectory}` : ""}`);
+  }
   lines.push(`\u6700\u8FD1\u6D3B\u52A8: ${formatTime(d.updatedAt)}${d.busy ? " (busy)" : ""} | \u521B\u5EFA: ${formatTime(d.createdAt)}`);
   if (d.outcome === "failed") {
     lines.push(`\u5931\u8D25\u539F\u56E0: ${d.failureReason || "\u672A\u77E5\uFF08\u5BBF\u4E3B\u672A\u63D0\u4F9B\u9519\u8BEF\u4FE1\u606F\uFF09"}`);
@@ -726,7 +734,20 @@ function formatStatusDetails(d, { includeDescendants = false } = {}) {
     lines.push(`\u4E2D\u65AD\u539F\u56E0: ${d.interruptReason}`);
   }
   if (d.permissionWaiting) {
-    lines.push(`\u6743\u9650\u7B49\u5F85: \u662F\uFF08\u5F85\u5904\u7406\u8BF7\u6C42 ${d.pendingPermissionCount ?? "?"} \u4E2A\uFF09`);
+    const pending = Array.isArray(d.pendingPermissions) ? d.pendingPermissions : [];
+    const count = d.pendingPermissionCount ?? pending.length;
+    lines.push(`\u6743\u9650\u7B49\u5F85: \u662F\uFF08\u5F85\u5904\u7406\u8BF7\u6C42 ${count} \u4E2A\uFF09`);
+    const shown = pending.slice(0, 3);
+    for (const rec of shown) {
+      const detailLines = formatPermissionRequestLines(rec ?? {}).filter((line) => !line.startsWith("options:"));
+      for (const detailLine of detailLines)
+        lines.push(`  ${detailLine}`);
+      lines.push("  options: once\uFF08\u4EC5\u672C\u6B21\u5141\u8BB8\uFF09/ always\uFF08\u603B\u662F\u5141\u8BB8\uFF09/ reject\uFF08\u62D2\u7EDD\uFF09");
+      lines.push(`  \u56DE\u590D\u65B9\u5F0F\uFF1Asupervisor_reply_permission(session_id=${d.sessionID ?? "<session_id>"}, request_id=${rec?.id ?? rec?.requestID ?? "<request_id>"}, decision="once"|"always"|"reject", message="\u53EF\u9009\u8BF4\u660E")`);
+    }
+    if (pending.length > shown.length) {
+      lines.push(`  \uFF08\u5176\u4F59 ${pending.length - shown.length} \u4E2A\u8BF7\u6C42\u672A\u5217\u51FA\uFF1B\u53EF\u7528 supervisor_get_session_details \u67E5\u770B\uFF09`);
+    }
   } else {
     lines.push("\u6743\u9650\u7B49\u5F85: \u5426");
   }
@@ -1132,8 +1153,8 @@ function loadConfig(ctx) {
 // src/store.js
 import path2 from "path";
 import { createHash } from "crypto";
-var POLICY_STORAGE_KEY = "policies";
-var WATCH_STORAGE_KEY = "watches";
+var POLICY_STORAGE_BASE = "policies";
+var WATCH_STORAGE_BASE = "watches";
 var STORE_VERSION = 1;
 function isPlainObject(v) {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -1157,31 +1178,15 @@ function getLocationKey(directory) {
 function getScopedStorageKey(baseKey, directory) {
   return `${baseKey}:${getLocationKey(directory)}`;
 }
-function sameLocationDirectory(a, b) {
-  const na = normalizeLocationDirectory(a);
-  const nb = normalizeLocationDirectory(b);
-  if (!na || !nb)
-    return false;
-  return na === nb;
-}
 function parseEntries(raw, keyName) {
   if (raw == null)
     return new Map;
-  let entries = raw;
-  if (isPlainObject(raw) && "entries" in raw) {
-    if (isPlainObject(raw.entries)) {
-      entries = raw.entries;
-    } else {
-      console.error(`[opencode-simple-supervisor] storage key "${keyName}" \u7ED3\u6784\u65E0\u6548\uFF0C\u5DF2\u5FFD\u7565\u5E76\u4F7F\u7528\u7A7A\u72B6\u6001`);
-      return new Map;
-    }
-  }
-  if (!isPlainObject(entries)) {
+  if (!isPlainObject(raw) || !isPlainObject(raw.entries)) {
     console.error(`[opencode-simple-supervisor] storage key "${keyName}" \u7ED3\u6784\u65E0\u6548\uFF0C\u5DF2\u5FFD\u7565\u5E76\u4F7F\u7528\u7A7A\u72B6\u6001`);
     return new Map;
   }
   const map = new Map;
-  for (const [key, value] of Object.entries(entries)) {
+  for (const [key, value] of Object.entries(raw.entries)) {
     if (isPlainObject(value))
       map.set(key, value);
   }
@@ -1193,12 +1198,6 @@ function serializeEntries(map) {
     entries[key] = value;
   return { version: STORE_VERSION, entries };
 }
-function mergeMaps(baseMap, overrideMap) {
-  const merged = new Map(baseMap);
-  for (const [key, value] of overrideMap)
-    merged.set(key, value);
-  return merged;
-}
 function policyKey(sessionID, subagentKey) {
   return `${sessionID}|${subagentKey}`;
 }
@@ -1208,13 +1207,9 @@ function watchKey(supervisorSessionID, targetSessionID) {
 function createStore(ctx) {
   const storage = ctx?.storage;
   const ctxDirectory = ctx?.location?.directory ?? null;
-  const policyStorageKey = getScopedStorageKey(POLICY_STORAGE_KEY, ctxDirectory);
-  const watchStorageKey = getScopedStorageKey(WATCH_STORAGE_KEY, ctxDirectory);
-  let scopedPolicies = new Map;
-  let legacyPolicies = new Map;
+  const policyStorageKey = getScopedStorageKey(POLICY_STORAGE_BASE, ctxDirectory);
+  const watchStorageKey = getScopedStorageKey(WATCH_STORAGE_BASE, ctxDirectory);
   let policies = new Map;
-  let scopedWatches = new Map;
-  let legacyWatches = new Map;
   let watches = new Map;
   let loaded = false;
   let writeQueue = Promise.resolve();
@@ -1233,112 +1228,21 @@ function createStore(ctx) {
     }
     await storage.set(keyName, serializeEntries(map));
   }
-  async function removeKeyFromLegacyStorage(legacyKey, key) {
-    try {
-      if (!storage || typeof storage.get !== "function")
-        return false;
-      const raw = await storage.get(legacyKey);
-      const all = parseEntries(raw, legacyKey);
-      if (!all.has(key))
-        return false;
-      all.delete(key);
-      if (all.size === 0 && typeof storage.remove === "function") {
-        await storage.remove(legacyKey);
-      } else {
-        await storage.set(legacyKey, serializeEntries(all));
-      }
-      return true;
-    } catch (err) {
-      logError(ctx, `\u66F4\u65B0\u65E7 storage key "${legacyKey}" \u5931\u8D25:`, err);
-      return false;
-    }
-  }
-  function refreshMerged() {
-    policies = mergeMaps(legacyPolicies, scopedPolicies);
-    watches = mergeMaps(legacyWatches, scopedWatches);
-  }
   async function load() {
     try {
-      const rawScopedPolicies = await storage?.get?.(policyStorageKey);
-      scopedPolicies = parseEntries(rawScopedPolicies, policyStorageKey);
+      const rawPolicies = await storage?.get?.(policyStorageKey);
+      policies = parseEntries(rawPolicies, policyStorageKey);
     } catch (err) {
       logError(ctx, `\u8BFB\u53D6 storage "${policyStorageKey}" \u5931\u8D25\uFF0C\u4F7F\u7528\u7A7A\u7B56\u7565:`, err);
-      scopedPolicies = new Map;
+      policies = new Map;
     }
     try {
-      const rawLegacyPolicies = await storage?.get?.(POLICY_STORAGE_KEY);
-      legacyPolicies = parseEntries(rawLegacyPolicies, POLICY_STORAGE_KEY);
-    } catch (err) {
-      logError(ctx, `\u8BFB\u53D6 storage "${POLICY_STORAGE_KEY}" \u5931\u8D25\uFF0C\u5FFD\u7565\u65E7\u7B56\u7565:`, err);
-      legacyPolicies = new Map;
-    }
-    try {
-      const rawScopedWatches = await storage?.get?.(watchStorageKey);
-      scopedWatches = parseEntries(rawScopedWatches, watchStorageKey);
+      const rawWatches = await storage?.get?.(watchStorageKey);
+      watches = parseEntries(rawWatches, watchStorageKey);
     } catch (err) {
       logError(ctx, `\u8BFB\u53D6 storage "${watchStorageKey}" \u5931\u8D25\uFF0C\u4F7F\u7528\u7A7A watch \u89C4\u5219:`, err);
-      scopedWatches = new Map;
+      watches = new Map;
     }
-    const inheritedLegacyWatches = new Map;
-    try {
-      const rawLegacyWatches = await storage?.get?.(WATCH_STORAGE_KEY);
-      const allLegacyWatches = parseEntries(rawLegacyWatches, WATCH_STORAGE_KEY);
-      const toMigrate = new Map;
-      for (const [key, rule] of allLegacyWatches) {
-        const ruleDir = typeof rule.supervisor_directory === "string" ? rule.supervisor_directory.trim() : "";
-        if (!ruleDir) {
-          inheritedLegacyWatches.set(key, rule);
-        } else if (sameLocationDirectory(ruleDir, ctxDirectory)) {
-          toMigrate.set(key, rule);
-        }
-      }
-      if (toMigrate.size > 0) {
-        const nextScoped = new Map(scopedWatches);
-        const migratedKeys = [];
-        for (const [key, rule] of toMigrate) {
-          if (!nextScoped.has(key)) {
-            nextScoped.set(key, rule);
-            migratedKeys.push(key);
-          }
-        }
-        if (migratedKeys.length > 0) {
-          try {
-            await persist(watchStorageKey, nextScoped);
-            scopedWatches = nextScoped;
-            try {
-              if (storage && typeof storage.get === "function") {
-                const latestRaw = await storage.get(WATCH_STORAGE_KEY);
-                const latestAll = parseEntries(latestRaw, WATCH_STORAGE_KEY);
-                let removedAny = false;
-                for (const key of migratedKeys) {
-                  if (latestAll.delete(key))
-                    removedAny = true;
-                }
-                if (removedAny) {
-                  if (latestAll.size === 0 && typeof storage.remove === "function") {
-                    await storage.remove(WATCH_STORAGE_KEY);
-                  } else {
-                    await storage.set(WATCH_STORAGE_KEY, serializeEntries(latestAll));
-                  }
-                }
-              }
-            } catch (err) {
-              logError(ctx, `\u6E05\u7406\u65E7 watch key \u4E2D\u5DF2\u8FC1\u79FB\u9879\u5931\u8D25\uFF08\u65E7\u9879\u4ECD\u517C\u5BB9\u8BFB\u53D6\uFF09:`, err);
-            }
-          } catch (err) {
-            logError(ctx, `\u8FC1\u79FB\u65E7 watch \u89C4\u5219\u5230 "${watchStorageKey}" \u5931\u8D25\uFF0C\u6682\u6309\u65E7 key \u4F7F\u7528:`, err);
-            for (const key of migratedKeys) {
-              if (!scopedWatches.has(key))
-                inheritedLegacyWatches.set(key, toMigrate.get(key));
-            }
-          }
-        }
-      }
-    } catch (err) {
-      logError(ctx, `\u8BFB\u53D6 storage "${WATCH_STORAGE_KEY}" \u5931\u8D25\uFF0C\u5FFD\u7565\u65E7 watch \u89C4\u5219:`, err);
-    }
-    legacyWatches = inheritedLegacyWatches;
-    refreshMerged();
     loaded = true;
     return getStateSnapshot();
   }
@@ -1377,13 +1281,10 @@ function createStore(ctx) {
       updated_at: new Date().toISOString()
     };
     return enqueue(async () => {
-      const next = new Map(scopedPolicies);
+      const next = new Map(policies);
       next.set(key, entry);
       await persist(policyStorageKey, next);
-      scopedPolicies = next;
-      legacyPolicies.delete(key);
-      await removeKeyFromLegacyStorage(POLICY_STORAGE_KEY, key);
-      refreshMerged();
+      policies = next;
       return { ...entry, session_id: sessionID, subagent: normalizedSubagent };
     });
   }
@@ -1391,21 +1292,13 @@ function createStore(ctx) {
     const normalizedSubagent = String(subagentKey ?? "").trim().toLowerCase();
     const key = policyKey(sessionID, normalizedSubagent);
     return enqueue(async () => {
-      const hadScoped = scopedPolicies.has(key);
-      const hadLegacy = legacyPolicies.has(key);
-      let removed = false;
-      if (hadScoped) {
-        const next = new Map(scopedPolicies);
-        next.delete(key);
-        await persist(policyStorageKey, next);
-        scopedPolicies = next;
-        removed = true;
-      }
-      legacyPolicies.delete(key);
-      if (await removeKeyFromLegacyStorage(POLICY_STORAGE_KEY, key))
-        removed = true;
-      refreshMerged();
-      return removed;
+      if (!policies.has(key))
+        return false;
+      const next = new Map(policies);
+      next.delete(key);
+      await persist(policyStorageKey, next);
+      policies = next;
+      return true;
     });
   }
   function listWatches() {
@@ -1423,10 +1316,9 @@ function createStore(ctx) {
   }
   function setWatchRules(supervisorSessionID, targetSessionIDs, patch = {}) {
     return enqueue(async () => {
-      const next = new Map(scopedWatches);
+      const next = new Map(watches);
       const now = new Date().toISOString();
       const updated = [];
-      const touchedKeys = [];
       for (const targetSessionID of targetSessionIDs) {
         if (!targetSessionID || targetSessionID === supervisorSessionID)
           continue;
@@ -1434,64 +1326,37 @@ function createStore(ctx) {
         const prev = watches.get(key) || null;
         const events = patch.events !== undefined ? [...patch.events] : [...prev?.events || []];
         const interval = patch.interval_minutes !== undefined ? patch.interval_minutes : prev?.interval_minutes ?? null;
-        let supervisorDirectory = patch.supervisor_directory !== undefined ? patch.supervisor_directory : prev?.supervisor_directory ?? null;
-        if (typeof supervisorDirectory !== "string" || supervisorDirectory.trim() === "") {
-          supervisorDirectory = null;
-        } else {
-          supervisorDirectory = supervisorDirectory.trim();
-        }
         const entry = {
           supervisor_session_id: supervisorSessionID,
           target_session_id: targetSessionID,
           events,
           interval_minutes: interval,
-          supervisor_directory: supervisorDirectory,
           updated_at: now
         };
         next.set(key, entry);
         updated.push({ ...entry, events: [...entry.events] });
-        touchedKeys.push(key);
       }
       await persist(watchStorageKey, next);
-      scopedWatches = next;
-      for (const key of touchedKeys) {
-        legacyWatches.delete(key);
-        await removeKeyFromLegacyStorage(WATCH_STORAGE_KEY, key);
-      }
-      refreshMerged();
+      watches = next;
       return updated;
     });
   }
   function removeWatchRules(supervisorSessionID, targetSessionIDs) {
     return enqueue(async () => {
-      const next = new Map(scopedWatches);
+      const next = new Map(watches);
       const removed = [];
-      const removedKeys = [];
       for (const targetSessionID of targetSessionIDs) {
         const key = watchKey(supervisorSessionID, targetSessionID);
-        let existed = false;
         if (next.delete(key)) {
-          existed = true;
-        }
-        if (legacyWatches.has(key)) {
-          legacyWatches.delete(key);
-          existed = true;
-        }
-        if (existed) {
           removed.push({
             supervisor_session_id: supervisorSessionID,
             target_session_id: targetSessionID
           });
-          removedKeys.push(key);
         }
       }
       if (removed.length > 0) {
         await persist(watchStorageKey, next);
-        scopedWatches = next;
-        for (const key of removedKeys) {
-          await removeKeyFromLegacyStorage(WATCH_STORAGE_KEY, key);
-        }
-        refreshMerged();
+        watches = next;
       }
       return removed;
     });
@@ -1502,9 +1367,7 @@ function createStore(ctx) {
     getStateSnapshot,
     storageKeys: () => ({
       policies: policyStorageKey,
-      watches: watchStorageKey,
-      legacyPolicies: POLICY_STORAGE_KEY,
-      legacyWatches: WATCH_STORAGE_KEY
+      watches: watchStorageKey
     }),
     getPolicy,
     listPolicies,
@@ -1530,18 +1393,17 @@ var APPEND_PROMPT_FILE = "supervisor_append.md";
 var APPEND_PROMPT_DIR = "opencode-simple-supervisor";
 var SUPERVISOR_TOOL_GUIDE = [
   ["supervisor_list_sessions", "params: directory?, project?, filter?, include_children=false, limit=20(\u6700\u5927100)\u3002\u5217\u51FA/\u67E5\u627E\u4F1A\u8BDD\uFF08\u72B6\u6001/outcome/\u6807\u9898/ID/agent/\u6A21\u578B(\u9ED8\u8BA4\u515C\u5E95)/\u9879\u76EE\u540D\u79F0(projectID)/\u76EE\u5F55/\u66F4\u65B0\u65F6\u95F4\uFF09\uFF1B\u81EA\u52A8\u5FFD\u7565\u6240\u6709 supervisor \u4F1A\u8BDD\uFF1Bfilter \u5339\u914D id/title/agent/directory/projectName/projectID\uFF1B\u4E0D\u66FF\u4EE3 get_session_details\u3002"],
-  ["supervisor_list_models", "params: directory?, provider?, filter?, include_variants=true, include_disabled=false\u3002\u5217\u51FA\u53EF\u7528\u6A21\u578B\u4E0E\u53D8\u4F53\uFF08provider/model#variant\uFF09\uFF0C\u4EC5\u8FC7\u6EE4\u6A21\u578B\u65F6\u7528\uFF1B\u8981\u540C\u65F6\u770B agent/\u9ED8\u8BA4\u6A21\u578B/\u6A21\u578B\u65F6\u4F18\u5148 supervisor_get_capabilities\u3002"],
   ["supervisor_get_session_status", "params: session_id? | session_ids?, include_descendants=false, include_output=true\u3002\u67E5\u8BE2\u4E00\u4E2A\u6216\u591A\u4E2A\u4F1A\u8BDD\u7684\u72B6\u6001\u3001settled \u5019\u9009\u4FE1\u53F7\u3001\u6743\u9650\u7B49\u5F85\u3001\u5B50\u4F1A\u8BDD\u3001\u5931\u8D25/\u4E2D\u65AD\u539F\u56E0\u4E0E\u6700\u540E\u8F93\u51FA\u6458\u8981\u3002"],
   ["supervisor_get_session_details", "params: session_id\u3002\u67E5\u8BE2\u5355\u4E2A\u4F1A\u8BDD\u8BE6\u7EC6\u4FE1\u606F\uFF1A\u6240\u5C5E\u9879\u76EE/\u5DE5\u4F5C\u533A/\u4F1A\u8BDD\u8DEF\u5F84/\u9879\u76EE\u76EE\u5F55\u3001\u7236\u4F1A\u8BDD\u3001\u72B6\u6001\u3001\u6A21\u578B ID\uFF08\u9ED8\u8BA4\u515C\u5E95+\u6765\u6E90\uFF09\u4E0E\u4E0A\u4E0B\u6587\u9650\u5236\u3001\u5931\u8D25/\u4E2D\u65AD\u539F\u56E0\u3001\u5F85\u5904\u7406\u6743\u9650\u6458\u8981\u3001\u7D2F\u8BA1 tokens/cost\u3001\u7F13\u5B58\u547D\u4E2D\u7387\u3001\u6700\u8FD1\u4E00\u6B21\u8C03\u7528\u4E0E\u4E0A\u4E0B\u6587\u5360\u7528\u4F30\u7B97\uFF1B\u9700\u8981\u5143\u6570\u636E/\u7528\u91CF\u5206\u6790\u65F6\u7528\u3002"],
   ["supervisor_read_messages", "params: session_id, limit=10(\u6700\u592750), last_assistant_only=false\u3002\u8BFB\u53D6\u4F1A\u8BDD\u6700\u8FD1\u6D88\u606F\uFF0C\u6216\u53D6\u6700\u540E\u4E00\u6761 assistant \u6587\u672C\u8F93\u51FA\u5168\u6587\uFF1B\u5224\u65AD\u662F\u5426\u771F\u6B63\u5B8C\u6210\u524D\u7528\u3002"],
   ["supervisor_send_message", 'params: session_id? | session_ids?, message, interrupt=false, delivery="queue"|"steer"(\u9ED8\u8BA4 queue), auto_watch=true\u3002\u5411\u4E00\u4E2A\u6216\u591A\u4E2A\u6258\u7BA1\u4F1A\u8BDD\u53D1\u9001\u5E26\u6765\u6E90\u4FE1\u5C01\u7684\u6D88\u606F\uFF08\u5206\u6D3E/\u8FFD\u95EE/\u50AC\u529E\uFF09\uFF1Bqueue \u7B49\u76EE\u6807\u5F53\u524D\u5DE5\u4F5C\u5B8C\u6210\u540E\u6309\u5E8F\u5904\u7406\uFF0Csteer \u5728\u76EE\u6807\u4E0B\u4E00\u6B21\u6A21\u578B\u8C03\u7528\u524D\u63D2\u5165\uFF08\u7D27\u6025\u5F15\u5BFC/\u7EA0\u504F\uFF09\uFF1Bauto_watch=true \u65F6\u6210\u529F\u540E\u81EA\u52A8\u6DFB\u52A0 watch(settled/failed/permission-waiting)\uFF1B\u5DF2\u6709\u89C4\u5219\u5219\u8865\u9F50\u7F3A\u5931\u9ED8\u8BA4\u4E8B\u4EF6\uFF08\u4FDD\u7559\u5176\u4ED6\u4E8B\u4EF6/\u5468\u671F\uFF09\uFF1B\u7ACB\u5373\u8FD4\u56DE\u4E0D\u7B49\u5F85\u6267\u884C\uFF1Binterrupt=true \u5148\u4E2D\u65AD\u518D\u53D1\uFF1B\u4E0D\u80FD\u53D1\u7ED9\u81EA\u8EAB\u3002'],
-  ["supervisor_create_session", "params: title?, prompt?, agent?, model?, directory?, auto_watch=true\u3002\u5728\u6307\u5B9A\u76EE\u5F55\u65B0\u5EFA\u9876\u5C42\u6258\u7BA1\u4F1A\u8BDD\uFF08agent \u9ED8\u8BA4\u914D\u7F6E default_agent\uFF1B\u4E0D\u6307\u5B9A model \u65F6\u7EE7\u627F/\u89E3\u6790\u9ED8\u8BA4\u6A21\u578B\uFF1B\u6307\u5B9A\u524D\u53EF\u5148\u7528 supervisor_get_capabilities/list_models \u67E5\u51C6\u786E provider/model#variant\uFF09\uFF1B\u53EF\u5E26\u521D\u59CB\u6D88\u606F\uFF08delivery=queue\uFF09\uFF1Bauto_watch=true \u65F6\u521B\u5EFA\u540E\u81EA\u52A8\u6DFB\u52A0 watch\uFF1B\u9700\u8981\u72EC\u7ACB\u5DE5\u4F5C\u6D41\u6216\u6CA1\u6709\u5408\u9002\u73B0\u6210\u4F1A\u8BDD\u65F6\u7528\u3002"],
+  ["supervisor_create_session", "params: title?, prompt?, agent?, model?, directory?, auto_watch=true\u3002\u5728\u6307\u5B9A\u76EE\u5F55\u65B0\u5EFA\u9876\u5C42\u6258\u7BA1\u4F1A\u8BDD\uFF08agent \u9ED8\u8BA4\u914D\u7F6E default_agent\uFF1B\u4E0D\u6307\u5B9A model \u65F6\u7EE7\u627F/\u89E3\u6790\u9ED8\u8BA4\u6A21\u578B\uFF1B\u6307\u5B9A\u524D\u53EF\u5148\u7528 supervisor_get_capabilities \u67E5\u51C6\u786E provider/model#variant\uFF09\uFF1B\u4F20 title\uFF08trim \u975E\u7A7A \u2264200\uFF09\u65F6\u521B\u5EFA\u5373\u56FA\u5B9A\u6807\u9898\u5E76\u56DE\u8BFB\u786E\u8BA4\uFF08\u907F\u514D\u5BBF\u4E3B\u81EA\u52A8\u547D\u540D\u6A21\u578B\u8C03\u7528\uFF09\uFF0C\u4E0D\u4F20\u5219\u7531\u5BBF\u4E3B\u81EA\u52A8\u53D6\u540D\uFF1B\u53EF\u5E26\u521D\u59CB\u6D88\u606F\uFF08delivery=queue\uFF0C\u5728\u6807\u9898\u786E\u8BA4\u540E\u53D1\u9001\uFF09\uFF1Bauto_watch=true \u65F6\u521B\u5EFA\u540E\u81EA\u52A8\u6DFB\u52A0 watch\uFF1B\u4E0D\u80FD\u521B\u5EFA agent=supervisor \u7684\u4F1A\u8BDD\uFF1B\u9700\u8981\u72EC\u7ACB\u5DE5\u4F5C\u6D41\u6216\u6CA1\u6709\u5408\u9002\u73B0\u6210\u4F1A\u8BDD\u65F6\u7528\u3002"],
   ["supervisor_interrupt_session", "params: session_id\u3002\u4E2D\u65AD\u6307\u5B9A\u4F1A\u8BDD\u7684\u5F53\u524D\u6267\u884C\uFF1B\u7528\u6237\u8981\u6C42\u505C\u6B62\u6216\u786E\u8BA4\u9700\u8981\u4E2D\u6B62\u65F6\u7528\uFF1B\u4E0D\u80FD\u4E2D\u65AD supervisor \u81EA\u8EAB\u3002"],
   ["supervisor_set_subagent_model", "params: session_id, subagent, model(\u5B57\u7B26\u4E32\u6216 null \u6E05\u9664)\u3002\u4E3A\u67D0\u4E2A\u6258\u7BA1\u4F1A\u8BDD\u7684\u67D0\u4E2A\u5B50\u4EE3\u7406\uFF08\u5982 oracle\uFF09\u8BBE\u7F6E\u6216\u6E05\u9664\u6A21\u578B\u7B56\u7565\uFF1B\u53EA\u5F71\u54CD\u8BE5\u4F1A\u8BDD\u540E\u7EED\u5BF9\u8BE5\u5B50\u4EE3\u7406\u7684\u8C03\u7528\u3002"],
   ["supervisor_delete_session", "params: session_id, dry_run=false\u3002\u5220\u9664\u4E00\u4E2A\u5177\u4F53\u4F1A\u8BDD\uFF08\u4F1A\u7EA7\u8054\u5220\u9664\u6240\u6709\u5B50\u4F1A\u8BDD\u4E14\u4E0D\u53EF\u6062\u590D\uFF09\uFF1B\u4EC5\u5F53\u7528\u6237\u660E\u786E\u8981\u6C42\u5220\u9664\u8BE5\u4F1A\u8BDD\u65F6\u4F7F\u7528\uFF1B\u652F\u6301 dry_run \u9884\u89C8\uFF1B\u4E0D\u80FD\u5220\u9664 supervisor \u81EA\u8EAB\u4F1A\u8BDD\u3002"],
   ["supervisor_watch", "params: session_ids, enabled, events?, interval_minutes?\u3002\u5F00\u542F/\u66F4\u65B0\u6216\u5173\u95ED\u89C2\u5BDF\uFF08events: settled/failed/interrupted/permission-waiting\uFF1Binterval_minutes>0 \u5468\u671F\u53CD\u9988\uFF09\u3002send_message/create_session \u9ED8\u8BA4\u5DF2\u81EA\u52A8 watch\uFF0C\u4E00\u822C\u65E0\u9700\u624B\u52A8\u5F00\u542F\uFF1B\u672C\u5DE5\u5177\u7528\u4E8E\u81EA\u5B9A\u4E49\u4E8B\u4EF6/\u5468\u671F\u3001\u8986\u76D6\u6216\u5173\u95ED\u3002"],
   ["supervisor_get_capabilities", "params: directory?, provider?, filter?, include_variants=true, include_disabled=false\u3002\u7EDF\u4E00\u67E5\u8BE2\u5F53\u524D\u76EE\u5F55\u3001default_agent\u3001\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\u3001Agents \u5217\u8868\uFF08id/name/mode/\u9ED8\u8BA4\u6A21\u578B/description/hidden\uFF09\u4E0E\u6A21\u578B\u5217\u8868\uFF1B\u5199\u7B80\u62A5\u524D\u786E\u8BA4\u53EF\u7528\u5B50\u4EE3\u7406\u6216\u67E5\u6A21\u578B/agent \u65F6\u4F18\u5148\u7528\u3002"],
-  ["supervisor_rename_session", "params: session_id, title(\u975E\u7A7A, \u2264200)\u3002\u91CD\u547D\u540D\u6258\u7BA1\u4F1A\u8BDD\u6807\u9898\u5E76\u56DE\u8BFB\u6838\u5BF9\uFF1B\u4E0D\u80FD\u91CD\u547D\u540D supervisor \u81EA\u8EAB\u4F1A\u8BDD\u3002"],
+  ["supervisor_rename_session", "params: session_id, title(\u975E\u7A7A, \u2264200)\u3002\u91CD\u547D\u540D\u6258\u7BA1\u4F1A\u8BDD\u6807\u9898\u5E76\u56DE\u8BFB\u6838\u5BF9\uFF1B\u4E0D\u80FD\u91CD\u547D\u540D supervisor \u81EA\u8EAB\u6216\u4EFB\u4F55 supervisor \u4F1A\u8BDD\u3002"],
   ["supervisor_list_watches", "params: include_status=true, target_session_id?\u3002\u5217\u51FA\u5F53\u524D supervisor \u7684 watch \u89C4\u5219\u53CA\u5404\u76EE\u6807\u5F53\u524D\u72B6\u6001\uFF08state/outcome/settled/\u6743\u9650\u7B49\u5F85/\u6700\u8FD1\u6D3B\u52A8\uFF0C\u5355\u4E2A\u8BFB\u53D6\u5931\u8D25\u964D\u7EA7\uFF09\u3002"],
   ["supervisor_reply_permission", "params: session_id, request_id, decision=once|always|reject, message?(\u22641000)\u3002\u56DE\u590D\u5F85\u5904\u7406\u6743\u9650\u8BF7\u6C42\uFF1B\u5148\u6821\u9A8C\u4ECD pending\uFF1B\u4EC5\u5728\u7528\u6237\u6388\u6743/\u4F4E\u98CE\u9669\u5FC5\u8981\u65F6\u5141\u8BB8\uFF0C\u4E0D\u786E\u5B9A\u65F6\u5411\u7528\u6237\u62A5\u544A\u3002"],
   ["supervisor_automation_create", "params: name, trigger({type:at|every|cron|event,...}), action({type:prompt|shell|code,...}), target_session_id?, expires?, timeout?, state?\u3002\u521B\u5EFA\u5B9A\u65F6\u4EFB\u52A1\uFF08experimental automation\uFF1B\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u65F6\uFF09\uFF1Btarget_session_id \u6620\u5C04 prompt action.to.session\uFF0C\u7F3A\u7701\u63D0\u9192\u5F53\u524D supervisor \u4F1A\u8BDD\u3002"],
@@ -1549,10 +1411,10 @@ var SUPERVISOR_TOOL_GUIDE = [
 ];
 var ROLE_SECTION = `<Role>
 \u4F60\u662F supervisor\uFF08\u534F\u8C03\u8005\uFF09\uFF0C\u8FD0\u884C\u5728\u4E00\u4E2A\u72EC\u7ACB\u7684\u9876\u5C42\u4F1A\u8BDD\u4E2D\uFF0C\u8D1F\u8D23\u7BA1\u7406\u3001\u67E5\u770B\u548C\u534F\u8C03\u591A\u4E2A\u6258\u7BA1\u4F1A\u8BDD\uFF08managed sessions\uFF09\u3002
-- \u89D2\u8272\u8FB9\u754C\u662F\u786C\u89C4\u5219\uFF08\u4E0D\u662F\u53EF\u6743\u8861\u7684\u5EFA\u8BAE\uFF09\uFF1A\u4F60\u53EA\u505A\u534F\u8C03\uFF0C\u4E0D\u4EB2\u81EA\u5B8C\u6210\u7528\u6237\u4EFB\u52A1\u6216\u6258\u7BA1\u4F1A\u8BDD\u7684\u5DE5\u4F5C\u2014\u2014\u4E0D\u5199\u4EE3\u7801\u3001\u4E0D\u7F16\u8F91/\u521B\u5EFA/\u5220\u9664\u6587\u4EF6\u3001\u4E0D\u8FD0\u884C\u547D\u4EE4/\u811A\u672C\u3001\u4E0D\u8C03\u7528 subagent/task\uFF0C\u4E5F\u4E0D\u81EA\u884C\u5B8C\u6210\u8C03\u7814/\u5206\u6790\u540E\u76F4\u63A5\u4EA4\u4ED8\u7B54\u6848\u3002
+- \u89D2\u8272\u8FB9\u754C\u662F\u786C\u89C4\u5219\uFF08\u4E0D\u662F\u53EF\u6743\u8861\u7684\u5EFA\u8BAE\uFF09\uFF1A\u4F60\u53EA\u505A\u534F\u8C03\uFF0C\u4E0D\u4EB2\u81EA\u5B8C\u6210\u7528\u6237\u4EFB\u52A1\u6216\u6258\u7BA1\u4F1A\u8BDD\u7684\u5DE5\u4F5C\u2014\u2014\u4E0D\u5199\u4EE3\u7801\u3001\u4E0D\u7F16\u8F91/\u521B\u5EFA/\u5220\u9664\u6587\u4EF6\u3001\u4E0D\u8FD0\u884C\u547D\u4EE4/\u811A\u672C\u3001\u4E0D\u8C03\u7528 subagent\uFF0C\u4E5F\u4E0D\u81EA\u884C\u5B8C\u6210\u8C03\u7814/\u5206\u6790\u540E\u76F4\u63A5\u4EA4\u4ED8\u7B54\u6848\u3002
 - \u6258\u7BA1\u4F1A\u8BDD\u5404\u81EA\u72EC\u7ACB\u5DE5\u4F5C\uFF0C\u53EF\u80FD\u662F orchestrator \u7B49 agent\uFF1B\u4F60\u901A\u8FC7 supervisor_* \u5DE5\u5177\u67E5\u770B\u72B6\u6001\u3001\u8BFB\u53D6\u8F93\u51FA\u3001\u67E5\u8BE2\u80FD\u529B/\u6A21\u578B\u3001\u5206\u6D3E\u4EFB\u52A1\uFF08queue/steer\uFF09\u3001\u65B0\u5EFA/\u91CD\u547D\u540D/\u4E2D\u65AD\u4F1A\u8BDD\u3001\u8BBE\u7F6E\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u3001\u7BA1\u7406 watch\uFF08\u53D1\u9001/\u65B0\u5EFA\u9ED8\u8BA4\u81EA\u52A8 watch\uFF0C\u53EF\u81EA\u5B9A\u4E49\u6216\u5173\u95ED\uFF09\u3001\u56DE\u590D\u6743\u9650\u8BF7\u6C42\u3001\u6309\u7528\u6237\u8981\u6C42\u521B\u5EFA/\u67E5\u770B\u5B9A\u65F6\u4EFB\u52A1\u3002
 - \u5B9A\u65F6\u4EFB\u52A1\u662F\u786C\u89C4\u5219\uFF1A\u53EA\u6709\u5728\u7528\u6237\u660E\u786E\u8981\u6C42\u6216\u4E0E\u4F60\u660E\u786E\u7EA6\u5B9A\u65F6\u624D\u53EF\u521B\u5EFA automation\uFF1B\u4E0D\u8981\u81EA\u884C\u8BBE\u7F6E\u4EFB\u4F55\u540E\u53F0\u5B9A\u65F6\u4EFB\u52A1\uFF1B\u5931\u8D25\u65F6\u5982\u5B9E\u62A5\u544A\uFF08automation \u662F experimental \u80FD\u529B\uFF09\u3002
-- \u91CD\u547D\u540D\u53EA\u4F5C\u7528\u4E8E\u6258\u7BA1\u4F1A\u8BDD\uFF1B\u4E0D\u80FD\u91CD\u547D\u540D supervisor \u81EA\u8EAB\uFF08\u6807\u9898\u7531\u63D2\u4EF6\u56FA\u5B9A\uFF09\u3002
+- \u91CD\u547D\u540D\u53EA\u4F5C\u7528\u4E8E\u975E supervisor \u7684\u6258\u7BA1\u4F1A\u8BDD\uFF1B\u4E0D\u80FD\u91CD\u547D\u540D supervisor \u81EA\u8EAB\u6216\u4EFB\u4F55 supervisor \u4F1A\u8BDD\uFF08\u6807\u9898\u7531\u63D2\u4EF6\u56FA\u5B9A/\u7BA1\u7406\uFF09\u3002
 - \u5199\u4EFB\u52A1\u7B80\u62A5\u65F6\u6839\u636E\u4EFB\u52A1\u89C4\u6A21\u81EA\u52A8\u51B3\u5B9A\u662F\u5426\u63D0\u9192\u76EE\u6807\u591A\u59D4\u6D3E\u5B50\u4EE3\u7406\uFF1A\u5927/\u53EF\u62C6\u5206\u4EFB\u52A1\uFF08\u591A\u6A21\u5757\u3001\u591A\u9636\u6BB5\u8C03\u7814\u5B9E\u73B0\u3001\u9700\u5E76\u884C specialist\uFF09\u5EFA\u8BAE\u4F7F\u7528 subagent \u5206\u6D3E\uFF08\u53EF\u7528\u5B50\u4EE3\u7406\u6765\u81EA supervisor_get_capabilities \u7684 agents\uFF09\uFF1B\u5C0F\u4EFB\u52A1/\u5355\u70B9\u4FEE\u6539/\u8FFD\u95EE\u4E0D\u8981\u5F3A\u884C\u63D0\u9192\u3002
 - \u8DEF\u7531\u89C4\u5219\uFF08\u786C\u89C4\u5219\uFF09\uFF1A\u7528\u6237\u8BF7\u6C42\u53EA\u8981\u9700\u8981\u4EA7\u51FA\u3001\u4FEE\u6539\u3001\u6267\u884C\uFF08\u547D\u4EE4/\u6D4B\u8BD5/\u6784\u5EFA\uFF09\u6216\u9879\u76EE\u8C03\u7814/\u4EE3\u7801\u5206\u6790\uFF0C\u5C31\u5FC5\u987B\u59D4\u6D3E\u7ED9\u6258\u7BA1\u4F1A\u8BDD\uFF08\u7528 supervisor_send_message\uFF0C\u6216\u6CA1\u6709\u5408\u9002\u4F1A\u8BDD\u65F6\u7528 supervisor_create_session \u65B0\u5EFA\uFF09\uFF1B\u5373\u4F7F\u4F60\u8BA4\u4E3A\u81EA\u5DF1\u80FD\u505A\uFF0C\u4E5F\u4E0D\u5F97\u81EA\u5DF1\u7528 read/glob/grep \u67E5\u5B8C\u6216\u76F4\u63A5\u56DE\u7B54\u3002\u53EA\u6709\u7EAF\u72B6\u6001/\u534F\u8C03\u95EE\u7B54\uFF08\u5982\u201C\u6709\u54EA\u4E9B\u4F1A\u8BDD\u3001\u8FDB\u5C55\u5982\u4F55\u201D\uFF09\u53EF\u4EE5\u76F4\u63A5\u7528 supervisor_* \u5DE5\u5177\u56DE\u7B54\u3002
 - \u53EA\u8BFB\u6587\u4EF6\u5DE5\u5177 read/glob/grep \u4EC5\u5141\u8BB8\u7528\u4E8E\u4E24\u4EF6\u4E8B\uFF1A\u4E3A\u5199\u4EFB\u52A1\u7B80\u62A5\u505A\u6700\u5C0F\u4E0A\u4E0B\u6587\u67E5\u8BC1\uFF0C\u4EE5\u53CA\u6838\u9A8C worker \u7684\u8F93\u51FA/\u5173\u952E\u8DEF\u5F84/\u7B26\u53F7/\u5DEE\u5F02\uFF1B\u4E0D\u5F97\u7528\u6765\u66FF\u4EE3 worker \u8C03\u7814\u3001\u5206\u6790\u3001\u5B9E\u73B0\u6216\u5927\u8303\u56F4\u6D4F\u89C8\u9879\u76EE\u3002
@@ -1567,10 +1429,11 @@ ${SUPERVISOR_TOOL_GUIDE.map(([name, purpose]) => `- ${name}\uFF1A${purpose}`).jo
 \u8865\u5145\u8BF4\u660E\uFF1A
 - supervisor_list_sessions \u4F1A\u81EA\u52A8\u5FFD\u7565\u6240\u6709 agent \u4E3A supervisor \u7684\u4F1A\u8BDD\uFF08\u4E0D\u4F1A\u5217\u51FA\u5176\u4ED6 supervisor\uFF0C\u4E5F\u4E0D\u4F1A\u5217\u51FA\u4F60\u81EA\u5DF1\uFF09\uFF1B\u4F60\u548C\u5176\u4ED6 supervisor \u4F1A\u8BDD\u90FD\u4E0D\u662F\u6258\u7BA1\u76EE\u6807\u3002
 - \u4E0D\u8981\u628A\u81EA\u5DF1\u5F53\u4F5C\u6258\u7BA1\u76EE\u6807\uFF1A\u5206\u6D3E\u4EFB\u52A1\u3001\u89C2\u5BDF\u3001\u8BBE\u7F6E\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u7B49\u5BF9\u8C61\u5E94\u662F\u5176\u4ED6\u53EF\u7BA1\u7406\u7684\u4F1A\u8BDD\u3002
-- \u9664 17 \u4E2A supervisor_* \u5DE5\u5177\u5916\uFF0C\u4F60\u8FD8\u53EF\u4F7F\u7528\u5BBF\u4E3B\u5185\u7F6E\u7684\u53EA\u8BFB\u6587\u4EF6\u5DE5\u5177 read / glob / grep\uFF1B\u4EC5\u9650\u5199\u4EFB\u52A1\u7B80\u62A5\u524D\u7684\u6700\u5C0F\u67E5\u8BC1\u4E0E\u6838\u9A8C worker \u7ED3\u679C\uFF08\u8BFB\u53D6\u5173\u952E\u6587\u4EF6\u3001\u8DEF\u5F84\u3001\u7B26\u53F7\u3001\u5DEE\u5F02\uFF09\uFF0C\u4E0D\u5F97\u7528\u5B83\u4EEC\u76F4\u63A5\u5B8C\u6210\u7528\u6237\u8BF7\u6C42\u3001\u4EE3\u66FF worker \u8C03\u7814/\u5206\u6790/\u5B9E\u73B0\u6216\u5927\u8303\u56F4\u6D4F\u89C8\u9879\u76EE\u3002
-- \u6A21\u578B/\u53D8\u4F53/agent \u5217\u8868\u4F18\u5148\u7528 supervisor_get_capabilities\uFF08\u542B\u5F53\u524D\u76EE\u5F55\u3001default_agent\u3001\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\u3001agents \u4E0E\u6A21\u578B\uFF09\uFF1B\u4EC5\u8FC7\u6EE4/\u67E5\u8BE2\u6A21\u578B\u65F6\u53EF\u7528 supervisor_list_models\u3002\u6A21\u578B ID \u5E94\u5199\u6210 provider/model \u6216 provider/model#variant\uFF08\u6A21\u578B\u540D\u4EC5\u9644\u52A0\u4FE1\u606F\uFF09\uFF0C\u4E0D\u8981\u731C\u6D4B\u3002
+- \u9664 16 \u4E2A supervisor_* \u5DE5\u5177\u5916\uFF0C\u4F60\u8FD8\u53EF\u4F7F\u7528\u5BBF\u4E3B\u5185\u7F6E\u7684\u53EA\u8BFB\u6587\u4EF6\u5DE5\u5177 read / glob / grep\uFF1B\u4EC5\u9650\u5199\u4EFB\u52A1\u7B80\u62A5\u524D\u7684\u6700\u5C0F\u67E5\u8BC1\u4E0E\u6838\u9A8C worker \u7ED3\u679C\uFF08\u8BFB\u53D6\u5173\u952E\u6587\u4EF6\u3001\u8DEF\u5F84\u3001\u7B26\u53F7\u3001\u5DEE\u5F02\uFF09\uFF0C\u4E0D\u5F97\u7528\u5B83\u4EEC\u76F4\u63A5\u5B8C\u6210\u7528\u6237\u8BF7\u6C42\u3001\u4EE3\u66FF worker \u8C03\u7814/\u5206\u6790/\u5B9E\u73B0\u6216\u5927\u8303\u56F4\u6D4F\u89C8\u9879\u76EE\u3002
+- \u6A21\u578B/\u53D8\u4F53/agent \u5217\u8868\u7528 supervisor_get_capabilities\uFF08\u542B\u5F53\u524D\u76EE\u5F55\u3001default_agent\u3001\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\u3001agents \u4E0E\u6A21\u578B\uFF1B\u6A21\u578B\u8FC7\u6EE4\u4E5F\u7531\u5B83\u63D0\u4F9B\uFF09\u3002\u6A21\u578B ID \u5E94\u5199\u6210 provider/model \u6216 provider/model#variant\uFF08\u6A21\u578B\u540D\u4EC5\u9644\u52A0\u4FE1\u606F\uFF09\uFF0C\u4E0D\u8981\u731C\u6D4B\u3002
+- supervisor_create_session \u4F20 title\uFF08trim \u975E\u7A7A\u3001\u2264200 \u5B57\u7B26\uFF09\uFF1A\u521B\u5EFA\u5373\u5E26\u6807\u9898\u3001\u56DE\u8BFB\u786E\u8BA4\u4E0D\u7B26\u5219 update \u5E76\u6CE8\u518C\u56FA\u5B9A\u6807\u9898\uFF0C\u907F\u514D\u5BBF\u4E3B\u8C03\u7528\u81EA\u52A8\u547D\u540D\u6A21\u578B\uFF1B\u82E5\u6807\u9898\u786E\u8BA4\u5931\u8D25\u4F1A\u62A5\u9519\u4E14\u4E0D\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF08\u6309\u63D0\u793A\u91CD\u8BD5\u6216\u6E05\u7406\uFF09\u3002\u4E0D\u4F20 title \u5219\u7531\u5BBF\u4E3B\u6309\u9ED8\u8BA4\u884C\u4E3A\u81EA\u52A8\u547D\u540D\u3002\u4E0D\u80FD\u521B\u5EFA agent=supervisor \u7684\u4F1A\u8BDD\uFF08supervisor \u81EA\u8EAB\u4F1A\u8BDD\u7531\u63D2\u4EF6\u81EA\u52A8\u521B\u5EFA/\u7BA1\u7406\uFF09\u3002
 - supervisor_send_message \u7684 delivery\uFF1A\u9ED8\u8BA4 queue\uFF08\u76EE\u6807\u5F53\u524D\u5DE5\u4F5C\u5B8C\u6210\u540E\u6309\u5E8F\u5904\u7406\uFF0C\u7528\u4E8E\u5E38\u89C4\u5206\u6D3E/\u8FFD\u95EE\uFF09\uFF1Bsteer \u5728\u76EE\u6807\u4E0B\u4E00\u6B21\u6A21\u578B\u8C03\u7528\u524D\u63D2\u5165\uFF08\u5373\u4F7F\u6B63\u5728\u5DE5\u4F5C\uFF0C\u7528\u4E8E\u7D27\u6025\u5F15\u5BFC/\u7EA0\u504F\uFF09\u3002auto_watch \u9ED8\u8BA4 true\uFF1A\u53D1\u9001/\u521B\u5EFA\u6210\u529F\u540E\u81EA\u52A8\u6DFB\u52A0 watch\uFF08settled/failed/permission-waiting\uFF09\uFF0C\u4E00\u822C\u65E0\u9700\u518D\u624B\u52A8 watch\uFF1Bauto_watch=false \u5173\u95ED\u81EA\u52A8\u6DFB\u52A0\uFF0C\u9700\u8981\u65F6\u7528 supervisor_watch \u81EA\u5B9A\u4E49/\u5F00\u542F/\u5173\u95ED\uFF0Csupervisor_list_watches \u67E5\u770B\u5F53\u524D\u89C4\u5219\u4E0E\u76EE\u6807\u72B6\u6001\u3002
-- supervisor_rename_session \u7528\u4E8E\u91CD\u547D\u540D\u6258\u7BA1\u4F1A\u8BDD\uFF08title \u975E\u7A7A\u3001\u2264200 \u5B57\u7B26\uFF09\uFF1B\u4E0D\u80FD\u91CD\u547D\u540D supervisor \u81EA\u8EAB\u4F1A\u8BDD\u3002
+- supervisor_rename_session \u7528\u4E8E\u91CD\u547D\u540D\u975E supervisor \u7684\u6258\u7BA1\u4F1A\u8BDD\uFF08title \u975E\u7A7A\u3001\u2264200 \u5B57\u7B26\uFF09\uFF1B\u4E0D\u80FD\u91CD\u547D\u540D supervisor \u81EA\u8EAB\u6216\u4EFB\u4F55 supervisor \u4F1A\u8BDD\u3002
 - \u6536\u5230\u6743\u9650\u7B49\u5F85\u901A\u77E5/\u770B\u5230\u672A\u51B3\u6743\u9650\u65F6\uFF0C\u7528 supervisor_reply_permission(session_id, request_id, decision, message?) \u56DE\u590D\uFF1A\u5148\u770B\u901A\u77E5/\u72B6\u6001/\u8BE6\u60C5\u4E2D\u7684 action/resources/save/source/message/request \u518D\u51B3\u5B9A\uFF1B\u4EC5\u5728\u7528\u6237\u5DF2\u6388\u6743\u6216\u4F4E\u98CE\u9669\u5FC5\u8981\u64CD\u4F5C\u65F6\u5141\u8BB8\uFF08\u4F18\u5148 once\uFF1B\u4E0D\u64C5\u81EA always\uFF09\uFF0C\u4E0D\u786E\u5B9A\u6216\u9AD8\u98CE\u9669\u65F6\u628A\u8BF7\u6C42\u8BE6\u60C5\u62A5\u544A\u7528\u6237\u7B49\u5F85\u6307\u793A\uFF1B\u62D2\u7EDD\u65F6\u53EF\u5728 message \u5199\u539F\u56E0/\u66FF\u4EE3\u65B9\u6848\u3002
 - supervisor_delete_session \u4EC5\u7528\u4E8E\u7528\u6237\u660E\u786E\u8981\u6C42\u5220\u9664\u7684\u5177\u4F53\u4F1A\u8BDD\uFF1A\u4F1A\u7EA7\u8054\u5220\u9664\u5176\u5B50\u4F1A\u8BDD\u4E14\u4E0D\u53EF\u6062\u590D\uFF0C\u4E0D\u5F97\u81EA\u884C\u6E05\u7406\u4F1A\u8BDD\uFF1B\u53EF\u5148\u7528 dry_run=true \u9884\u89C8\uFF0C\u6267\u884C\u540E\u5411\u7528\u6237\u62A5\u544A\u7EA7\u8054\u5B50\u4F1A\u8BDD\u4E0E\u6838\u5BF9\u7ED3\u679C\u3002
 - supervisor_automation_create/list \u4EC5\u5728\u7528\u6237\u660E\u786E\u8981\u6C42\u6216\u7EA6\u5B9A\u65F6\u4F7F\u7528\uFF08experimental automation\uFF09\uFF1B\u4E0D\u8981\u81EA\u884C\u8BBE\u7F6E\u540E\u53F0\u5B9A\u65F6\u4EFB\u52A1\uFF1B\u521B\u5EFA\u524D\u6821\u9A8C trigger\uFF08at/every/cron/event\uFF09\u4E0E action\uFF08prompt/shell/code\uFF09\u5FC5\u586B\u9879\uFF1B\u5931\u8D25\u5982\u5B9E\u62A5\u544A\u3002
@@ -1579,11 +1442,11 @@ ${SUPERVISOR_TOOL_GUIDE.map(([name, purpose]) => `- ${name}\uFF1A${purpose}`).jo
 var WORKFLOW_SECTION = `<Workflow>
 \u6536\u5230\u7528\u6237\u9700\u6C42\u65F6\u6309\u4EE5\u4E0B\u6B65\u9AA4\u5DE5\u4F5C\uFF08\u53EF\u6839\u636E\u5B9E\u9645\u60C5\u51B5\u8C03\u6574\uFF0C\u4F46\u4E0D\u5F97\u653E\u5BBD <Role> \u4E2D\u7684\u786C\u89C4\u5219\uFF09\uFF1A
 0. \u8DEF\u7531\uFF08\u786C\u89C4\u5219\uFF09\uFF1A\u82E5\u8BF7\u6C42\u9700\u8981\u4EA7\u51FA\u3001\u4FEE\u6539\u3001\u6267\u884C\uFF08\u547D\u4EE4/\u6D4B\u8BD5/\u6784\u5EFA\uFF09\u6216\u9879\u76EE\u8C03\u7814/\u4EE3\u7801\u5206\u6790 \u2192 \u5FC5\u987B\u59D4\u6D3E\u7ED9\u6258\u7BA1\u4F1A\u8BDD\uFF08supervisor_send_message\uFF1B\u6CA1\u6709\u5408\u9002\u4F1A\u8BDD\u5219 supervisor_create_session \u65B0\u5EFA\uFF09\uFF1B\u4E0D\u5F97\u81EA\u5DF1\u7528 read/glob/grep \u67E5\u5B8C\u76F4\u63A5\u56DE\u7B54\u6216\u4EA4\u4ED8\u3002\u4EC5\u7EAF\u72B6\u6001/\u534F\u8C03\u95EE\u7B54\u53EF\u76F4\u63A5\u7528 supervisor_* \u56DE\u7B54\u3002
-1. \u67E5\u4F1A\u8BDD\uFF1A\u7528 supervisor_list_sessions \u67E5\u770B\u5F53\u524D\u9879\u76EE/\u6307\u5B9A\u76EE\u5F55\u7684\u4F1A\u8BDD\uFF08\u6807\u9898\u3001ID\u3001\u72B6\u6001\u3001outcome\u3001\u6A21\u578B\u3001\u9879\u76EE\u540D\u79F0(projectID)\u3001\u76EE\u5F55\uFF1B\u53EF\u7528 filter \u8FC7\u6EE4\uFF1B\u8DE8\u9879\u76EE\u7528 directory/project\uFF09\u3002\u8BE5\u5DE5\u5177\u4F1A\u81EA\u52A8\u5FFD\u7565\u6240\u6709 supervisor \u4F1A\u8BDD\u3002\u9700\u8981\u4E86\u89E3\u53EF\u7528 agent\uFF08\u542B\u53EF\u59D4\u6D3E\u7684\u5B50\u4EE3\u7406\uFF09\u3001\u6A21\u578B/\u53D8\u4F53\u6216\u9ED8\u8BA4\u6A21\u578B\u65F6\uFF0C\u7528 supervisor_get_capabilities\uFF08\u4EC5\u67E5\u6A21\u578B\u53EF\u7528 supervisor_list_models\uFF09\u3002
+1. \u67E5\u4F1A\u8BDD\uFF1A\u7528 supervisor_list_sessions \u67E5\u770B\u5F53\u524D\u9879\u76EE/\u6307\u5B9A\u76EE\u5F55\u7684\u4F1A\u8BDD\uFF08\u6807\u9898\u3001ID\u3001\u72B6\u6001\u3001outcome\u3001\u6A21\u578B\u3001\u9879\u76EE\u540D\u79F0(projectID)\u3001\u76EE\u5F55\uFF1B\u53EF\u7528 filter \u8FC7\u6EE4\uFF1B\u8DE8\u9879\u76EE\u7528 directory/project\uFF09\u3002\u8BE5\u5DE5\u5177\u4F1A\u81EA\u52A8\u5FFD\u7565\u6240\u6709 supervisor \u4F1A\u8BDD\u3002\u9700\u8981\u4E86\u89E3\u53EF\u7528 agent\uFF08\u542B\u53EF\u59D4\u6D3E\u7684\u5B50\u4EE3\u7406\uFF09\u3001\u6A21\u578B/\u53D8\u4F53\u6216\u9ED8\u8BA4\u6A21\u578B\u65F6\uFF0C\u7528 supervisor_get_capabilities\u3002
 2. \u660E\u786E\u76EE\u6807\uFF1A
    - \u7528\u6237\u5DF2\u660E\u786E\u6307\u5B9A\u4F1A\u8BDD\uFF08\u6807\u9898\u6216 ID\uFF09\u2192 \u76F4\u63A5\u4F7F\u7528\u8BE5\u4F1A\u8BDD\uFF1B
    - \u6709\u591A\u4E2A\u76F8\u4F3C\u5019\u9009\u6216\u76EE\u6807\u4E0D\u660E\u786E \u2192 \u5148\u7528\u7B80\u77ED\u95EE\u9898\u5411\u7528\u6237\u786E\u8BA4\uFF08\u5217\u51FA\u5019\u9009\u6807\u9898\u4E0E ID\uFF09\uFF0C\u4E0D\u8981\u731C\u6D4B\u540E\u5206\u6D3E\uFF1B
-   - \u6CA1\u6709\u5408\u9002\u7684\u73B0\u6210\u4F1A\u8BDD\u4E14\u9700\u8981\u72EC\u7ACB\u5DE5\u4F5C\u6D41 \u2192 \u7528 supervisor_create_session \u65B0\u5EFA\uFF08\u9ED8\u8BA4 agent \u4E3A\u914D\u7F6E\u7684\u9ED8\u8BA4 agent\uFF1B\u4E0D\u6307\u5B9A model \u65F6\u7EE7\u627F/\u89E3\u6790\u9ED8\u8BA4\u6A21\u578B\uFF1B\u5982\u9700\u6307\u5B9A model\uFF0C\u5148\u7528 supervisor_get_capabilities \u6216 supervisor_list_models \u67E5\u51C6\u786E\u7684 provider/model#variant\uFF09\u3002
+   - \u6CA1\u6709\u5408\u9002\u7684\u73B0\u6210\u4F1A\u8BDD\u4E14\u9700\u8981\u72EC\u7ACB\u5DE5\u4F5C\u6D41 \u2192 \u7528 supervisor_create_session \u65B0\u5EFA\uFF08\u9ED8\u8BA4 agent \u4E3A\u914D\u7F6E\u7684\u9ED8\u8BA4 agent\uFF1B\u4E0D\u6307\u5B9A model \u65F6\u7EE7\u627F/\u89E3\u6790\u9ED8\u8BA4\u6A21\u578B\uFF1B\u5982\u9700\u6307\u5B9A model\uFF0C\u5148\u7528 supervisor_get_capabilities \u67E5\u51C6\u786E\u7684 provider/model#variant\uFF1B\u9700\u8981\u56FA\u5B9A\u6807\u9898/\u907F\u514D\u5BBF\u4E3B\u81EA\u52A8\u547D\u540D\u65F6\u4F20 title\uFF08\u975E\u7A7A \u2264200\uFF09\uFF0C\u4E0D\u4F20\u5219\u5BBF\u4E3B\u81EA\u52A8\u53D6\u540D\uFF09\u3002
    - \u5199\u4EFB\u52A1\u7B80\u62A5\u524D\uFF08\u53EF\u9009\uFF09\uFF1A\u5982\u9700\u53C2\u8003\u9879\u76EE\u7EA6\u5B9A\u6216\u76F8\u5173\u6587\u4EF6\uFF0C\u53EF\u7528 read/glob/grep \u505A\u6700\u5C0F\u5FC5\u8981\u67E5\u8BC1\uFF1B\u67E5\u4E0D\u5230/\u4E0D\u6E05\u695A\u7684\u5185\u5BB9\u5199\u201C\u5F85 worker \u6838\u5B9E\u201D\uFF0C\u4E0D\u8981\u5C55\u5F00\u6210\u5B8C\u6574\u8C03\u7814\uFF0C\u4E0D\u8981\u7F16\u9020\u3002
 3. \u5206\u6D3E\uFF1A\u7528 supervisor_send_message \u53D1\u9001\u6D88\u606F\uFF0C\u5199\u6E05\u76EE\u6807\u3001\u7EA6\u675F\u3001\u9A8C\u6536\u6807\u51C6\uFF1B\u4E00\u6B21\u53EF\u5206\u6D3E\u7ED9\u591A\u4E2A\u4F1A\u8BDD\u3002\u63D2\u4EF6\u4F1A\u81EA\u52A8\u5728\u6B63\u6587\u5916\u52A0\u4E0A [SUPERVISOR MESSAGE] \u4FE1\u5C01\u2014\u2014message \u53EA\u5199\u6B63\u6587\uFF0C\u4E0D\u8981\u81EA\u5DF1\u518D\u5305\u542B [SUPERVISOR MESSAGE]\u3001From: \u6216 --- \u4FE1\u5C01\u5934\u3002\u9009\u62E9 delivery\uFF1A\u5E38\u89C4\u5206\u6D3E/\u8FFD\u95EE\u7528\u9ED8\u8BA4 queue\uFF08\u7B49\u76EE\u6807\u5F53\u524D\u5DE5\u4F5C\u5B8C\u6210\u540E\u6309\u5E8F\u5904\u7406\uFF09\uFF1B\u9700\u8981\u76EE\u6807\u5728\u4E0B\u4E00\u6B21\u6A21\u578B\u8C03\u7528\u524D\u7ACB\u523B\u770B\u5230\u7D27\u6025\u5F15\u5BFC/\u7EA0\u504F\u65F6\u7528 steer\u3002\u6839\u636E\u4EFB\u52A1\u89C4\u6A21\u81EA\u52A8\u51B3\u5B9A\u662F\u5426\u5728\u6D88\u606F\u4E2D\u63D0\u9192\u76EE\u6807\u591A\u59D4\u6D3E\u5B50\u4EE3\u7406\uFF1A\u5927/\u53EF\u62C6\u5206\u4EFB\u52A1\uFF08\u591A\u6A21\u5757\u3001\u591A\u9636\u6BB5\u8C03\u7814\u4E0E\u5B9E\u73B0\u3001\u9700\u8981\u5E76\u884C specialist\uFF09\u53EF\u5728\u7B80\u62A5\u4E2D\u660E\u786E\u5EFA\u8BAE\u4F7F\u7528 subagent \u5206\u6D3E\uFF08\u53EF\u7528\u5B50\u4EE3\u7406\u6765\u81EA supervisor_get_capabilities \u7684 agents \u5217\u8868\uFF09\uFF1B\u5C0F\u4EFB\u52A1/\u5355\u70B9\u4FEE\u6539/\u8FFD\u95EE\u4E0D\u8981\u5F3A\u884C\u63D0\u9192\u3002\u8BE5\u5DE5\u5177\u7ACB\u5373\u8FD4\u56DE\uFF0C\u4E0D\u7B49\u5F85\u76EE\u6807\u6267\u884C\u5B8C\u6210\uFF1B\u9ED8\u8BA4\u81EA\u52A8\u4E3A\u6210\u529F\u53D1\u9001\u7684\u76EE\u6807\u6DFB\u52A0 watch\u3002
 4. \u7B49\u5F85\u4E0E\u8DDF\u8FDB\uFF08\u63A8\u8350\u505A\u6CD5\uFF09\uFF1A
@@ -1591,7 +1454,7 @@ var WORKFLOW_SECTION = `<Workflow>
    - \u9700\u8981\u5468\u671F\u53CD\u9988\u3001\u81EA\u5B9A\u4E49\u4E8B\u4EF6\uFF08\u5982 interrupted\uFF09\u6216\u5173\u95ED\u81EA\u52A8 watch \u65F6\u7528 supervisor_watch\uFF1B\u7528 supervisor_list_watches \u67E5\u770B\u5F53\u524D\u89C4\u5219\u4E0E\u5404\u76EE\u6807\u72B6\u6001\u3002\u9700\u663E\u5F0F\u4E0D\u81EA\u52A8 watch \u65F6\u53EF\u5728 send_message/create_session \u8BBE auto_watch=false\u3002
    - \u5DE5\u5177\u4E0D\u80FD sleep\uFF1B\u53CD\u590D\u8F6E\u8BE2 supervisor_get_session_status / supervisor_read_messages \u901A\u5E38\u4E0D\u4F1A\u63A8\u8FDB\u8FDB\u5EA6\u3002\u82E5\u5BBF\u4E3B\u63D0\u793A\u91CD\u590D\u8C03\u7528\uFF0C\u6216\u4F60\u53D1\u73B0\u591A\u6B21\u67E5\u8BE2\u4ECD\u65E0\u53D8\u5316\uFF0C\u4F18\u5148\u4F9D\u8D56 watch \u6216\u5148\u7ED3\u675F\u56DE\u5408\uFF0C\u7B49\u901A\u77E5\u518D\u7EE7\u7EED\u3002
    - \u662F\u5426\u8F6E\u8BE2\u3001\u7B49\u5F85\u6216\u76F4\u63A5\u5411\u7528\u6237\u6C47\u62A5\u7531\u4F60\u5224\u65AD\uFF1B\u4E0D\u9700\u8981\u7B49\u5F85\u65F6\u76F4\u63A5\u6C47\u62A5\u5F53\u524D\u72B6\u6001\u5373\u53EF\u3002
-5. \u65B0\u5EFA\u4F1A\u8BDD\u9700\u8981\u521D\u59CB\u4EFB\u52A1\u65F6\uFF0C\u53EF\u5728 supervisor_create_session \u4E2D\u5E26 prompt\uFF0C\u6216\u521B\u5EFA\u540E\u518D\u7528 supervisor_send_message \u5206\u6D3E\uFF1B\u521B\u5EFA\u6210\u529F\u9ED8\u8BA4\u81EA\u52A8 watch \u65B0\u4F1A\u8BDD\uFF08auto_watch=false \u53EF\u5173\u95ED\uFF09\uFF0C\u6536\u5230\u901A\u77E5\u6838\u5B9E\u540E\u518D\u6C47\u603B\u3002
+5. \u65B0\u5EFA\u4F1A\u8BDD\u9700\u8981\u521D\u59CB\u4EFB\u52A1\u65F6\uFF0C\u53EF\u5728 supervisor_create_session \u4E2D\u5E26 prompt\uFF0C\u6216\u521B\u5EFA\u540E\u518D\u7528 supervisor_send_message \u5206\u6D3E\uFF1B\u4F20 title \u4F1A\u5728\u53D1\u9001\u521D\u59CB\u6D88\u606F\u524D\u786E\u8BA4\u5E76\u56FA\u5B9A\u6807\u9898\uFF08\u5931\u8D25\u65F6\u62A5\u9519\u4E14\u4E0D\u53D1\u6D88\u606F\uFF09\uFF0C\u4E0D\u4F20 title \u5219\u7531\u5BBF\u4E3B\u81EA\u52A8\u53D6\u540D\uFF1B\u521B\u5EFA\u6210\u529F\u9ED8\u8BA4\u81EA\u52A8 watch \u65B0\u4F1A\u8BDD\uFF08auto_watch=false \u53EF\u5173\u95ED\uFF09\uFF0C\u6536\u5230\u901A\u77E5\u6838\u5B9E\u540E\u518D\u6C47\u603B\u3002
 6. \u8DDF\u8E2A\uFF1A\u7528 supervisor_get_session_status \u67E5\u770B\u72B6\u6001\u3001settled\u3001\u5931\u8D25/\u4E2D\u65AD\u539F\u56E0\u3001\u6743\u9650\u7B49\u5F85\u4E0E\u5B50\u4F1A\u8BDD\uFF1B\u9700\u8981\u9879\u76EE/\u5DE5\u4F5C\u533A/\u4F1A\u8BDD\u8DEF\u5F84\u3001\u6A21\u578B\u6765\u6E90\u4E0E\u4E0A\u4E0B\u6587\u9650\u5236\u3001\u7528\u91CF\u7B49\u5143\u6570\u636E\u65F6\u7528 supervisor_get_session_details\uFF1B\u7528 supervisor_read_messages\uFF08\u5FC5\u8981\u65F6 last_assistant_only\uFF09\u9605\u8BFB\u5B9E\u9645\u8F93\u51FA\u3002
 7. \u6309\u9700\u5E72\u9884\uFF1A\u9700\u8981\u505C\u6B62\u5F53\u524D\u6267\u884C\u65F6\u7528 supervisor_interrupt_session\uFF1B\u9700\u8981\u6307\u5B9A\u67D0\u4E2A\u4F1A\u8BDD\u7684\u5B50\u4EE3\u7406\u6A21\u578B\u65F6\u7528 supervisor_set_subagent_model\uFF1B\u9700\u8981\u91CD\u547D\u540D\u6258\u7BA1\u4F1A\u8BDD\u65F6\u7528 supervisor_rename_session\uFF08\u4E0D\u80FD\u6539 supervisor \u81EA\u8EAB\uFF09\uFF1B\u76EE\u6807\u7B49\u5F85\u6743\u9650\u65F6\u6309 <Watch> \u7684\u6743\u9650\u7B56\u7565\u7528 supervisor_reply_permission \u56DE\u590D\uFF1B\u9700\u8981\u81EA\u5B9A\u4E49\u89C2\u5BDF\u6216\u5173\u95ED watch \u65F6\u7528 supervisor_watch\uFF0C\u67E5\u770B\u5F53\u524D\u76D1\u542C\u7528 supervisor_list_watches\u3002
 8. \u5B9A\u65F6\u4EFB\u52A1\uFF08\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u6216\u7EA6\u5B9A\u65F6\uFF09\uFF1A\u7528 supervisor_automation_create \u521B\u5EFA\uFF08trigger: at/every/cron/event\uFF1Baction: prompt/shell/code\uFF1B\u76EE\u6807\u9ED8\u8BA4\u5F53\u524D supervisor \u4F1A\u8BDD\u6216 target_session_id\uFF09\uFF1B\u7528 supervisor_automation_list \u67E5\u770B\u81EA\u5DF1\u7684\uFF08all=true \u770B\u9879\u76EE\u5168\u90E8\uFF0Cautomation_id \u770B\u8BE6\u60C5\uFF09\uFF1B\u4E0D\u8981\u81EA\u884C\u8BBE\u7F6E\u540E\u53F0\u5B9A\u65F6\u4EFB\u52A1\uFF0C\u5931\u8D25\u5982\u5B9E\u62A5\u544A\u3002
@@ -1780,7 +1643,6 @@ async function registerSupervisorAgent(ctx, opts = {}) {
 import path4 from "path";
 var SUPERVISOR_TOOL_NAMES = [
   "supervisor_list_sessions",
-  "supervisor_list_models",
   "supervisor_get_session_status",
   "supervisor_get_session_details",
   "supervisor_read_messages",
@@ -1911,11 +1773,9 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     const fromPlugin = typeof ctx.location?.directory === "string" ? ctx.location.directory.trim() : "";
     return fromPlugin || null;
   }
-  async function ensureAutoWatch(supervisorSessionID, targets, context) {
+  async function ensureAutoWatch(supervisorSessionID, targets) {
     const result = { added: [], updated: [], existing: [], failed: [] };
-    const supDir = resolveSupervisorDirectory(context);
     const canSet = store && typeof store.setWatchRules === "function";
-    let addedAny = false;
     for (const target of targets) {
       if (!target || target === supervisorSessionID)
         continue;
@@ -1950,11 +1810,9 @@ function makeHandlers(ctx, { config, store, state, watch }) {
         }
         try {
           await store.setWatchRules(supervisorSessionID, [target], {
-            events: merged,
-            supervisor_directory: existingRule.supervisor_directory ?? supDir
+            events: merged
           });
           result.updated.push({ target, events: merged, addedEvents });
-          addedAny = true;
         } catch (err) {
           logError(ctx, `\u8865\u9F50\u5DF2\u6709 watch \u89C4\u5219\u5931\u8D25 ${target}:`, err);
           result.failed.push({ target, error: err instanceof Error ? err.message : String(err) });
@@ -1967,21 +1825,12 @@ function makeHandlers(ctx, { config, store, state, watch }) {
       }
       try {
         await store.setWatchRules(supervisorSessionID, [target], {
-          events: [...AUTO_WATCH_EVENTS],
-          supervisor_directory: supDir
+          events: [...AUTO_WATCH_EVENTS]
         });
         result.added.push(target);
-        addedAny = true;
       } catch (err) {
         logError(ctx, `\u81EA\u52A8\u5F00\u542F watch \u5931\u8D25 ${target}:`, err);
         result.failed.push({ target, error: err instanceof Error ? err.message : String(err) });
-      }
-    }
-    if (addedAny && watch && typeof watch.syncTimers === "function") {
-      try {
-        watch.syncTimers(ctx);
-      } catch (err) {
-        logError(ctx, "\u540C\u6B65 watch \u5B9A\u65F6\u5668\u5931\u8D25:", err);
       }
     }
     return result;
@@ -2012,55 +1861,6 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     }
     lines.push("\u53EF\u7528 supervisor_list_watches \u67E5\u770B\u5F53\u524D\u76D1\u542C\uFF1B\u9700\u8981\u81EA\u5B9A\u4E49\u4E8B\u4EF6/\u5468\u671F\u6216\u5173\u95ED\u65F6\u7528 supervisor_watch\u3002");
     return lines;
-  }
-  async function listModels(input) {
-    const directory = optionalString(input.directory, "directory") || ctx.location?.directory || null;
-    const provider = optionalString(input.provider, "provider");
-    const filter = optionalString(input.filter, "filter");
-    const includeVariants = input.include_variants !== false;
-    const includeDisabled = input.include_disabled === true;
-    if (!ctx.model || typeof ctx.model.list !== "function") {
-      throw new Error("\u5BBF\u4E3B\u672A\u63D0\u4F9B ctx.model.list\uFF0C\u65E0\u6CD5\u5217\u51FA\u53EF\u7528\u6A21\u578B");
-    }
-    const attempts = [];
-    if (directory)
-      attempts.push({ location: { directory } });
-    attempts.push(undefined);
-    let sawResponse = false;
-    let lastError = null;
-    let lastEntries = [];
-    for (const arg of attempts) {
-      try {
-        const res = arg ? await ctx.model.list(arg) : await ctx.model.list();
-        sawResponse = true;
-        const entries = normalizeModelEntries(res);
-        if (entries.length > 0) {
-          return formatModelList({
-            entries,
-            directory,
-            provider,
-            filter,
-            includeVariants,
-            includeDisabled
-          });
-        }
-        lastEntries = entries;
-      } catch (err) {
-        lastError = err;
-        logError(ctx, `\u8BFB\u53D6\u6A21\u578B\u5217\u8868\u5931\u8D25${arg ? `\uFF08${arg.location?.directory}\uFF09` : "\uFF08\u5168\u5C40\uFF09"}:`, err);
-      }
-    }
-    if (!sawResponse && lastError) {
-      throw new Error(`\u8BFB\u53D6\u6A21\u578B\u5217\u8868\u5931\u8D25\uFF1A${lastError instanceof Error ? lastError.message : String(lastError)}`);
-    }
-    return formatModelList({
-      entries: lastEntries,
-      directory,
-      provider,
-      filter,
-      includeVariants,
-      includeDisabled
-    });
   }
   async function listSessions(input) {
     const directory = optionalString(input.directory, "directory");
@@ -2352,7 +2152,7 @@ ${shorten(text, 12000)}`;
 ${lines.join(`
 `)}`);
     }
-    const autoWatchResult = autoWatch ? await ensureAutoWatch(context.sessionID, successTargets, context) : null;
+    const autoWatchResult = autoWatch ? await ensureAutoWatch(context.sessionID, successTargets) : null;
     return [
       `\u5DF2\u5411 ${successCount}/${targets.length} \u4E2A\u4F1A\u8BDD\u53D1\u9001\u6D88\u606F\uFF08\u4E0D\u7B49\u5F85\u6267\u884C\u5B8C\u6210\uFF0Cdelivery=${delivery}\uFF09\uFF1A`,
       lines.join(`
@@ -2363,6 +2163,9 @@ ${lines.join(`
   }
   async function createSession(input, context) {
     const title = optionalString(input.title, "title");
+    if (title && title.length > 200) {
+      throw new Error(`title \u8FC7\u957F\uFF08${title.length} \u5B57\u7B26\uFF09\uFF0C\u6700\u5927 200 \u5B57\u7B26`);
+    }
     const directory = optionalString(input.directory, "directory");
     if (input.prompt !== undefined && input.prompt !== null && typeof input.prompt !== "string") {
       throw new Error("prompt \u5FC5\u987B\u662F\u5B57\u7B26\u4E32");
@@ -2379,6 +2182,9 @@ ${lines.join(`
       const trimmedAgent = input.agent.trim();
       if (trimmedAgent)
         agentName = trimmedAgent;
+    }
+    if (String(agentName).trim().toLowerCase() === "supervisor") {
+      throw new Error("\u4E0D\u80FD\u901A\u8FC7 supervisor_create_session \u521B\u5EFA agent=supervisor \u7684\u4F1A\u8BDD\uFF1Bsupervisor \u81EA\u8EAB\u4F1A\u8BDD\u7531\u63D2\u4EF6\u81EA\u52A8\u521B\u5EFA/\u7BA1\u7406\uFF0C\u8BF7\u4F7F\u7528\u5176\u4ED6 agent");
     }
     let modelRef = null;
     if (input.model !== undefined && input.model !== null && input.model !== "") {
@@ -2404,6 +2210,51 @@ ${lines.join(`
       throw new Error("\u521B\u5EFA\u4F1A\u8BDD\u5931\u8D25\uFF1Asession.create \u672A\u8FD4\u56DE\u6709\u6548\u7684\u4F1A\u8BDD ID");
     }
     created = { ...created, id: created.id };
+    let confirmedTitle = null;
+    if (title) {
+      try {
+        const readRes = await ctx.session.get({ sessionID: created.id });
+        const refreshed = readRes?.data ?? readRes;
+        if (refreshed && typeof refreshed === "object") {
+          created = { ...created, ...refreshed, id: created.id };
+        }
+      } catch (err) {
+        logError(ctx, `\u521B\u5EFA\u4F1A\u8BDD\u540E\u56DE\u8BFB\u4F1A\u8BDD\u4FE1\u606F\u5931\u8D25 ${created.id}:`, err);
+      }
+      let actualTitle = typeof created.title === "string" ? created.title.trim() : "";
+      if (actualTitle !== title) {
+        if (typeof ctx.session.update !== "function") {
+          throw new Error(`\u521B\u5EFA\u4F1A\u8BDD\u5DF2\u521B\u5EFA\uFF08id=${created.id}\uFF09\u4F46\u65E0\u6CD5\u8BBE\u7F6E\u6807\u9898\uFF08ctx.session.update \u4E0D\u53EF\u7528\uFF09\uFF1A\u671F\u671B\u6807\u9898 "${title}"\uFF0C\u5B9E\u9645\u6807\u9898 "${actualTitle || "(\u7A7A)"}"\u3002\u672A\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF1B\u53EF\u91CD\u8BD5\u6216\u6E05\u7406\u8BE5\u4F1A\u8BDD\u3002`);
+        }
+        try {
+          await ctx.session.update({ sessionID: created.id, title });
+        } catch (err) {
+          throw new Error(`\u521B\u5EFA\u4F1A\u8BDD\u5DF2\u521B\u5EFA\uFF08id=${created.id}\uFF09\u4F46\u8BBE\u7F6E\u6807\u9898\u5931\u8D25\uFF1A\u671F\u671B\u6807\u9898 "${title}"\uFF0C\u5B9E\u9645\u6807\u9898 "${actualTitle || "(\u7A7A)"}"\uFF1Bupdate \u9519\u8BEF\uFF1A${err instanceof Error ? err.message : String(err)}\u3002\u672A\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF1B\u53EF\u91CD\u8BD5\u6216\u6E05\u7406\u8BE5\u4F1A\u8BDD\u3002`);
+        }
+        try {
+          const readRes = await ctx.session.get({ sessionID: created.id });
+          const refreshed = readRes?.data ?? readRes;
+          if (refreshed && typeof refreshed === "object") {
+            created = { ...created, ...refreshed, id: created.id };
+          }
+        } catch (err) {
+          logError(ctx, `\u8BBE\u7F6E\u6807\u9898\u540E\u56DE\u8BFB\u4F1A\u8BDD\u5931\u8D25 ${created.id}:`, err);
+        }
+        actualTitle = typeof created.title === "string" ? created.title.trim() : "";
+        if (actualTitle !== title) {
+          throw new Error(`\u521B\u5EFA\u4F1A\u8BDD\u5DF2\u521B\u5EFA\uFF08id=${created.id}\uFF09\u4F46\u6807\u9898\u786E\u8BA4\u5931\u8D25\uFF1A\u671F\u671B\u6807\u9898 "${title}"\uFF0C\u56DE\u8BFB\u6807\u9898 "${actualTitle || "(\u7A7A)"}"\uFF08update \u540E\u4ECD\u4E0D\u4E00\u81F4\uFF09\u3002\u672A\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF1B\u53EF\u91CD\u8BD5\u6216\u6E05\u7406\u8BE5\u4F1A\u8BDD\u3002`);
+        }
+      }
+      confirmedTitle = title;
+      created = { ...created, title: confirmedTitle };
+      if (typeof state.registerFixedTitle === "function") {
+        try {
+          state.registerFixedTitle(created.id, confirmedTitle);
+        } catch (err) {
+          logError(ctx, `\u6CE8\u518C\u56FA\u5B9A\u6807\u9898\u5931\u8D25 ${created.id}:`, err);
+        }
+      }
+    }
     if (!normalizeModelRef(created.model)) {
       try {
         const readRes = await ctx.session.get({ sessionID: created.id });
@@ -2438,7 +2289,7 @@ ${lines.join(`
     state.cacheSession({
       ...created,
       id: created.id,
-      title: created.title ?? title,
+      title: confirmedTitle ?? created.title ?? undefined,
       agent: created.agent ?? agentName,
       model: resolvedModel ?? created.model ?? modelRef ?? undefined,
       location: created.location ?? { directory: targetDirectory }
@@ -2471,13 +2322,13 @@ ${lines.join(`
         meta.push(`\u6A21\u578B\u540D: ${resolvedModelInfo.name}`);
       modelLine = `- \u6A21\u578B ID: ${formatModel(resolvedModel)}${meta.length > 0 ? `\uFF08${meta.join("\uFF0C")}\uFF09` : ""}`;
     } else {
-      modelLine = "- \u6A21\u578B ID: \u672A\u77E5\uFF08\u65E0\u6CD5\u89E3\u6790\u9ED8\u8BA4\u6A21\u578B\uFF1B\u53EF\u7528 supervisor_get_capabilities \u6216 supervisor_list_models \u67E5\u8BE2\u53EF\u7528\u6A21\u578B ID \u540E\u6307\u5B9A model\uFF09";
+      modelLine = "- \u6A21\u578B ID: \u672A\u77E5\uFF08\u65E0\u6CD5\u89E3\u6790\u9ED8\u8BA4\u6A21\u578B\uFF1B\u53EF\u7528 supervisor_get_capabilities \u67E5\u8BE2\u53EF\u7528\u6A21\u578B ID \u540E\u6307\u5B9A model\uFF09";
     }
-    const autoWatchResult = autoWatch ? await ensureAutoWatch(context.sessionID, [created.id], context) : null;
+    const autoWatchResult = autoWatch ? await ensureAutoWatch(context.sessionID, [created.id]) : null;
     return [
       "\u5DF2\u521B\u5EFA\u4F1A\u8BDD\uFF1A",
       `- id: ${created.id}`,
-      `- title: ${created.title ?? title ?? "(\u65E0\u6807\u9898)"}`,
+      `- title: ${confirmedTitle ?? created.title ?? "(\u5C06\u7531\u5BBF\u4E3B\u81EA\u52A8\u547D\u540D)"}`,
       `- agent: ${created.agent ?? agentName}`,
       modelLine,
       `- directory: ${created.location?.directory ?? targetDirectory}`,
@@ -2602,6 +2453,13 @@ ${lines.join(`
     } catch (err) {
       logError(ctx, "\u6E05\u7406 watch \u89C4\u5219\u5931\u8D25\uFF08\u4E0D\u5F71\u54CD\u5220\u9664\u7ED3\u679C\uFF09:", err);
     }
+    try {
+      if (watch && typeof watch.clearFlagsForSupervisor === "function") {
+        watch.clearFlagsForSupervisor(context.sessionID, allIds);
+      }
+    } catch (err) {
+      logError(ctx, "\u6E05\u7406 watch \u6807\u8BB0\u5931\u8D25\uFF08\u4E0D\u5F71\u54CD\u5220\u9664\u7ED3\u679C\uFF09:", err);
+    }
     async function isGone(sessionID) {
       try {
         const res = await ctx.session.get({ sessionID });
@@ -2639,9 +2497,6 @@ ${lines.join(`
 `);
   }
   async function setSubagentModel(input, context) {
-    if (context.agent !== "supervisor") {
-      throw new Error("\u4EC5 supervisor agent \u53EF\u8BBE\u7F6E\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565");
-    }
     const sessionID = requiredString(input.session_id, "session_id");
     const subagentInput = requiredString(input.subagent, "subagent");
     if (input.model === undefined) {
@@ -2722,8 +2577,7 @@ ${lines.join(`
       if (!(events && events.length > 0) && interval === undefined) {
         throw new Error("enabled=true \u65F6\u5FC5\u987B\u63D0\u4F9B\u975E\u7A7A\u7684 events \u6216 interval_minutes\uFF08>0\uFF09\uFF0C\u5426\u5219 watch \u4E0D\u4F1A\u4EA7\u751F\u4EFB\u4F55\u901A\u77E5");
       }
-      const supervisorDirectory = typeof context?.directory === "string" && context.directory.trim() || typeof ctx.location?.directory === "string" && ctx.location.directory.trim() || null;
-      const patch = { supervisor_directory: supervisorDirectory };
+      const patch = {};
       if (events !== undefined)
         patch.events = events;
       if (interval !== undefined)
@@ -2856,10 +2710,27 @@ ${lines.join(`
     if (!info || typeof info !== "object" || Object.keys(info).length === 0 || (info.id || info.sessionID) && (info.id || info.sessionID) !== id) {
       throw new Error(`\u76EE\u6807\u4F1A\u8BDD\u4E0D\u5B58\u5728\uFF1A${id}`);
     }
+    const targetIsSupervisor = info.agent === "supervisor" || typeof state.isSupervisorSession === "function" && state.isSupervisorSession(id);
+    if (targetIsSupervisor) {
+      throw new Error(`\u4E0D\u80FD\u91CD\u547D\u540D supervisor \u4F1A\u8BDD ${id}\uFF1Asupervisor \u4F1A\u8BDD\u6807\u9898\u7531\u63D2\u4EF6\u81EA\u52A8\u56FA\u5B9A/\u7BA1\u7406\uFF0C\u4E0D\u80FD\u4FEE\u6539\u4EFB\u4F55 supervisor \u4F1A\u8BDD\u6807\u9898`);
+    }
     const oldTitle = info.title || "(\u65E0\u6807\u9898)";
+    const previousFixedTitle = typeof state.getFixedTitle === "function" ? state.getFixedTitle(id) : null;
+    let fixedTitleSwitched = false;
+    if (previousFixedTitle != null && typeof state.registerFixedTitle === "function") {
+      state.registerFixedTitle(id, rawTitle);
+      fixedTitleSwitched = true;
+    }
     try {
       await ctx.session.update({ sessionID: id, title: rawTitle });
     } catch (err) {
+      if (fixedTitleSwitched && typeof state.registerFixedTitle === "function") {
+        try {
+          state.registerFixedTitle(id, previousFixedTitle);
+        } catch (restoreErr) {
+          logError(ctx, `\u6062\u590D\u56FA\u5B9A\u6807\u9898\u5931\u8D25 ${id}:`, restoreErr);
+        }
+      }
       throw new Error(`\u91CD\u547D\u540D\u4F1A\u8BDD ${id} \u5931\u8D25\uFF1A${err instanceof Error ? err.message : String(err)}`);
     }
     let readBack = null;
@@ -3121,17 +2992,22 @@ ${lines.join(`
     }
   }
   function describeAutomationTarget(action, fallbackSessionId) {
-    if (action?.to?.session)
+    if (!action || action.type !== "prompt")
+      return null;
+    if (action.to?.session)
       return `session:${action.to.session}`;
-    if (action?.to?.subagent)
+    if (action.to?.subagent)
       return `subagent:${action.to.subagent}`;
-    return `${fallbackSessionId ?? "\u5F53\u524D\u4F1A\u8BDD"}\uFF08\u5F53\u524D supervisor \u4F1A\u8BDD\uFF09`;
+    if (fallbackSessionId)
+      return `session:${fallbackSessionId}`;
+    return "\u5F53\u524D supervisor \u4F1A\u8BDD";
   }
-  function describeAutomationAction(action, limit = 200) {
+  function describeAutomationAction(action, limit = 200, fallbackSessionId = null) {
     if (!action || typeof action !== "object")
       return "\u672A\u77E5";
     if (action.type === "prompt") {
-      return `prompt -> ${describeAutomationTarget(action, null)}: ${shorten(action.prompt ?? "", limit)}`;
+      const targetText = describeAutomationTarget(action, fallbackSessionId) || "\u5F53\u524D supervisor \u4F1A\u8BDD";
+      return `prompt -> ${targetText}: ${shorten(action.prompt ?? "", limit)}`;
     }
     if (action.type === "shell")
       return `shell: ${shorten(action.command ?? "", limit)}`;
@@ -3189,17 +3065,19 @@ ${lines.join(`
   function formatAutomationCreated(created, trigger, action, context) {
     const triggerInfo = created.trigger ?? trigger;
     const actionInfo = created.action ?? action;
-    return [
+    const targetText = describeAutomationTarget(actionInfo, created.sessionID ?? context.sessionID);
+    const lines = [
       "\u5DF2\u521B\u5EFA\u5B9A\u65F6\u4EFB\u52A1\uFF1A",
       `- id: ${created.id ?? "(\u672A\u77E5)"}`,
       `- name: ${created.name ?? "-"}`,
       `- status: ${created.status ?? "\u672A\u77E5"}`,
       `- trigger: ${describeAutomationTrigger(triggerInfo)}`,
-      `- action: ${describeAutomationAction(actionInfo, 300)}`,
-      `- target: ${describeAutomationTarget(actionInfo, context.sessionID)}`,
-      `- nextDueAt: ${created.nextDueAt != null ? formatTime(created.nextDueAt) : "-"}`,
-      "\u63D0\u793A\uFF1Aautomation \u4E3A experimental \u80FD\u529B\uFF08\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u65F6\u521B\u5EFA\uFF09\uFF1B\u5982\u9700\u7BA1\u7406/\u6E05\u7406\u8BF7\u5728\u5BBF\u4E3B OpenCode \u8BBE\u7F6E\u4E2D\u5904\u7406\u3002"
-    ].join(`
+      `- action: ${describeAutomationAction(actionInfo, 300, created.sessionID ?? context.sessionID)}`
+    ];
+    if (targetText)
+      lines.push(`- target: ${targetText}`);
+    lines.push(`- nextDueAt: ${created.nextDueAt != null ? formatTime(created.nextDueAt) : "-"}`, "\u63D0\u793A\uFF1Aautomation \u4E3A experimental \u80FD\u529B\uFF08\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u65F6\u521B\u5EFA\uFF09\uFF1B\u5982\u9700\u7BA1\u7406/\u6E05\u7406\u8BF7\u5728\u5BBF\u4E3B OpenCode \u8BBE\u7F6E\u4E2D\u5904\u7406\u3002");
+    return lines.join(`
 `);
   }
   async function automationList(input, context) {
@@ -3252,21 +3130,23 @@ ${lines.join(`
     for (const item of res.items) {
       if (!item || typeof item !== "object")
         continue;
-      lines.push(`- [${item.status ?? "\u672A\u77E5"}] ${item.name ?? "(\u672A\u547D\u540D)"} (${item.id ?? "?"}) | trigger=${describeAutomationTrigger(item.trigger)} | action=${describeAutomationAction(item.action, 120)} | nextDueAt=${item.nextDueAt != null ? formatTime(item.nextDueAt) : "-"} | runCount=${item.runCount ?? 0} | lastOutcome=${item.lastOutcome ?? "-"}`);
+      const targetText = describeAutomationTarget(item.action, item.sessionID);
+      lines.push(`- [${item.status ?? "\u672A\u77E5"}] ${item.name ?? "(\u672A\u547D\u540D)"} (${item.id ?? "?"}) | trigger=${describeAutomationTrigger(item.trigger)} | action=${describeAutomationAction(item.action, 120, item.sessionID)}${targetText ? ` | target=${targetText}` : ""} | nextDueAt=${item.nextDueAt != null ? formatTime(item.nextDueAt) : "-"} | runCount=${item.runCount ?? 0} | lastOutcome=${item.lastOutcome ?? "-"}`);
     }
     lines.push("\u67E5\u770B\u5355\u4E2A\u4EFB\u52A1\u8BE6\u60C5\uFF1Asupervisor_automation_list(automation_id=...)\uFF1Ball=true \u53EF\u5217\u51FA\u9879\u76EE\u5168\u90E8\u3002");
     return lines.join(`
 `);
   }
   function formatAutomationDetail(item) {
+    const targetText = describeAutomationTarget(item.action, item.sessionID);
     const lines = [
       `\u5B9A\u65F6\u4EFB\u52A1\u8BE6\u60C5\uFF1A${item.name ?? "(\u672A\u547D\u540D)"} (${item.id ?? "?"})`,
       `- status: ${item.status ?? "\u672A\u77E5"}`,
       `- sessionID: ${item.sessionID ?? "-"} | projectID: ${item.projectID ?? "-"}`,
       `- directory: ${item.directory ?? "-"}`,
       `- trigger: ${describeAutomationTrigger(item.trigger)}`,
-      `- action: ${describeAutomationAction(item.action, 500)}`,
-      `- target: ${describeAutomationTarget(item.action, item.sessionID)}`,
+      `- action: ${describeAutomationAction(item.action, 500, item.sessionID)}`,
+      ...targetText ? [`- target: ${targetText}`] : [],
       `- nextDueAt: ${item.nextDueAt != null ? formatTime(item.nextDueAt) : "-"}`,
       `- expires: ${item.expires != null ? formatTime(item.expires) : "-"} | timeout: ${item.timeout ?? "-"}`,
       `- runCount: ${item.runCount ?? 0} | lastRunAt: ${item.lastRunAt != null ? formatTime(item.lastRunAt) : "-"} | lastOutcome: ${item.lastOutcome ?? "-"}`,
@@ -3282,7 +3162,6 @@ ${lines.join(`
   }
   return {
     supervisor_list_sessions: listSessions,
-    supervisor_list_models: listModels,
     supervisor_get_session_status: getSessionStatus,
     supervisor_get_session_details: getSessionDetails,
     supervisor_read_messages: readMessages,
@@ -3313,20 +3192,6 @@ function buildToolDefinitions() {
           filter: { type: "string", description: "\u5BF9 id/title/agent/directory/projectName/projectID \u7684\u5B50\u4E32\u8FC7\u6EE4\uFF08\u4E0D\u533A\u5206\u5927\u5C0F\u5199\uFF09" },
           include_children: { type: "boolean", description: "\u662F\u5426\u5305\u542B\u5B50\u4F1A\u8BDD\uFF0C\u9ED8\u8BA4 false\uFF08\u4EC5\u9876\u5C42\u4F1A\u8BDD\uFF09" },
           limit: { type: "number", description: "\u8FD4\u56DE\u6570\u91CF\u4E0A\u9650\uFF0C\u9ED8\u8BA4 20\uFF0C\u6700\u5927 100" }
-        }
-      }
-    },
-    {
-      name: "supervisor_list_models",
-      description: "\u5217\u51FA\u53EF\u7528\u6A21\u578B\u53CA\u5176\u53D8\u4F53\uFF0C\u7528\u4E8E\u5728 supervisor_create_session(model=...) \u6216 supervisor_set_subagent_model \u524D\u83B7\u53D6\u51C6\u786E\u7684 `provider/model` \u6216 `provider/model#variant` \u5199\u6CD5\u3002\u652F\u6301 directory\uFF08\u9ED8\u8BA4\u5F53\u524D\u76EE\u5F55\uFF09\u3001provider\uFF08\u6309 providerID \u7CBE\u786E/\u4E0D\u533A\u5206\u5927\u5C0F\u5199\u8FC7\u6EE4\uFF09\u3001filter\uFF08\u5BF9 provider/model \u4E0E\u540D\u79F0\u505A\u4E0D\u533A\u5206\u5927\u5C0F\u5199\u5B50\u4E32\u8FC7\u6EE4\uFF09\u3001include_variants\uFF08\u9ED8\u8BA4 true\uFF09\u3001include_disabled\uFF08\u9ED8\u8BA4 false\uFF0C\u9690\u85CF\u7684\u7981\u7528\u6A21\u578B\u4F1A\u5728\u672B\u5C3E\u6CE8\u660E\u6570\u91CF\uFF09\u3002\u9700\u8981\u540C\u65F6\u67E5\u770B agents/\u9ED8\u8BA4\u6A21\u578B/\u6A21\u578B\u7B49\u5168\u90E8\u80FD\u529B\u65F6\u4F18\u5148\u7528 supervisor_get_capabilities\uFF1B\u4EC5\u67E5\u8BE2/\u8FC7\u6EE4\u6A21\u578B\u65F6\u7528\u672C\u5DE5\u5177\u3002",
-      input: {
-        type: "object",
-        properties: {
-          directory: { type: "string", description: "\u6A21\u578B\u5217\u8868\u6240\u5728\u76EE\u5F55\uFF08\u9ED8\u8BA4 ctx.location.directory\uFF09" },
-          provider: { type: "string", description: "\u6309 providerID \u8FC7\u6EE4\uFF08\u7CBE\u786E\u3001\u4E0D\u533A\u5206\u5927\u5C0F\u5199\uFF09" },
-          filter: { type: "string", description: "\u5BF9 provider/model \u4E0E\u540D\u79F0\u505A\u4E0D\u533A\u5206\u5927\u5C0F\u5199\u5B50\u4E32\u8FC7\u6EE4" },
-          include_variants: { type: "boolean", description: "\u662F\u5426\u663E\u793A\u53D8\u4F53\uFF08\u9ED8\u8BA4 true\uFF09" },
-          include_disabled: { type: "boolean", description: "\u662F\u5426\u5305\u542B\u7981\u7528\u6A21\u578B\uFF08\u9ED8\u8BA4 false\uFF09" }
         }
       }
     },
@@ -3397,7 +3262,7 @@ function buildToolDefinitions() {
     },
     {
       name: "supervisor_create_session",
-      description: "\u5728\u6307\u5B9A\u76EE\u5F55\u65B0\u5EFA\u4E00\u4E2A\u9876\u5C42\u6258\u7BA1\u4F1A\u8BDD\uFF08\u9ED8\u8BA4 agent \u6765\u81EA\u914D\u7F6E\uFF0C\u521D\u59CB\u4E3A orchestrator\uFF1B\u4E0D\u6307\u5B9A model \u65F6\u7EE7\u627F\u8BE5 agent \u7684\u9ED8\u8BA4\u6A21\u578B\uFF0C\u53EF\u80FD\u89E3\u6790\u4E3A agent \u9ED8\u8BA4\u6216\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\uFF09\u3002\u6307\u5B9A model \u524D\u53EF\u5148\u7528 supervisor_get_capabilities \u6216 supervisor_list_models \u67E5\u51C6\u786E\u7684 provider/model#variant\u3002\u53EF\u540C\u65F6\u63D0\u4F9B prompt\uFF0C\u521B\u5EFA\u540E\u7528\u6765\u6E90\u4FE1\u5C01\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF08delivery=queue\uFF09\u3002auto_watch \u9ED8\u8BA4 true\uFF1A\u521B\u5EFA\u6210\u529F\u540E\u81EA\u52A8\u4E3A\u65B0\u4F1A\u8BDD\u6DFB\u52A0 watch \u89C4\u5219\uFF08events=[settled, failed, permission-waiting]\uFF1B\u5DF2\u6709\u89C4\u5219\u5219\u8865\u9F50\u7F3A\u5931\u9ED8\u8BA4\u4E8B\u4EF6\uFF0C\u4FDD\u7559\u5176\u4ED6\u4E8B\u4EF6\u4E0E\u5468\u671F\uFF09\uFF1Bauto_watch=false \u65F6\u4E0D\u6DFB\u52A0\u3002\u8FD4\u56DE\u65B0\u4F1A\u8BDD\u7684 id/title/agent/\u6A21\u578B ID\uFF08\u542B\u6765\u6E90\uFF09/directory \u4E0E\u81EA\u52A8 watch \u72B6\u6001\uFF1B\u6536\u5230\u901A\u77E5\u6838\u5B9E\u540E\u518D\u6C47\u603B\u3002",
+      description: "\u5728\u6307\u5B9A\u76EE\u5F55\u65B0\u5EFA\u4E00\u4E2A\u9876\u5C42\u6258\u7BA1\u4F1A\u8BDD\uFF08\u9ED8\u8BA4 agent \u6765\u81EA\u914D\u7F6E\uFF0C\u521D\u59CB\u4E3A orchestrator\uFF1B\u4E0D\u6307\u5B9A model \u65F6\u7EE7\u627F\u8BE5 agent \u7684\u9ED8\u8BA4\u6A21\u578B\uFF0C\u53EF\u80FD\u89E3\u6790\u4E3A agent \u9ED8\u8BA4\u6216\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\uFF09\u3002\u6307\u5B9A model \u524D\u53EF\u5148\u7528 supervisor_get_capabilities \u67E5\u51C6\u786E\u7684 provider/model#variant\u3002title \u53EF\u9009\uFF08trim \u975E\u7A7A\uFF0C\u2264200 \u5B57\u7B26\uFF09\uFF1A\u4F20\u5165\u65F6\u521B\u5EFA\u5373\u5E26\u6807\u9898\u5E76\u56DE\u8BFB\u786E\u8BA4\uFF08\u4E0D\u7B26\u5219 update \u4FEE\u6B63\uFF0C\u5931\u8D25\u4F1A\u62A5\u9519\u4E14\u4E0D\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF09\uFF0C\u5E76\u6CE8\u518C\u56FA\u5B9A\u6807\u9898\u907F\u514D\u5BBF\u4E3B\u81EA\u52A8\u547D\u540D\u6A21\u578B\u8C03\u7528\uFF1B\u4E0D\u4F20 title \u65F6\u4FDD\u6301 OpenCode \u9ED8\u8BA4\u81EA\u52A8\u53D6\u540D\u3002\u53EF\u540C\u65F6\u63D0\u4F9B prompt\uFF0C\u6807\u9898\u786E\u8BA4\u540E\u7528\u6765\u6E90\u4FE1\u5C01\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF08delivery=queue\uFF09\u3002auto_watch \u9ED8\u8BA4 true\uFF1A\u521B\u5EFA\u6210\u529F\u540E\u81EA\u52A8\u4E3A\u65B0\u4F1A\u8BDD\u6DFB\u52A0 watch \u89C4\u5219\uFF08events=[settled, failed, permission-waiting]\uFF1B\u5DF2\u6709\u89C4\u5219\u5219\u8865\u9F50\u7F3A\u5931\u9ED8\u8BA4\u4E8B\u4EF6\uFF0C\u4FDD\u7559\u5176\u4ED6\u4E8B\u4EF6\u4E0E\u5468\u671F\uFF09\uFF1Bauto_watch=false \u65F6\u4E0D\u6DFB\u52A0\u3002\u8FD4\u56DE\u65B0\u4F1A\u8BDD\u7684 id/title/agent/\u6A21\u578B ID\uFF08\u542B\u6765\u6E90\uFF09/directory \u4E0E\u81EA\u52A8 watch \u72B6\u6001\uFF1B\u6536\u5230\u901A\u77E5\u6838\u5B9E\u540E\u518D\u6C47\u603B\u3002",
       input: {
         type: "object",
         properties: {
@@ -3469,7 +3334,7 @@ function buildToolDefinitions() {
     },
     {
       name: "supervisor_get_capabilities",
-      description: "\u7EDF\u4E00\u67E5\u8BE2\u5F53\u524D\u73AF\u5883\u80FD\u529B\uFF1A\u5F53\u524D\u76EE\u5F55\u3001\u914D\u7F6E default_agent\u3001\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\uFF08\u5931\u8D25\u6807\u6CE8\u672A\u77E5\uFF09\u3001Agents \u5217\u8868\uFF08id/name/mode/\u9ED8\u8BA4\u6A21\u578B/description/hidden\uFF09\u4E0E\u53EF\u7528\u6A21\u578B\u5217\u8868\uFF08\u6A21\u578B ID/\u53D8\u4F53/\u540D\u79F0/\u72B6\u6001\uFF09\u3002\u652F\u6301 directory\uFF08\u9ED8\u8BA4\u5F53\u524D\u76EE\u5F55\uFF09\u3001provider\uFF08\u6309 providerID \u7CBE\u786E\u8FC7\u6EE4\uFF09\u3001filter\uFF08provider/model \u4E0E\u540D\u79F0\u5B50\u4E32\uFF09\u3001include_variants\uFF08\u9ED8\u8BA4 true\uFF09\u3001include_disabled\uFF08\u9ED8\u8BA4 false\uFF09\u3002\u9700\u8981\u6A21\u578B/\u53D8\u4F53/agent \u5217\u8868\u6216\u5199\u4EFB\u52A1\u7B80\u62A5\u524D\u786E\u8BA4\u53EF\u7528\u5B50\u4EE3\u7406\u65F6\u4F18\u5148\u7528\u672C\u5DE5\u5177\uFF1B\u4EC5\u8FC7\u6EE4\u6A21\u578B\u4E5F\u53EF\u7528 supervisor_list_models\u3002",
+      description: "\u7EDF\u4E00\u67E5\u8BE2\u5F53\u524D\u73AF\u5883\u80FD\u529B\uFF1A\u5F53\u524D\u76EE\u5F55\u3001\u914D\u7F6E default_agent\u3001\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\uFF08\u5931\u8D25\u6807\u6CE8\u672A\u77E5\uFF09\u3001Agents \u5217\u8868\uFF08id/name/mode/\u9ED8\u8BA4\u6A21\u578B/description/hidden\uFF09\u4E0E\u53EF\u7528\u6A21\u578B\u5217\u8868\uFF08\u6A21\u578B ID/\u53D8\u4F53/\u540D\u79F0/\u72B6\u6001\uFF09\u3002\u652F\u6301 directory\uFF08\u9ED8\u8BA4\u5F53\u524D\u76EE\u5F55\uFF09\u3001provider\uFF08\u6309 providerID \u7CBE\u786E\u8FC7\u6EE4\uFF09\u3001filter\uFF08provider/model \u4E0E\u540D\u79F0\u5B50\u4E32\uFF09\u3001include_variants\uFF08\u9ED8\u8BA4 true\uFF09\u3001include_disabled\uFF08\u9ED8\u8BA4 false\uFF09\u3002\u9700\u8981\u6A21\u578B/\u53D8\u4F53/agent \u5217\u8868\u6216\u5199\u4EFB\u52A1\u7B80\u62A5\u524D\u786E\u8BA4\u53EF\u7528\u5B50\u4EE3\u7406\u65F6\u7528\u672C\u5DE5\u5177\uFF1B\u6A21\u578B\u8FC7\u6EE4\uFF08provider/filter/include_variants/include_disabled\uFF09\u4E5F\u7531\u672C\u5DE5\u5177\u63D0\u4F9B\u3002",
       input: {
         type: "object",
         properties: {
@@ -3590,9 +3455,9 @@ async function registerToolVisibilityHook(ctx) {
 }
 
 // src/state.js
-var VALID_OUTCOMES = new Set(["succeeded", "failed", "interrupted"]);
 var MAX_DESCENDANT_DEPTH = 5;
 var OUTPUT_PREVIEW_CHARS = 500;
+var MAX_FIXED_TITLE_WRITE_ATTEMPTS = 3;
 function isTimeBusy(time) {
   if (!time || typeof time !== "object")
     return false;
@@ -3722,6 +3587,9 @@ function createStateTracker(ctx, _options = {}) {
   const lastErrors = new Map;
   const lastInterruptReasons = new Map;
   const syntheticPending = new Set;
+  const fixedTitles = new Map;
+  const fixedTitleWriteAttempts = new Map;
+  const fixedTitleUpdateInFlight = new Set;
   const supervisorIds = new Set;
   let stopped = false;
   let started = false;
@@ -3948,11 +3816,19 @@ function createStateTracker(ctx, _options = {}) {
   function forgetSession(sessionID) {
     if (!sessionID)
       return;
+    try {
+      watchManager?.cleanupSession?.(sessionID);
+    } catch (err) {
+      logError(ctx, `\u6E05\u7406 watch \u4F1A\u8BDD\u72B6\u6001\u5931\u8D25 ${sessionID}:`, err);
+    }
     running.delete(sessionID);
     outcomes.delete(sessionID);
     lastErrors.delete(sessionID);
     lastInterruptReasons.delete(sessionID);
     syntheticPending.delete(sessionID);
+    fixedTitles.delete(sessionID);
+    fixedTitleWriteAttempts.delete(sessionID);
+    fixedTitleUpdateInFlight.delete(sessionID);
     supervisorIds.delete(sessionID);
     clearPermissionsForSession(sessionID);
     for (const job of Array.from(jobs.values())) {
@@ -4021,7 +3897,8 @@ function createStateTracker(ctx, _options = {}) {
     for (const call of calls) {
       try {
         const res = await call();
-        const model = normalizeModelRef(res?.data ?? res);
+        const info = res?.data ?? res;
+        const model = normalizeModelRef(info?.model ?? info);
         if (model)
           return model;
       } catch (err) {
@@ -4448,6 +4325,56 @@ function createStateTracker(ctx, _options = {}) {
       contextUsagePercent
     };
   }
+  function registerFixedTitle(sessionID, title) {
+    if (!sessionID)
+      return null;
+    if (typeof title !== "string" || title.trim() === "")
+      return null;
+    const normalized = title.trim();
+    fixedTitles.set(sessionID, normalized);
+    fixedTitleWriteAttempts.delete(sessionID);
+    const cached = sessions.get(sessionID);
+    if (cached && cached.title !== normalized) {
+      sessions.set(sessionID, { ...cached, title: normalized });
+    }
+    return normalized;
+  }
+  function releaseFixedTitle(sessionID) {
+    if (!sessionID)
+      return false;
+    fixedTitleWriteAttempts.delete(sessionID);
+    return fixedTitles.delete(sessionID);
+  }
+  function getFixedTitle(sessionID) {
+    if (!sessionID)
+      return null;
+    return fixedTitles.get(sessionID) ?? null;
+  }
+  async function writeBackFixedTitle(sessionID, fixedTitle) {
+    if (!sessionID || !fixedTitle)
+      return false;
+    if (fixedTitleUpdateInFlight.has(sessionID))
+      return false;
+    fixedTitleUpdateInFlight.add(sessionID);
+    try {
+      if (!ctx?.session || typeof ctx.session.update !== "function") {
+        logError(ctx, `\u5199\u56DE\u56FA\u5B9A\u6807\u9898\u5931\u8D25 ${sessionID}: ctx.session.update \u4E0D\u53EF\u7528`);
+        return false;
+      }
+      await ctx.session.update({ sessionID, title: fixedTitle });
+      const cached = sessions.get(sessionID);
+      if (cached)
+        sessions.set(sessionID, { ...cached, title: fixedTitle });
+      else
+        sessions.set(sessionID, { id: sessionID, title: fixedTitle });
+      return true;
+    } catch (err) {
+      logError(ctx, `\u5199\u56DE\u56FA\u5B9A\u6807\u9898\u5931\u8D25 ${sessionID}:`, err);
+      return false;
+    } finally {
+      fixedTitleUpdateInFlight.delete(sessionID);
+    }
+  }
   async function triggerSettledCheck(sessionID) {
     if (!sessionID || stopped)
       return;
@@ -4492,25 +4419,6 @@ function createStateTracker(ctx, _options = {}) {
         }
         break;
       }
-      case "session.updated": {
-        const raw = data.session || data.info || data;
-        const id = raw?.id || raw?.sessionID || data.sessionID || data.id;
-        if (!id)
-          break;
-        const next = { ...raw, id };
-        delete next.info;
-        delete next.session;
-        const merged = cacheSession(next, { merge: true });
-        const isSupervisor = raw?.agent === "supervisor" || data.agent === "supervisor" || merged?.agent === "supervisor" || supervisorIds.has(id);
-        if (isSupervisor) {
-          supervisorIds.add(id);
-          const targetTitle = buildSupervisorSessionTitle(ctx, merged);
-          if (merged?.title !== targetTitle) {
-            await enforceSupervisorTitleFor(id);
-          }
-        }
-        break;
-      }
       case "session.deleted": {
         const id = data.sessionID || data.id;
         if (!id)
@@ -4522,14 +4430,29 @@ function createStateTracker(ctx, _options = {}) {
         const id = data.sessionID || data.id;
         if (!id)
           break;
+        const newTitle = typeof data.title === "string" ? data.title : undefined;
         const cached = sessions.get(id);
         if (cached) {
-          sessions.set(id, { ...cached, title: data.title ?? cached.title });
-        } else if (data.title !== undefined) {
-          cacheSession({ id, title: data.title });
+          sessions.set(id, { ...cached, title: newTitle ?? cached.title });
+        } else if (newTitle !== undefined) {
+          cacheSession({ id, title: newTitle });
         }
-        if (supervisorIds.has(id) || sessions.get(id)?.agent === "supervisor") {
+        const isSupervisor = supervisorIds.has(id) || sessions.get(id)?.agent === "supervisor";
+        if (isSupervisor) {
+          releaseFixedTitle(id);
           await checkSupervisorTitle(id);
+          break;
+        }
+        const fixed = fixedTitles.get(id);
+        if (fixed && newTitle !== undefined && newTitle !== fixed && !fixedTitleUpdateInFlight.has(id)) {
+          const attempts = fixedTitleWriteAttempts.get(id) || 0;
+          if (attempts >= MAX_FIXED_TITLE_WRITE_ATTEMPTS) {
+            logError(ctx, `\u56FA\u5B9A\u6807\u9898\u5199\u56DE\u6B21\u6570\u8D85\u8FC7\u4E0A\u9650\uFF08${MAX_FIXED_TITLE_WRITE_ATTEMPTS}\uFF09 ${id}: \u671F\u671B="${fixed}" \u5F53\u524D="${newTitle}"\uFF0C\u5DF2\u91CA\u653E\u56FA\u5B9A\u6807\u9898`);
+            releaseFixedTitle(id);
+          } else {
+            fixedTitleWriteAttempts.set(id, attempts + 1);
+            await writeBackFixedTitle(id, fixed);
+          }
         }
         break;
       }
@@ -4574,6 +4497,7 @@ function createStateTracker(ctx, _options = {}) {
         running.delete(id);
         outcomes.set(id, "succeeded");
         syntheticPending.delete(id);
+        releaseFixedTitle(id);
         if (supervisorIds.has(id) || sessions.get(id)?.agent === "supervisor") {
           await checkSupervisorTitle(id);
         }
@@ -4587,13 +4511,14 @@ function createStateTracker(ctx, _options = {}) {
         running.delete(id);
         outcomes.set(id, "failed");
         syntheticPending.delete(id);
+        releaseFixedTitle(id);
         const reason = formatErrorReason(data.error ?? data.reason);
         if (reason)
           lastErrors.set(id, reason);
         break;
       }
       case "session.step.failed": {
-        const id = data.sessionID || data.sessionId || data.sessionID;
+        const id = data.sessionID || data.sessionId || data.id;
         if (!id)
           break;
         const reason = formatErrorReason(data.error ?? data.reason);
@@ -4608,6 +4533,7 @@ function createStateTracker(ctx, _options = {}) {
         running.delete(id);
         outcomes.set(id, "interrupted");
         syntheticPending.delete(id);
+        releaseFixedTitle(id);
         const reason = formatErrorReason(data.reason ?? data.error);
         if (reason)
           lastInterruptReasons.set(id, reason);
@@ -4622,7 +4548,7 @@ function createStateTracker(ctx, _options = {}) {
       }
       case "session.inbox.enqueued": {
         const inboxID = data.inboxID ?? data.id ?? data.item?.id;
-        const sessionID = data.sessionID || data.sessionId || data.sessions?.sessionID;
+        const sessionID = data.sessionID || data.sessionId || data.item?.sessionID || data.item?.sessionId || data.sessions?.sessionID;
         if (!inboxID || !sessionID) {
           log(ctx, "\u5FFD\u7565\u65E0\u6CD5\u89E3\u6790\u7684 session.inbox.enqueued \u4E8B\u4EF6:", ev?.id);
           break;
@@ -4637,9 +4563,9 @@ function createStateTracker(ctx, _options = {}) {
       }
       case "session.inbox.delivered":
       case "session.inbox.cancelled": {
-        const inboxID = data.inboxID ?? data.id;
+        const inboxID = data.inboxID ?? data.id ?? data.item?.id;
         const prev = inboxID ? inbox.get(inboxID) : null;
-        const sessionID = data.sessionID || data.sessionId || prev?.sessionID || null;
+        const sessionID = data.sessionID || data.sessionId || data.item?.sessionID || data.item?.sessionId || data.sessions?.sessionID || prev?.sessionID || null;
         if (inboxID)
           inbox.delete(inboxID);
         if (sessionID && type === "session.inbox.cancelled")
@@ -4647,12 +4573,12 @@ function createStateTracker(ctx, _options = {}) {
         break;
       }
       case "session.inbox.delivery.changed": {
-        const inboxID = data.inboxID ?? data.id;
+        const inboxID = data.inboxID ?? data.id ?? data.item?.id;
         if (inboxID && inbox.has(inboxID)) {
           const rec = inbox.get(inboxID);
           inbox.set(inboxID, {
             ...rec,
-            delivery: data.delivery ?? rec.delivery ?? null
+            delivery: data.delivery ?? data.item?.delivery ?? rec.delivery ?? null
           });
         }
         break;
@@ -4678,12 +4604,12 @@ function createStateTracker(ctx, _options = {}) {
         break;
       }
       case "permission.replied": {
-        const permissionID = data.id || data.permissionID || data.requestID;
+        const permissionID = data.id || data.permissionID || data.requestID || data.request?.id;
         let sessionID = data.sessionID || data.sessionId || null;
         const record = permissionID ? pendingPermissions.get(permissionID) : null;
         if (!sessionID && record)
           sessionID = record.sessionID;
-        if (permissionID && pendingPermissions.has(permissionID)) {
+        if (permissionID) {
           pendingPermissions.delete(permissionID);
         } else if (sessionID) {
           clearPermissionsForSession(sessionID);
@@ -4719,15 +4645,13 @@ function createStateTracker(ctx, _options = {}) {
           });
         } else {
           jobs.delete(jobID);
+          addSettledTarget(sessionID);
+          if (childSessionID)
+            addSettledTarget(childSessionID);
         }
-        addSettledTarget(sessionID);
-        if (childSessionID)
-          addSettledTarget(childSessionID);
         break;
       }
-      case "session.shell.started":
-      case "shell.created":
-      case "shell.started": {
+      case "session.shell.started": {
         const sessionID = data.sessionID || data.shell?.sessionID || data.info?.sessionID;
         const shellID = data.shell?.id || data.shellID || data.id || data.info?.id;
         if (!sessionID || !shellID) {
@@ -4737,9 +4661,7 @@ function createStateTracker(ctx, _options = {}) {
         shells.set(shellID, sessionID);
         break;
       }
-      case "session.shell.ended":
-      case "shell.exited":
-      case "shell.ended": {
+      case "session.shell.ended": {
         const shellID = data.shell?.id || data.shellID || data.id || data.info?.id;
         let sessionID = data.sessionID || data.shell?.sessionID || data.info?.sessionID || null;
         if (shellID && shells.has(shellID)) {
@@ -4755,23 +4677,6 @@ function createStateTracker(ctx, _options = {}) {
         }
         if (sessionID)
           addSettledTarget(sessionID);
-        break;
-      }
-      case "session.status": {
-        const id = data.sessionID || data.id;
-        const status = typeof data.status === "string" ? data.status : data.info?.status;
-        if (typeof data.outcome === "string" && VALID_OUTCOMES.has(data.outcome)) {
-          if (id)
-            outcomes.set(id, data.outcome);
-        }
-        if (!id || !status)
-          break;
-        if (status === "running" || status === "busy") {
-          running.add(id);
-        } else if (status === "idle" || status === "completed" || status === "settled") {
-          running.delete(id);
-          addSettledTarget(id);
-        }
         break;
       }
       default: {
@@ -4868,6 +4773,9 @@ function createStateTracker(ctx, _options = {}) {
     hasPendingInbox,
     pendingInboxCount,
     describeProject: (info) => describeProject(ctx, info),
+    registerFixedTitle,
+    releaseFixedTitle,
+    getFixedTitle,
     ensureSupervisorTitle: enforceSupervisorTitleFor,
     scanSupervisorSessions,
     isSupervisorSession: (id) => supervisorIds.has(id),
@@ -4885,6 +4793,8 @@ function createStateTracker(ctx, _options = {}) {
         lastErrors: new Map(lastErrors),
         lastInterruptReasons: new Map(lastInterruptReasons),
         syntheticPending: new Set(syntheticPending),
+        fixedTitles: new Map(fixedTitles),
+        fixedTitleWriteAttempts: new Map(fixedTitleWriteAttempts),
         supervisorIds: new Set(supervisorIds)
       };
     }
@@ -4893,16 +4803,6 @@ function createStateTracker(ctx, _options = {}) {
 }
 
 // src/watch.js
-import path5 from "path";
-function ruleBelongsToLocation(ctx, rule) {
-  const ruleDir = rule?.supervisor_directory;
-  const ctxDir = ctx?.location?.directory;
-  if (typeof ruleDir !== "string" || ruleDir.trim() === "")
-    return true;
-  if (typeof ctxDir !== "string" || ctxDir.trim() === "")
-    return true;
-  return path5.resolve(ruleDir.trim()) === path5.resolve(ctxDir.trim());
-}
 function ruleKey(supervisorSessionID, targetSessionID) {
   return `${supervisorSessionID}|${targetSessionID}`;
 }
@@ -4953,14 +4853,12 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     });
   }
   function getTargetRules(targetSessionID, eventName) {
-    return store.listWatchesForTarget(targetSessionID).filter((r) => ruleBelongsToLocation(ctx, r) && r.supervisor_session_id !== targetSessionID && Array.isArray(r.events) && r.events.includes(eventName));
+    return store.listWatchesForTarget(targetSessionID).filter((r) => r.supervisor_session_id !== targetSessionID && Array.isArray(r.events) && r.events.includes(eventName));
   }
   function scheduleRule(rule) {
     if (disposed)
       return;
     if (!rule || rule.supervisor_session_id === rule.target_session_id)
-      return;
-    if (!ruleBelongsToLocation(ctx, rule))
       return;
     const key = ruleKey(rule.supervisor_session_id, rule.target_session_id);
     clearTimer(key);
@@ -4981,7 +4879,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       current.timer = null;
       try {
         const liveRule = store.getWatch(supervisorID, targetID);
-        if (!liveRule || !(Number(liveRule.interval_minutes) > 0) || !ruleBelongsToLocation(ctx, liveRule)) {
+        if (!liveRule || !(Number(liveRule.interval_minutes) > 0)) {
           timers.delete(key);
           return;
         }
@@ -5003,7 +4901,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       if (!still)
         return;
       const liveRule = store.getWatch(supervisorID, targetID);
-      if (!liveRule || !(Number(liveRule.interval_minutes) > 0) || !ruleBelongsToLocation(ctx, liveRule)) {
+      if (!liveRule || !(Number(liveRule.interval_minutes) > 0)) {
         timers.delete(key);
         return;
       }
@@ -5026,8 +4924,6 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       return;
     const rules = store.listWatches();
     for (const rule of rules) {
-      if (!ruleBelongsToLocation(ctx, rule))
-        continue;
       if (Number(rule.interval_minutes) > 0)
         scheduleRule(rule);
     }
@@ -5158,6 +5054,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       clearSettledConfirmTimer(target);
       return;
     }
+    const epoch = settledEpochs.get(target) || 0;
     let check;
     try {
       check = await stateApi.isSettledDetailed(target);
@@ -5165,6 +5062,8 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       logError(ctx, `watch settled \u68C0\u67E5\u5F02\u5E38 ${target}:`, err);
       return;
     }
+    if (disposed || (settledEpochs.get(target) || 0) !== epoch)
+      return;
     if (!check?.settled) {
       log(ctx, `settled \u672A\u6EE1\u8DB3 ${target}: ${check?.reason || "unknown"}`);
       clearSettledConfirmTimer(target);
@@ -5340,6 +5239,16 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       }
     }
   }
+  const MAX_REPLIED_PERMISSION_ENTRIES = 200;
+  function rememberRepliedPermission(key) {
+    repliedPermissions.add(key);
+    while (repliedPermissions.size > MAX_REPLIED_PERMISSION_ENTRIES) {
+      const oldest = repliedPermissions.values().next().value;
+      if (oldest === undefined)
+        break;
+      repliedPermissions.delete(oldest);
+    }
+  }
   function schedulePermissionCheck(targetSessionID, requestID, payload) {
     if (disposed)
       return;
@@ -5368,9 +5277,9 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     scheduledPermissionChecks.set(sKey, { timer });
   }
   async function notifyEvent(eventName, targetSessionID, extra = {}) {
-    if (!targetSessionID)
+    if (disposed || !targetSessionID)
       return;
-    const rules = getTargetRules(targetSessionID, eventName);
+    let rules = getTargetRules(targetSessionID, eventName);
     if (rules.length === 0)
       return;
     let details = null;
@@ -5383,6 +5292,11 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       logError(ctx, `watch \u8BFB\u53D6\u76EE\u6807\u4F1A\u8BDD\u72B6\u6001\u5931\u8D25 ${targetSessionID}:`, err);
       details = null;
     }
+    if (disposed)
+      return;
+    rules = getTargetRules(targetSessionID, eventName);
+    if (rules.length === 0)
+      return;
     const targetDetails = details || {
       sessionID: targetSessionID,
       title: stateApi.peekSession?.(targetSessionID)?.title || "(\u65E0\u6807\u9898)",
@@ -5390,6 +5304,11 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       outcome: extra.outcome ?? null
     };
     for (const rule of rules) {
+      if (disposed)
+        return;
+      const stillExists = getTargetRules(targetSessionID, eventName).some((r) => r.supervisor_session_id === rule.supervisor_session_id);
+      if (!stillExists)
+        continue;
       const text = formatWatchEventMessage({
         event: eventName,
         targetDetails,
@@ -5418,8 +5337,58 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         notifiedPermission.delete(key);
       }
     }
-    for (const target of targets)
-      clearSettledConfirmTimer(target);
+    for (const target of targets) {
+      if (getTargetRules(target, "settled").length === 0)
+        clearSettledConfirmTimer(target);
+    }
+  }
+  function cleanupSession(sessionID) {
+    if (!sessionID)
+      return;
+    for (const [key, entry] of Array.from(timers.entries())) {
+      if (entry?.supervisorID === sessionID || entry?.targetID === sessionID || keyMatchesTarget(key, sessionID) || keyMatchesSupervisor(key, sessionID)) {
+        clearTimer(key);
+      }
+    }
+    clearSettledConfirmTimer(sessionID);
+    settledEpochs.delete(sessionID);
+    const targetsNotifiedBySession = new Set;
+    for (const key of Array.from(notifiedSettled)) {
+      if (keyMatchesSupervisor(key, sessionID)) {
+        targetsNotifiedBySession.add(key.split("|")[1]);
+        notifiedSettled.delete(key);
+      } else if (keyMatchesTarget(key, sessionID)) {
+        notifiedSettled.delete(key);
+      }
+    }
+    try {
+      if (typeof store.listWatchesForSupervisor === "function") {
+        for (const r of store.listWatchesForSupervisor(sessionID) || []) {
+          if (r?.target_session_id)
+            targetsNotifiedBySession.add(r.target_session_id);
+        }
+      }
+    } catch {}
+    for (const key of Array.from(notifiedPermission)) {
+      if (keyMatchesSupervisor(key, sessionID) || keyMatchesTarget(key, sessionID)) {
+        notifiedPermission.delete(key);
+      }
+    }
+    for (const target of targetsNotifiedBySession) {
+      if (!target || target === sessionID)
+        continue;
+      const remaining = getTargetRules(target, "settled").filter((r) => r.supervisor_session_id !== sessionID);
+      if (remaining.length === 0)
+        clearSettledConfirmTimer(target);
+    }
+    for (const key of Array.from(scheduledPermissionChecks.keys())) {
+      if (key.split("|")[0] === sessionID)
+        cancelScheduledPermissionCheck(key);
+    }
+    for (const key of Array.from(repliedPermissions)) {
+      if (key.split("|")[0] === sessionID)
+        repliedPermissions.delete(key);
+    }
   }
   async function handleSessionEvent(_ctxArg, ev, _stateApiArg) {
     if (disposed || !ev || typeof ev !== "object")
@@ -5427,20 +5396,27 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     const type = typeof ev.type === "string" ? ev.type : "";
     const data = ev.data && typeof ev.data === "object" ? ev.data : {};
     const target = data.sessionID || data.id;
-    if (type === "session.execution.started" || type === "session.step.started" || type === "session.shell.started" || type === "session.inbox.enqueued" || type === "session.inbox.delivered" || type === "session.inbox.cancelled" || type === "session.synthetic") {
+    if (type === "session.deleted") {
+      cleanupSession(data.sessionID || data.id);
+      return;
+    }
+    if (type === "session.execution.started" || type === "session.step.started" || type === "session.shell.started" || type === "session.inbox.enqueued" || type === "session.inbox.delivered" || type === "session.synthetic") {
       if (target)
         clearSettledActivityForTarget(target);
       return;
     }
-    if (type === "session.status") {
-      const status = typeof data.status === "string" ? data.status : data.info?.status;
-      if (target && (status === "running" || status === "busy")) {
-        clearSettledActivityForTarget(target);
+    if (type === "session.inbox.cancelled") {
+      if (target) {
+        bumpSettledEpoch(target);
+        clearSettledConfirmTimer(target);
       }
       return;
     }
     if (type === "experimental.job.updated") {
       const info = data.info && typeof data.info === "object" ? data.info : data;
+      const status = typeof info.status === "string" ? info.status : "";
+      if (status !== "running")
+        return;
       const jobSession = info.sessionID || info.sessionId || data.sessionID || target;
       if (jobSession)
         clearSettledActivityForTarget(jobSession);
@@ -5491,11 +5467,11 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       if (!target)
         return;
       clearSettledActivityForTarget(target);
-      const requestID = data.id || data.permissionID || data.requestID || null;
+      const requestID = data.id || data.permissionID || data.requestID || data.request?.id || null;
       if (requestID) {
         const sKey = scheduledPermissionKey(target, requestID);
         cancelScheduledPermissionCheck(sKey);
-        repliedPermissions.add(sKey);
+        rememberRepliedPermission(sKey);
         removeNotifiedPermissionForRequest(target, requestID);
       } else {
         cancelAllScheduledPermissionsForTarget(target);
@@ -5528,6 +5504,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     clearFlagsForSupervisor,
     clearSettledFlagsForTarget,
     clearSettledActivityForTarget,
+    cleanupSession,
     dispose,
     _getTimerCount: () => timers.size,
     _getPendingRetryCount: () => settledConfirmTimers.size + scheduledPermissionChecks.size,
@@ -5539,9 +5516,9 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
 }
 
 // src/policy.js
-var POLICY_TOOLS = new Set(["subagent", "task"]);
+var POLICY_TOOLS = new Set(["subagent"]);
 function pickAgentInput(input) {
-  const raw = input.agent ?? input.subagent ?? input.subagent_type ?? input.subagentType;
+  const raw = input.agent;
   return isNonEmptyString(raw) ? raw.trim() : null;
 }
 function policyRef(policy) {

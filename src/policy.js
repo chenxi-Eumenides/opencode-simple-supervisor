@@ -1,4 +1,4 @@
-// 子代理模型策略：拦截 subagent（兼容 task）工具的 execute.before
+// 子代理模型策略：拦截 subagent 工具的 execute.before
 // - 新建子代理（无 input.sessionID）：注入 input.model = 策略模型
 // - 复用子会话（有 input.sessionID）：模型一致则允许；不一致则阻止并给出明确指引
 import {
@@ -10,10 +10,10 @@ import {
   isNonEmptyString,
 } from "./format.js";
 
-const POLICY_TOOLS = new Set(["subagent", "task"]);
+const POLICY_TOOLS = new Set(["subagent"]);
 
 function pickAgentInput(input) {
-  const raw = input.agent ?? input.subagent ?? input.subagent_type ?? input.subagentType;
+  const raw = input.agent;
   return isNonEmptyString(raw) ? raw.trim() : null;
 }
 

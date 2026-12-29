@@ -391,7 +391,7 @@ test("isSettled：上下文读取失败时记录日志并按其他条件判断",
   assert.ok(calls.some((args) => String(args.join(" ")).includes("context unavailable")));
 });
 
-test("session.updated / session.deleted 更新与清理缓存", async () => {
+test("session.renamed / session.deleted 更新与清理缓存", async () => {
   const ctx = createFakeCtx({ sessions: {} });
   const state = createStateTracker(ctx);
   await state.handleEvent({
@@ -399,7 +399,7 @@ test("session.updated / session.deleted 更新与清理缓存", async () => {
     data: { sessionID: "ses_1", parentID: "ses_root", title: "旧标题" },
   });
   await state.handleEvent({
-    type: "session.updated",
+    type: "session.renamed",
     data: { sessionID: "ses_1", title: "新标题" },
   });
   assert.equal(state.peekSession("ses_1").title, "新标题");
@@ -410,6 +410,40 @@ test("session.updated / session.deleted 更新与清理缓存", async () => {
   assert.equal(state.peekSession("ses_1"), null);
   assert.equal(state.getInternals().running.has("ses_1"), false);
   assert.equal(state.getInternals().children.get("ses_root")?.has("ses_1") ?? false, false);
+});
+
+test("已删除的旧事件（session.updated/session.status/旧 shell 别名）不再改变状态", async () => {
+  const ctx = createFakeCtx({ sessions: { ses_x: baseParent({ id: "ses_x" }) } });
+  const state = createStateTracker(ctx);
+  await state.handleEvent({
+    type: "session.created",
+    data: { sessionID: "ses_x", title: "原缓存标题", agent: "orchestrator" },
+  });
+  // session.updated 不再处理
+  await state.handleEvent({
+    type: "session.updated",
+    data: { sessionID: "ses_x", title: "新标题", agent: "supervisor" },
+  });
+  assert.equal(state.peekSession("ses_x").title, "原缓存标题");
+  assert.equal(state.isSupervisorSession("ses_x"), false);
+  // session.status 不再处理（不会设置 running 或 outcome）
+  await state.handleEvent({
+    type: "session.status",
+    data: { sessionID: "ses_x", status: "running", outcome: "failed" },
+  });
+  assert.equal(state.deriveState("ses_x").state, "idle");
+  assert.equal(state.getInternals().running.has("ses_x"), false);
+  // 旧 shell 别名不再处理
+  await state.handleEvent({
+    type: "shell.started",
+    data: { sessionID: "ses_x", shell: { id: "sh_old" } },
+  });
+  assert.equal(state.getInternals().shells.size, 0);
+  await state.handleEvent({
+    type: "shell.created",
+    data: { sessionID: "ses_x", shell: { id: "sh_old2" } },
+  });
+  assert.equal(state.getInternals().shells.size, 0);
 });
 
 test("getStatusDetails 返回状态、settled、后代与输出摘要，并尊重 include_output", async () => {
@@ -671,7 +705,7 @@ test("ensureSupervisorTitle 基础行为与并发去重", async () => {
   assert.ok(errors.some((args) => String(args.join(" ")).includes("update boom")));
 });
 
-test("session.created / session.updated 按项目名固定 supervisor 会话标题", async () => {
+test("session.created / session.renamed 按项目名固定 supervisor 会话标题", async () => {
   const ctx = createFakeCtx({
     sessions: {
       ses_sup_1: { id: "ses_sup_1", agent: "supervisor", title: "自动标题" },
@@ -712,35 +746,38 @@ test("session.created / session.updated 按项目名固定 supervisor 会话标�
   });
   assert.equal(ctx.calls.update.at(-1).title, "projFromEvent supervisor");
 
-  // session.updated 平铺形状：自动起名覆盖 -> 重新固定为该项目名
+  // session.renamed：自动起名覆盖 -> 重新固定为该项目名
+  ctx.sessionMap.get("ses_sup_1").title = "模型又起名了";
   await state.handleEvent({
-    type: "session.updated",
-    data: { sessionID: "ses_sup_1", agent: "supervisor", title: "模型又起名了" },
+    type: "session.renamed",
+    data: { sessionID: "ses_sup_1", title: "模型又起名了" },
   });
   assert.equal(ctx.calls.update.at(-1).sessionID, "ses_sup_1");
   assert.equal(ctx.calls.update.at(-1).title, "demo supervisor");
   const updatesAfterFlat = ctx.calls.update.length;
 
-  // session.updated 已是目标标题 -> 不重复 update
+  // session.renamed 已是目标标题 -> 不重复 update
+  ctx.sessionMap.get("ses_sup_1").title = "demo supervisor";
   await state.handleEvent({
-    type: "session.updated",
-    data: { sessionID: "ses_sup_1", agent: "supervisor", title: "demo supervisor" },
+    type: "session.renamed",
+    data: { sessionID: "ses_sup_1", title: "demo supervisor" },
   });
   assert.equal(ctx.calls.update.length, updatesAfterFlat);
 
-  // session.updated 嵌套 info 形状（已知 supervisor，location 来自缓存） -> 重新按项目名固定
+  // 已知 supervisor（location 来自缓存）改名 -> 重新按项目名固定
+  ctx.sessionMap.get("ses_sup_2").title = "又变了";
   await state.handleEvent({
-    type: "session.updated",
-    data: { sessionID: "ses_sup_2", info: { agent: "supervisor", title: "又变了" } },
+    type: "session.renamed",
+    data: { sessionID: "ses_sup_2", title: "又变了" },
   });
   assert.equal(ctx.calls.update.at(-1).sessionID, "ses_sup_2");
   assert.equal(ctx.calls.update.at(-1).title, "bilibili鱼灾屏蔽 supervisor");
 
-  // 非 supervisor 会话更新不处理
+  // 非 supervisor 会话改名不处理
   const before = ctx.calls.update.length;
   await state.handleEvent({
-    type: "session.updated",
-    data: { sessionID: "ses_other", agent: "orchestrator", title: "普通标题" },
+    type: "session.renamed",
+    data: { sessionID: "ses_other", title: "普通标题" },
   });
   assert.equal(ctx.calls.update.length, before);
 });
@@ -1477,4 +1514,397 @@ test("forgetSession 也清理 lastErrors/interrupt/inbox/jobs(childSessionID)/sy
   assert.equal(internals.jobs.size, 0);
   assert.equal(internals.syntheticPending.has("ses_x"), false);
   assert.equal(state.hasPendingInbox("ses_x"), false);
+});
+
+test("固定标题 API：registerFixedTitle/releaseFixedTitle/getFixedTitle 规范化与缓存同步", () => {
+  const ctx = createFakeCtx();
+  const state = createStateTracker(ctx);
+  state.cacheSession({ id: "ses_fix", title: "旧标题", agent: "orchestrator" });
+
+  assert.equal(state.registerFixedTitle("ses_fix", "  "), null);
+  assert.equal(state.registerFixedTitle("ses_fix", null), null);
+  assert.equal(state.registerFixedTitle(null, "标题"), null);
+  assert.equal(state.getFixedTitle("ses_fix"), null);
+  assert.equal(state.peekSession("ses_fix").title, "旧标题");
+
+  assert.equal(state.registerFixedTitle("ses_fix", "  固定标题  "), "固定标题");
+  assert.equal(state.getFixedTitle("ses_fix"), "固定标题");
+  // 可选同步已缓存标题
+  assert.equal(state.peekSession("ses_fix").title, "固定标题");
+  assert.equal(state.getInternals().fixedTitles.get("ses_fix"), "固定标题");
+
+  assert.equal(state.releaseFixedTitle("ses_fix"), true);
+  assert.equal(state.getFixedTitle("ses_fix"), null);
+  assert.equal(state.releaseFixedTitle("ses_fix"), false);
+});
+
+test("固定标题：session.renamed 为自动标题时写回固定标题，后续相同标题无动作", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_fix: { id: "ses_fix", title: "初始", agent: "orchestrator" } },
+  });
+  const state = createStateTracker(ctx);
+  state.cacheSession({ id: "ses_fix", title: "初始", agent: "orchestrator" });
+  assert.equal(state.registerFixedTitle("ses_fix", "我的标题"), "我的标题");
+  assert.equal(ctx.calls.update.length, 0);
+
+  // 宿主自动改名为自动标题 -> 写回固定标题
+  await state.handleEvent({
+    type: "session.renamed",
+    data: { sessionID: "ses_fix", title: "自动生成的标题" },
+  });
+  assert.equal(ctx.calls.update.length, 1);
+  assert.deepEqual(ctx.calls.update[0], { sessionID: "ses_fix", title: "我的标题" });
+  assert.equal(state.peekSession("ses_fix").title, "我的标题");
+  assert.equal(ctx.sessionMap.get("ses_fix").title, "我的标题");
+
+  // 宿主随后回报标题已是固定值 -> 不再 update
+  await state.handleEvent({
+    type: "session.renamed",
+    data: { sessionID: "ses_fix", title: "我的标题" },
+  });
+  assert.equal(ctx.calls.update.length, 1);
+
+  // 再次被改成其它标题 -> 再写回一次（不是无限循环）
+  await state.handleEvent({
+    type: "session.renamed",
+    data: { sessionID: "ses_fix", title: "又被改了一次" },
+  });
+  assert.equal(ctx.calls.update.length, 2);
+  assert.equal(state.peekSession("ses_fix").title, "我的标题");
+  assert.equal(state.getFixedTitle("ses_fix"), "我的标题");
+});
+
+test("固定标题：并发 renamed 事件 in-flight 防抖只发起一次写回", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_slow: { id: "ses_slow", title: "初始", agent: "orchestrator" } },
+  });
+  const updates = [];
+  ctx.session.update = async ({ sessionID, title }) => {
+    updates.push({ sessionID, title });
+    await new Promise((r) => setTimeout(r, 20));
+    const info = ctx.sessionMap.get(sessionID);
+    if (info) info.title = title;
+  };
+  const state = createStateTracker(ctx);
+  state.cacheSession({ id: "ses_slow", title: "初始", agent: "orchestrator" });
+  state.registerFixedTitle("ses_slow", "固定标题");
+
+  await Promise.all([
+    state.handleEvent({ type: "session.renamed", data: { sessionID: "ses_slow", title: "自动A" } }),
+    state.handleEvent({ type: "session.renamed", data: { sessionID: "ses_slow", title: "自动B" } }),
+  ]);
+  assert.equal(updates.length, 1);
+  assert.deepEqual(updates[0], { sessionID: "ses_slow", title: "固定标题" });
+  assert.equal(state.peekSession("ses_slow").title, "固定标题");
+
+  // 写回完成后新的改名事件仍会处理，但固定标题事件本身不再触发
+  await state.handleEvent({
+    type: "session.renamed",
+    data: { sessionID: "ses_slow", title: "固定标题" },
+  });
+  assert.equal(updates.length, 1);
+});
+
+test("固定标题：写回失败只记录错误、不抛出，固定标题保留", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_fail: { id: "ses_fail", title: "初始", agent: "orchestrator" } },
+    updateError: new Error("update boom"),
+  });
+  const state = createStateTracker(ctx);
+  state.cacheSession({ id: "ses_fail", title: "初始", agent: "orchestrator" });
+  state.registerFixedTitle("ses_fail", "固定标题");
+
+  const originalError = console.error;
+  const errors = [];
+  console.error = (...args) => errors.push(args);
+  try {
+    await state.handleEvent({
+      type: "session.renamed",
+      data: { sessionID: "ses_fail", title: "自动名" },
+    });
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(ctx.calls.update.length, 1);
+  assert.ok(errors.some((args) => String(args.join(" ")).includes("写回固定标题失败")));
+  assert.ok(errors.some((args) => String(args.join(" ")).includes("update boom")));
+  assert.equal(state.getFixedTitle("ses_fail"), "固定标题");
+});
+
+test("固定标题：execution succeeded/failed/interrupted 结束后释放，不再覆盖后续手动改名", async () => {
+  for (const endType of [
+    "session.execution.succeeded",
+    "session.execution.failed",
+    "session.execution.interrupted",
+  ]) {
+    const ctx = createFakeCtx({
+      sessions: { ses_rel: { id: "ses_rel", title: "固定标题", agent: "orchestrator" } },
+    });
+    const state = createStateTracker(ctx);
+    state.cacheSession({ id: "ses_rel", title: "固定标题", agent: "orchestrator" });
+    state.registerFixedTitle("ses_rel", "固定标题");
+
+    await state.handleEvent({ type: endType, data: { sessionID: "ses_rel" } });
+    assert.equal(state.getFixedTitle("ses_rel"), null, endType);
+
+    const before = ctx.calls.update.length;
+    await state.handleEvent({
+      type: "session.renamed",
+      data: { sessionID: "ses_rel", title: "用户手动改名" },
+    });
+    assert.equal(ctx.calls.update.length, before, `${endType} 后不应再写回`);
+    assert.equal(state.peekSession("ses_rel").title, "用户手动改名");
+  }
+});
+
+test("固定标题：forgetSession 清理", async () => {
+  const ctx = createFakeCtx();
+  const state = createStateTracker(ctx);
+  state.cacheSession({ id: "ses_forget", title: "初始", agent: "orchestrator" });
+  state.registerFixedTitle("ses_forget", "固定标题");
+  assert.equal(state.getFixedTitle("ses_forget"), "固定标题");
+  state.forgetSession("ses_forget");
+  assert.equal(state.getFixedTitle("ses_forget"), null);
+  assert.equal(state.getInternals().fixedTitles.has("ses_forget"), false);
+});
+
+test("并发权限回复：replied(p1) 只删 p1，不清同会话 p2；仅无 ID 时清整会话", async () => {
+  const ctx = createFakeCtx();
+  const state = createStateTracker(ctx);
+  await state.handleEvent({
+    type: "permission.asked",
+    data: { sessionID: "ses_p", id: "p1", action: "bash", resources: ["a"] },
+  });
+  await state.handleEvent({
+    type: "permission.asked",
+    data: { sessionID: "ses_p", id: "p2", action: "edit", resources: ["b"] },
+  });
+  assert.ok(state.getPendingPermission("p1"));
+  assert.ok(state.getPendingPermission("p2"));
+
+  // 正常回复 p1：p2 保留
+  await state.handleEvent({
+    type: "permission.replied",
+    data: { sessionID: "ses_p", id: "p1" },
+  });
+  assert.equal(state.getPendingPermission("p1"), null);
+  assert.ok(state.getPendingPermission("p2"));
+
+  // 重复回复 p1（可能已被 tools 先删）：仍不能误清 p2
+  await state.handleEvent({
+    type: "permission.replied",
+    data: { sessionID: "ses_p", id: "p1" },
+  });
+  assert.ok(state.getPendingPermission("p2"));
+
+  // 嵌套 data.request.id 兼容
+  await state.handleEvent({
+    type: "permission.replied",
+    data: { sessionID: "ses_p", request: { id: "p2" } },
+  });
+  assert.equal(state.getPendingPermission("p2"), null);
+
+  // 无任何请求 ID 时才清整会话
+  await state.handleEvent({
+    type: "permission.asked",
+    data: { sessionID: "ses_p", id: "p3", action: "bash" },
+  });
+  await state.handleEvent({
+    type: "permission.asked",
+    data: { sessionID: "ses_p", id: "p4", action: "bash" },
+  });
+  await state.handleEvent({
+    type: "permission.replied",
+    data: { sessionID: "ses_p" },
+  });
+  assert.equal(state.getPendingPermission("p3"), null);
+  assert.equal(state.getPendingPermission("p4"), null);
+});
+
+test("supervisor 会话 renamed 只走 supervisor 标题机制，不触发固定标题写回（并清理固定标题）", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_sup: { id: "ses_sup", agent: "supervisor", title: "旧名" } },
+  });
+  const state = createStateTracker(ctx);
+  state.cacheSession({ id: "ses_sup", agent: "supervisor", title: "旧名" });
+  assert.equal(state.registerFixedTitle("ses_sup", "固定标题"), "固定标题");
+  assert.equal(state.getFixedTitle("ses_sup"), "固定标题");
+
+  ctx.sessionMap.get("ses_sup").title = "模型起的自动名";
+  await state.handleEvent({
+    type: "session.renamed",
+    data: { sessionID: "ses_sup", title: "模型起的自动名" },
+  });
+  // 固定标题被清理；只写回 supervisor 标题，不写固定标题
+  assert.equal(state.getFixedTitle("ses_sup"), null);
+  assert.equal(ctx.calls.update.length, 1);
+  assert.deepEqual(ctx.calls.update[0], { sessionID: "ses_sup", title: "demo supervisor" });
+  assert.equal(state.peekSession("ses_sup").title, "demo supervisor");
+
+  // 再次收到已是 supervisor 标题的 renamed：不再 update（无循环）
+  await state.handleEvent({
+    type: "session.renamed",
+    data: { sessionID: "ses_sup", title: "demo supervisor" },
+  });
+  assert.equal(ctx.calls.update.length, 1);
+});
+
+test("固定标题：无 title 的 renamed 不写回；最多 3 次写回尝试后释放", async () => {
+  // 1) 缺 title 不触发
+  const ctx1 = createFakeCtx({
+    sessions: { ses_fix: { id: "ses_fix", title: "初始", agent: "orchestrator" } },
+  });
+  const state1 = createStateTracker(ctx1);
+  state1.cacheSession({ id: "ses_fix", title: "初始", agent: "orchestrator" });
+  state1.registerFixedTitle("ses_fix", "固定标题");
+  await state1.handleEvent({
+    type: "session.renamed",
+    data: { sessionID: "ses_fix" },
+  });
+  assert.equal(ctx1.calls.update.length, 0);
+  assert.equal(state1.getFixedTitle("ses_fix"), "固定标题");
+  assert.equal(state1.peekSession("ses_fix").title, "固定标题");
+
+  // 2) 3 次尝试后超限释放
+  const ctx2 = createFakeCtx({
+    sessions: { ses_lim: { id: "ses_lim", title: "初始", agent: "orchestrator" } },
+  });
+  const state2 = createStateTracker(ctx2);
+  state2.cacheSession({ id: "ses_lim", title: "初始", agent: "orchestrator" });
+  state2.registerFixedTitle("ses_lim", "固定标题");
+  const originalError = console.error;
+  const errors = [];
+  console.error = (...args) => errors.push(args);
+  try {
+    for (let i = 1; i <= 4; i += 1) {
+      ctx2.sessionMap.get("ses_lim").title = `自动${i}`;
+      await state2.handleEvent({
+        type: "session.renamed",
+        data: { sessionID: "ses_lim", title: `自动${i}` },
+      });
+    }
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(ctx2.calls.update.length, 3);
+  assert.equal(state2.getFixedTitle("ses_lim"), null);
+  assert.equal(state2.getInternals().fixedTitleWriteAttempts.has("ses_lim"), false);
+  assert.ok(
+    errors.some((args) => String(args.join(" ")).includes("固定标题写回次数超过上限")),
+    JSON.stringify(errors),
+  );
+  // 释放后再改名不再写回
+  await state2.handleEvent({
+    type: "session.renamed",
+    data: { sessionID: "ses_lim", title: "用户自由改名" },
+  });
+  assert.equal(ctx2.calls.update.length, 3);
+  assert.equal(state2.peekSession("ses_lim").title, "用户自由改名");
+});
+
+test("inbox 事件兼容 item.id 与 item.sessionID 兜底，delivered/cancelled 不粘滞", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_x: baseParent({ id: "ses_x" }) },
+    contexts: { ses_x: ASSISTANT_TEXT },
+  });
+  const state = createStateTracker(ctx);
+  state.cacheSession(baseParent({ id: "ses_x" }));
+
+  // enqueued 只有 item.id
+  await state.handleEvent({
+    type: "session.inbox.enqueued",
+    data: { sessionID: "ses_x", item: { id: "ib_item", delivery: "queue" } },
+  });
+  assert.equal(state.hasPendingInbox("ses_x"), true);
+  assert.equal((await state.isSettledDetailed("ses_x")).settled, false);
+  // delivered 也只有 item.id
+  await state.handleEvent({
+    type: "session.inbox.delivered",
+    data: { sessionID: "ses_x", item: { id: "ib_item" } },
+  });
+  assert.equal(state.hasPendingInbox("ses_x"), false);
+  assert.equal((await state.isSettledDetailed("ses_x")).settled, true);
+
+  // cancelled 只有 item.id
+  await state.handleEvent({
+    type: "session.inbox.enqueued",
+    data: { sessionID: "ses_x", item: { id: "ib_item2" } },
+  });
+  await state.handleEvent({
+    type: "session.inbox.cancelled",
+    data: { sessionID: "ses_x", item: { id: "ib_item2" } },
+  });
+  assert.equal(state.pendingInboxCount("ses_x"), 0);
+
+  // sessionID 来自 item.sessionID 兜底
+  await state.handleEvent({
+    type: "session.inbox.enqueued",
+    data: { item: { id: "ib_item3", sessionID: "ses_x" } },
+  });
+  assert.equal(state.pendingInboxCount("ses_x"), 1);
+  // delivered 事件不带头 sessionID，也能通过 prev 记录定位并删除
+  await state.handleEvent({
+    type: "session.inbox.delivered",
+    data: { item: { id: "ib_item3" } },
+  });
+  assert.equal(state.pendingInboxCount("ses_x"), 0);
+
+  // delivery.changed 兼容 item.id
+  await state.handleEvent({
+    type: "session.inbox.enqueued",
+    data: { sessionID: "ses_x", item: { id: "ib_item4", delivery: "queue" } },
+  });
+  await state.handleEvent({
+    type: "session.inbox.delivery.changed",
+    data: { item: { id: "ib_item4", delivery: "steer" } },
+  });
+  assert.equal(state.getInternals().inbox.get("ib_item4").delivery, "steer");
+});
+
+test("job.updated：仅非 running 变化触发 settled 检查；step.failed 支持 data.id", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_j: baseParent({ id: "ses_j" }) },
+    contexts: { ses_j: ASSISTANT_TEXT },
+  });
+  const state = createStateTracker(ctx);
+  state.cacheSession(baseParent({ id: "ses_j" }));
+  const checks = [];
+  state.setWatchManager({
+    async handleSessionEvent() {},
+    async handleSettledCheck(_ctx, id) {
+      checks.push(id);
+    },
+  });
+
+  await state.handleEvent({
+    type: "experimental.job.updated",
+    data: { info: { id: "job_r", sessionID: "ses_j", status: "running", kind: "shell" } },
+  });
+  assert.equal(checks.length, 0);
+  await state.handleEvent({
+    type: "experimental.job.updated",
+    data: { info: { id: "job_r", sessionID: "ses_j", status: "completed", kind: "shell" } },
+  });
+  assert.deepEqual(checks, ["ses_j"]);
+
+  await state.handleEvent({
+    type: "session.step.failed",
+    data: { id: "ses_j", error: { message: "step boom" } },
+  });
+  assert.equal(state.getInternals().lastErrors.get("ses_j"), "step boom");
+});
+
+test("fetchGlobalDefaultModel 解包 {data: {model}} 形状", async () => {
+  const ctx = createFakeCtx();
+  ctx.model = {
+    async default() {
+      return { data: { model: { providerID: "g", id: "wrapped-model" } } };
+    },
+  };
+  const state = createStateTracker(ctx);
+  const resolved = await state.resolveDefaultModelForAgent("orchestrator", "/tmp/demo");
+  assert.deepEqual(resolved, {
+    model: { providerID: "g", id: "wrapped-model" },
+    source: "global_default",
+  });
 });

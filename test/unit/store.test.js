@@ -2,10 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   createStore,
-  POLICY_STORAGE_KEY,
-  WATCH_STORAGE_KEY,
+  normalizeLocationDirectory,
+  getLocationKey,
   getScopedStorageKey,
 } from "../../src/store.js";
+
+const POLICY_BASE = "policies";
+const WATCH_BASE = "watches";
 
 function createFakeStorage(initial = {}, { setDelayMs = 0, failSet = false } = {}) {
   const map = new Map(Object.entries(initial));
@@ -65,8 +68,23 @@ test("store 加载空 storage 并支持 policy 增删查持久化", async () => 
   const store3 = createStore(fakeCtx(storage));
   await store3.load();
   assert.equal(store3.listPolicies("ses_a").length, 0);
-  assert.equal(storage.map.has(getScopedStorageKey(POLICY_STORAGE_KEY, "/tmp/demo")), true);
-  assert.equal(storage.map.has(POLICY_STORAGE_KEY), false);
+  assert.equal(storage.map.has(getScopedStorageKey(POLICY_BASE, "/tmp/demo")), true);
+  // 不再读写旧全局 key
+  assert.equal(storage.map.has(POLICY_BASE), false);
+  assert.deepEqual(store3.storageKeys(), {
+    policies: getScopedStorageKey(POLICY_BASE, "/tmp/demo"),
+    watches: getScopedStorageKey(WATCH_BASE, "/tmp/demo"),
+  });
+});
+
+test("location key 规范化：normalizeLocationDirectory / getLocationKey / getScopedStorageKey", () => {
+  assert.equal(normalizeLocationDirectory("/tmp/demo/"), "/tmp/demo");
+  assert.equal(normalizeLocationDirectory("  "), null);
+  assert.equal(normalizeLocationDirectory(null), null);
+  assert.equal(getLocationKey("/tmp/demo/"), getLocationKey("/tmp/demo"));
+  assert.notEqual(getLocationKey("/tmp/demo"), getLocationKey("/tmp/other"));
+  assert.equal(getLocationKey(null), "default");
+  assert.equal(getScopedStorageKey("watches", "/tmp/demo"), `watches:${getLocationKey("/tmp/demo")}`);
 });
 
 test("store 并发写入串行化，不丢失更新", async () => {
@@ -105,10 +123,12 @@ test("store 写入失败时抛错且不污染内存", async () => {
   assert.ok(store.getPolicy("ses_a", "explorer"));
 });
 
-test("store 坏数据容错：格式无效时记录错误并使用空状态", async () => {
+test("store 坏数据容错：只接受 {version?,entries} 结构，无效结构记录错误并使用空状态", async () => {
+  const policyKey = getScopedStorageKey(POLICY_BASE, "/tmp/demo");
+  const watchKey = getScopedStorageKey(WATCH_BASE, "/tmp/demo");
   const storage = createFakeStorage({
-    [POLICY_STORAGE_KEY]: { entries: "bad" },
-    [WATCH_STORAGE_KEY]: "not-an-object",
+    [policyKey]: { entries: "bad" },
+    [watchKey]: "not-an-object",
   });
   const originalError = console.error;
   const calls = [];
@@ -122,6 +142,28 @@ test("store 坏数据容错：格式无效时记录错误并使用空状态", as
     console.error = originalError;
   }
   assert.ok(calls.length >= 2);
+
+  // 不再兼容直接 {key: value} 结构：视为无效并忽略
+  const directStorage = createFakeStorage({
+    [policyKey]: {
+      "ses_a|oracle": { providerID: "p", id: "m", set_by: "sup", updated_at: "t" },
+    },
+    [watchKey]: {
+      "sup|t": { supervisor_session_id: "sup", target_session_id: "t", events: ["settled"] },
+    },
+  });
+  const directCalls = [];
+  console.error = (...args) => directCalls.push(args);
+  let directStore;
+  try {
+    directStore = createStore(fakeCtx(directStorage));
+    await directStore.load();
+  } finally {
+    console.error = originalError;
+  }
+  assert.deepEqual(directStore.listPolicies("ses_a"), []);
+  assert.deepEqual(directStore.listWatches(), []);
+  assert.ok(directCalls.length >= 2);
 });
 
 test("watch 规则按 supervisor 隔离，更新合并字段，关闭只删自己的", async () => {
@@ -161,7 +203,7 @@ test("watch 规则按 supervisor 隔离，更新合并字段，关闭只删自�
   assert.equal(reloaded.listWatches().length, 2);
 });
 
-test("watch 规则保留 supervisor_directory：保存、读取、更新与重载", async () => {
+test("watch 规则不再保存 supervisor_directory（存储按 location 隔离）", async () => {
   const storage = createFakeStorage();
   const store = createStore(fakeCtx(storage));
   await store.load();
@@ -169,25 +211,25 @@ test("watch 规则保留 supervisor_directory：保存、读取、更新与重�
   const updated = await store.setWatchRules("sup1", ["t1"], {
     events: ["settled"],
     interval_minutes: 5,
+    // 旧调用方仍可能传入该字段：应被忽略
     supervisor_directory: "/tmp/project-a/",
   });
-  assert.equal(updated[0].supervisor_directory, "/tmp/project-a/");
-  assert.equal(store.getWatch("sup1", "t1").supervisor_directory, "/tmp/project-a/");
-  assert.equal(store.listWatchesForTarget("t1")[0].supervisor_directory, "/tmp/project-a/");
+  assert.equal("supervisor_directory" in updated[0], false);
+  const rule = store.getWatch("sup1", "t1");
+  assert.equal("supervisor_directory" in rule, false);
+  assert.equal("supervisor_directory" in store.listWatchesForTarget("t1")[0], false);
 
-  // 更新规则但未提供 supervisor_directory：保留旧值
   await store.setWatchRules("sup1", ["t1"], { interval_minutes: 10 });
-  assert.equal(store.getWatch("sup1", "t1").supervisor_directory, "/tmp/project-a/");
   assert.equal(store.getWatch("sup1", "t1").interval_minutes, 10);
+  assert.equal("supervisor_directory" in store.getWatch("sup1", "t1"), false);
 
-  // 重载后仍保留
+  // 持久化内容也不含该字段
+  const raw = storage.map.get(getScopedStorageKey(WATCH_BASE, "/tmp/demo"));
+  assert.equal("supervisor_directory" in raw.entries["sup1|t1"], false);
   const reloaded = createStore(fakeCtx(storage));
   await reloaded.load();
-  assert.equal(reloaded.getWatch("sup1", "t1").supervisor_directory, "/tmp/project-a/");
-
-  // 未提供时归一化为 null
-  await store.setWatchRules("sup1", ["t2"], { events: ["failed"] });
-  assert.equal(store.getWatch("sup1", "t2").supervisor_directory, null);
+  assert.equal(reloaded.getWatch("sup1", "t1").interval_minutes, 10);
+  assert.equal("supervisor_directory" in reloaded.getWatch("sup1", "t1"), false);
 });
 
 test("watch 规则不会为 supervisor 自身建立", async () => {
@@ -204,8 +246,8 @@ test("多 location 隔离：两个 location 的 store 交替写 watches/policies
   const storage = createFakeStorage();
   const ctxA = { storage, location: { directory: "/tmp/projA" } };
   const ctxB = { storage, location: { directory: "/tmp/projB" } };
-  const keyA = getScopedStorageKey(WATCH_STORAGE_KEY, "/tmp/projA");
-  const keyB = getScopedStorageKey(WATCH_STORAGE_KEY, "/tmp/projB");
+  const keyA = getScopedStorageKey(WATCH_BASE, "/tmp/projA");
+  const keyB = getScopedStorageKey(WATCH_BASE, "/tmp/projB");
   assert.notEqual(keyA, keyB);
 
   // 两个实例在写入前各自 load（模拟同时加载的插件实例）
@@ -216,16 +258,13 @@ test("多 location 隔离：两个 location 的 store 交替写 watches/policies
 
   await storeA.setWatchRules("supA", ["tA"], {
     events: ["settled"],
-    supervisor_directory: "/tmp/projA",
   });
   await storeB.setWatchRules("supB", ["tB"], {
     events: ["failed"],
-    supervisor_directory: "/tmp/projB",
   });
   // A 再写一次，不覆盖 B
   await storeA.setWatchRules("supA", ["tA2"], {
     events: ["interrupted"],
-    supervisor_directory: "/tmp/projA",
   });
   assert.equal(storeA.listWatches().length, 2);
   assert.equal(storeB.listWatches().length, 1);
@@ -241,7 +280,7 @@ test("多 location 隔离：两个 location 的 store 交替写 watches/policies
     ["tA", "tA2"],
   );
   assert.deepEqual(reloadB.listWatches().map((r) => r.target_session_id), ["tB"]);
-  assert.equal(storage.map.has(WATCH_STORAGE_KEY), false);
+  assert.equal(storage.map.has(WATCH_BASE), false);
   assert.ok(storage.map.has(keyA));
   assert.ok(storage.map.has(keyB));
 
@@ -259,105 +298,6 @@ test("多 location 隔离：两个 location 的 store 交替写 watches/policies
   assert.equal(reloadA2.listPolicies("ses_B1").length, 0);
   assert.equal(reloadB2.getPolicy("ses_B1", "oracle").id, "mB");
   assert.equal(reloadB2.listPolicies("ses_A1").length, 0);
-  assert.ok(storage.map.has(getScopedStorageKey(POLICY_STORAGE_KEY, "/tmp/projA")));
-  assert.ok(storage.map.has(getScopedStorageKey(POLICY_STORAGE_KEY, "/tmp/projB")));
-});
-
-test("旧全局 watches 兼容：按 supervisor_directory 归属迁移，null 规则兼容读取", async () => {
-  const legacyRuleA = {
-    supervisor_session_id: "supA",
-    target_session_id: "tA",
-    events: ["settled"],
-    interval_minutes: null,
-    supervisor_directory: "/tmp/projA",
-  };
-  const legacyRuleB = {
-    supervisor_session_id: "supB",
-    target_session_id: "tB",
-    events: ["failed"],
-    interval_minutes: null,
-    supervisor_directory: "/tmp/projB",
-  };
-  const legacyNullRule = {
-    supervisor_session_id: "supLegacy",
-    target_session_id: "tLegacy",
-    events: ["interrupted"],
-    interval_minutes: null,
-  };
-  const legacyPolicies = {
-    version: 1,
-    entries: {
-      "ses_old|oracle": {
-        providerID: "p",
-        id: "mOld",
-        set_by: "supOld",
-        updated_at: "2026-01-01T00:00:00.000Z",
-      },
-      "ses_other|oracle": {
-        providerID: "p",
-        id: "mOther",
-        set_by: "supOld",
-        updated_at: "2026-01-01T00:00:00.000Z",
-      },
-    },
-  };
-  const storage = createFakeStorage({
-    [WATCH_STORAGE_KEY]: {
-      version: 1,
-      entries: {
-        "supA|tA": legacyRuleA,
-        "supB|tB": legacyRuleB,
-        "supLegacy|tLegacy": legacyNullRule,
-      },
-    },
-    [POLICY_STORAGE_KEY]: legacyPolicies,
-  });
-  const ctxA = { storage, location: { directory: "/tmp/projA" } };
-  const ctxB = { storage, location: { directory: "/tmp/projB" } };
-
-  const storeA = createStore(ctxA);
-  await storeA.load();
-  // A 看到自己目录的规则 + null 旧规则，不看到 B 的
-  assert.ok(storeA.getWatch("supA", "tA"));
-  assert.ok(storeA.getWatch("supLegacy", "tLegacy"));
-  assert.equal(storeA.getWatch("supB", "tB"), null);
-  // 迁移到本 location 的 scoped key
-  assert.ok(storage.map.has(getScopedStorageKey(WATCH_STORAGE_KEY, "/tmp/projA")));
-
-  const storeB = createStore(ctxB);
-  await storeB.load();
-  assert.ok(storeB.getWatch("supB", "tB"));
-  assert.ok(storeB.getWatch("supLegacy", "tLegacy"));
-  assert.equal(storeB.getWatch("supA", "tA"), null);
-
-  // 旧 policies 兼容读取；写入 scoped 不覆盖另一个 location
-  assert.equal(storeA.getPolicy("ses_old", "oracle").id, "mOld");
-  assert.equal(storeB.getPolicy("ses_old", "oracle").id, "mOld");
-  await storeA.setPolicy("ses_old", "oracle", { providerID: "p", id: "mNew" }, "supA");
-  assert.equal(storeA.getPolicy("ses_old", "oracle").id, "mNew");
-  // 清理旧 key 中同 key 项，但保留其他旧项
-  const legacyAfter = storage.map.get(POLICY_STORAGE_KEY);
-  assert.ok(!("ses_old|oracle" in legacyAfter.entries));
-  assert.ok("ses_other|oracle" in legacyAfter.entries);
-
-  // 各 location 加载时只迁移自己的旧规则；其他 location 的旧规则与 null 旧规则保留在 legacy key
-  const legacyAfterLoads = storage.map.get(WATCH_STORAGE_KEY);
-  assert.ok(!("supA|tA" in legacyAfterLoads.entries));
-  assert.ok(!("supB|tB" in legacyAfterLoads.entries));
-  assert.ok("supLegacy|tLegacy" in legacyAfterLoads.entries);
-
-  // A 更新 legacy null 规则：写入 scoped 并清理 legacy 中的同 key，避免 B 重复处理
-  await storeA.setWatchRules("supLegacy", ["tLegacy"], {
-    events: ["failed"],
-    supervisor_directory: "/tmp/projA",
-  });
-  assert.equal(storage.map.has(WATCH_STORAGE_KEY), false);
-  const reloadA = createStore(ctxA);
-  await reloadA.load();
-  assert.equal(reloadA.getWatch("supLegacy", "tLegacy").events[0], "failed");
-  assert.equal(reloadA.getWatch("supLegacy", "tLegacy").supervisor_directory, "/tmp/projA");
-  const reloadB = createStore(ctxB);
-  await reloadB.load();
-  assert.equal(reloadB.getWatch("supLegacy", "tLegacy"), null);
-  assert.ok(reloadB.getWatch("supB", "tB"));
+  assert.ok(storage.map.has(getScopedStorageKey(POLICY_BASE, "/tmp/projA")));
+  assert.ok(storage.map.has(getScopedStorageKey(POLICY_BASE, "/tmp/projB")));
 });

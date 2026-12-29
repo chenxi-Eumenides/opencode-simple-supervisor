@@ -89,7 +89,7 @@ export function normalizeModelList(result) {
 }
 
 /**
- * 规范化 ctx.model.list() 条目（供 supervisor_list_models 使用）：
+ * 规范化 ctx.model.list() 条目（供 supervisor_get_capabilities 使用）：
  * 跳过缺少 providerID/modelID 的条目；variants 支持 {id} 对象或字符串数组。
  */
 export function normalizeModelEntries(result) {
@@ -143,7 +143,7 @@ export function normalizeModelEntries(result) {
 }
 
 /**
- * 格式化 supervisor_list_models 输出。
+ * 格式化 supervisor_get_capabilities 的模型列表输出。
  * 过滤顺序：provider（精确、不区分大小写）→ filter（provider/model 与名称子串）→ disabled。
  */
 export function formatModelList({
@@ -847,6 +847,16 @@ export function formatStatusDetails(d, { includeDescendants = false } = {}) {
       d.directory ?? "-"
     }`,
   );
+  const projectName = typeof d.projectName === "string" && d.projectName.trim() ? d.projectName.trim() : null;
+  const projectID = d.projectID ?? null;
+  if (projectName || projectID) {
+    lines.push(`项目: ${projectName ?? "未知"} (${projectID ?? "未知"})`);
+  }
+  if (d.workspace || d.sessionPath) {
+    lines.push(
+      `所属工作区: ${d.workspace ?? "未知"} | 会话路径: ${d.sessionPath ?? "未知"}${d.projectDirectory ? ` | 项目目录: ${d.projectDirectory}` : ""}`,
+    );
+  }
   lines.push(
     `最近活动: ${formatTime(d.updatedAt)}${d.busy ? " (busy)" : ""} | 创建: ${formatTime(d.createdAt)}`,
   );
@@ -857,7 +867,25 @@ export function formatStatusDetails(d, { includeDescendants = false } = {}) {
     lines.push(`中断原因: ${d.interruptReason}`);
   }
   if (d.permissionWaiting) {
-    lines.push(`权限等待: 是（待处理请求 ${d.pendingPermissionCount ?? "?"} 个）`);
+    const pending = Array.isArray(d.pendingPermissions) ? d.pendingPermissions : [];
+    const count = d.pendingPermissionCount ?? pending.length;
+    lines.push(`权限等待: 是（待处理请求 ${count} 个）`);
+    const shown = pending.slice(0, 3);
+    for (const rec of shown) {
+      const detailLines = formatPermissionRequestLines(rec ?? {}).filter(
+        (line) => !line.startsWith("options:"),
+      );
+      for (const detailLine of detailLines) lines.push(`  ${detailLine}`);
+      lines.push("  options: once（仅本次允许）/ always（总是允许）/ reject（拒绝）");
+      lines.push(
+        `  回复方式：supervisor_reply_permission(session_id=${d.sessionID ?? "<session_id>"}, request_id=${
+          rec?.id ?? rec?.requestID ?? "<request_id>"
+        }, decision="once"|"always"|"reject", message="可选说明")`,
+      );
+    }
+    if (pending.length > shown.length) {
+      lines.push(`  （其余 ${pending.length - shown.length} 个请求未列出；可用 supervisor_get_session_details 查看）`);
+    }
   } else {
     lines.push("权限等待: 否");
   }

@@ -714,3 +714,74 @@ test("formatWatchEventMessage settled/failed/interrupted/permission 新模板", 
   assert.ok(permission.includes("message: 修改文件"), permission);
   assert.ok(permission.includes("supervisor_reply_permission(session_id=ses_t, request_id=req_fallback"), permission);
 });
+
+test("formatStatusDetails 输出项目字段与权限请求详情（含 request id 与回复方式）", () => {
+  const text = formatStatusDetails({
+    sessionID: "ses_p",
+    title: "权限会话",
+    agent: "orchestrator",
+    model: { providerID: "p", id: "m" },
+    modelSource: "session",
+    modelName: "M",
+    directory: "/work/proj",
+    projectName: "proj",
+    projectID: "prj_1",
+    projectDirectory: "/work/proj",
+    workspace: "/work/proj",
+    sessionPath: "/work/proj/sub",
+    state: "permission-waiting",
+    outcome: null,
+    settled: false,
+    permissionWaiting: true,
+    pendingPermissionCount: 1,
+    pendingPermissions: [
+      {
+        id: "req_1",
+        action: "bash",
+        resources: ["rm -rf /tmp/x", "ls"],
+        save: ["bash"],
+        message: "需要执行命令",
+        source: { type: "tool", id: "t1", messageID: "m1" },
+      },
+    ],
+    createdAt: 1,
+    updatedAt: 2,
+    descendantCount: 0,
+    activeDescendants: [],
+    lastOutputOmitted: true,
+  });
+  for (const expected of [
+    "项目: proj (prj_1)",
+    "所属工作区: /work/proj | 会话路径: /work/proj/sub | 项目目录: /work/proj",
+    "权限等待: 是（待处理请求 1 个）",
+    "  permission: bash (rm -rf /tmp/x, ls)",
+    "  request: req_1",
+    "  resources: rm -rf /tmp/x, ls",
+    "  save: bash",
+    "  message: 需要执行命令",
+    "  source: tool id=t1 messageID=m1",
+    "  options: once（仅本次允许）/ always（总是允许）/ reject（拒绝）",
+    'supervisor_reply_permission(session_id=ses_p, request_id=req_1, decision="once"|"always"|"reject", message="可选说明")',
+  ]) {
+    assert.ok(text.includes(expected), `缺少输出：${expected}\n实际：\n${text}`);
+  }
+
+  // 无项目/无权限字段时保持兼容，不输出多余行
+  const plain = formatStatusDetails({
+    sessionID: "ses_plain",
+    title: "普通",
+    state: "idle",
+    outcome: "succeeded",
+    settled: true,
+    permissionWaiting: false,
+    pendingPermissionCount: 0,
+    createdAt: 1,
+    updatedAt: 2,
+    descendantCount: 0,
+    activeDescendants: [],
+    lastOutputOmitted: true,
+  });
+  assert.ok(plain.includes("权限等待: 否"), plain);
+  assert.ok(!plain.includes("项目:"), plain);
+  assert.ok(!plain.includes("所属工作区:"), plain);
+});

@@ -1,5 +1,5 @@
 // OpenCode V2 插件入口：opencode-simple-supervisor
-// 提供 supervisor primary agent、17 个 supervisor_* 工具、会话状态聚合、
+// 提供 supervisor primary agent、16 个 supervisor_* 工具、会话状态聚合、
 // 子代理模型策略、自动/按需 watch、权限回复、定时任务与持久化。
 import { loadConfig } from "./config.js";
 import { createStore } from "./store.js";
@@ -41,7 +41,7 @@ export default {
       const promptRefreshReg = toDisposer(await registerSupervisorPromptRefreshHook(ctx));
       if (promptRefreshReg) disposers.push(promptRefreshReg);
 
-      // 5. 注册 17 个 supervisor_* 工具
+      // 5. 注册 16 个 supervisor_* 工具
       for (const reg of await registerTools(ctx, { config, store, state, watch })) {
         const disposer = toDisposer(reg);
         if (disposer) disposers.push(disposer);

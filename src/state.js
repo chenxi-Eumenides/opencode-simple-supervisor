@@ -19,9 +19,9 @@ import {
   shorten,
 } from "./format.js";
 
-const VALID_OUTCOMES = new Set(["succeeded", "failed", "interrupted"]);
 const MAX_DESCENDANT_DEPTH = 5;
 const OUTPUT_PREVIEW_CHARS = 500;
+const MAX_FIXED_TITLE_WRITE_ATTEMPTS = 3;
 
 /**
  * 判断 session.time 是否表示“当前仍在运行”。
@@ -187,6 +187,9 @@ export function createStateTracker(ctx, _options = {}) {
   const lastErrors = new Map(); // sessionID -> string（最近一次失败原因）
   const lastInterruptReasons = new Map(); // sessionID -> string（最近一次中断原因）
   const syntheticPending = new Set(); // 收到 session.synthetic 后等待新一轮执行（避免瞬时 settled）
+  const fixedTitles = new Map(); // sessionID -> string（create_session(title) 期间防自动改名的固定标题）
+  const fixedTitleWriteAttempts = new Map(); // sessionID -> 写回尝试次数（上限 3 次，防死循环）
+  const fixedTitleUpdateInFlight = new Set(); // sessionID：正在写回固定标题（防抖/防循环）
   const supervisorIds = new Set(); // 已知的 supervisor agent 会话 ID（用于固定标题）
 
   let stopped = false;
@@ -412,11 +415,20 @@ export function createStateTracker(ctx, _options = {}) {
   // 清理单个会话的本地缓存/运行态/父子引用（删除会话或收到 session.deleted 时使用）
   function forgetSession(sessionID) {
     if (!sessionID) return;
+    // 同步清理 watch 中与该会话相关的定时器/去重状态（若 watch 管理器提供）
+    try {
+      watchManager?.cleanupSession?.(sessionID);
+    } catch (err) {
+      logError(ctx, `清理 watch 会话状态失败 ${sessionID}:`, err);
+    }
     running.delete(sessionID);
     outcomes.delete(sessionID);
     lastErrors.delete(sessionID);
     lastInterruptReasons.delete(sessionID);
     syntheticPending.delete(sessionID);
+    fixedTitles.delete(sessionID);
+    fixedTitleWriteAttempts.delete(sessionID);
+    fixedTitleUpdateInFlight.delete(sessionID);
     supervisorIds.delete(sessionID);
     clearPermissionsForSession(sessionID);
     for (const job of Array.from(jobs.values())) {
@@ -484,7 +496,8 @@ export function createStateTracker(ctx, _options = {}) {
     for (const call of calls) {
       try {
         const res = await call();
-        const model = normalizeModelRef(res?.data ?? res);
+        const info = res?.data ?? res;
+        const model = normalizeModelRef(info?.model ?? info);
         if (model) return model;
       } catch (err) {
         logError(ctx, `读取全局默认模型失败${directory ? `（${directory}）` : ""}:`, err);
@@ -987,6 +1000,56 @@ export function createStateTracker(ctx, _options = {}) {
     };
   }
 
+  /* --------------------------- 固定标题（create_session title） --------------------------- */
+
+  // 记录固定标题（trim 后非空才生效），并尽量同步已缓存会话标题；返回规范化标题或 null
+  function registerFixedTitle(sessionID, title) {
+    if (!sessionID) return null;
+    if (typeof title !== "string" || title.trim() === "") return null;
+    const normalized = title.trim();
+    fixedTitles.set(sessionID, normalized);
+    fixedTitleWriteAttempts.delete(sessionID);
+    const cached = sessions.get(sessionID);
+    if (cached && cached.title !== normalized) {
+      sessions.set(sessionID, { ...cached, title: normalized });
+    }
+    return normalized;
+  }
+
+  function releaseFixedTitle(sessionID) {
+    if (!sessionID) return false;
+    fixedTitleWriteAttempts.delete(sessionID);
+    return fixedTitles.delete(sessionID);
+  }
+
+  function getFixedTitle(sessionID) {
+    if (!sessionID) return null;
+    return fixedTitles.get(sessionID) ?? null;
+  }
+
+  // 宿主把固定标题改成别的（如自动命名）时写回；in-flight 防抖避免并发/循环
+  async function writeBackFixedTitle(sessionID, fixedTitle) {
+    if (!sessionID || !fixedTitle) return false;
+    if (fixedTitleUpdateInFlight.has(sessionID)) return false;
+    fixedTitleUpdateInFlight.add(sessionID);
+    try {
+      if (!ctx?.session || typeof ctx.session.update !== "function") {
+        logError(ctx, `写回固定标题失败 ${sessionID}: ctx.session.update 不可用`);
+        return false;
+      }
+      await ctx.session.update({ sessionID, title: fixedTitle });
+      const cached = sessions.get(sessionID);
+      if (cached) sessions.set(sessionID, { ...cached, title: fixedTitle });
+      else sessions.set(sessionID, { id: sessionID, title: fixedTitle });
+      return true;
+    } catch (err) {
+      logError(ctx, `写回固定标题失败 ${sessionID}:`, err);
+      return false;
+    } finally {
+      fixedTitleUpdateInFlight.delete(sessionID);
+    }
+  }
+
   /* ----------------------------- 事件处理 ------------------------------ */
 
   async function triggerSettledCheck(sessionID) {
@@ -1034,28 +1097,6 @@ export function createStateTracker(ctx, _options = {}) {
         }
         break;
       }
-      case "session.updated": {
-        const raw = data.session || data.info || data;
-        const id = raw?.id || raw?.sessionID || data.sessionID || data.id;
-        if (!id) break;
-        const next = { ...raw, id };
-        delete next.info;
-        delete next.session;
-        const merged = cacheSession(next, { merge: true });
-        const isSupervisor =
-          raw?.agent === "supervisor" ||
-          data.agent === "supervisor" ||
-          merged?.agent === "supervisor" ||
-          supervisorIds.has(id);
-        if (isSupervisor) {
-          supervisorIds.add(id);
-          const targetTitle = buildSupervisorSessionTitle(ctx, merged);
-          if (merged?.title !== targetTitle) {
-            await enforceSupervisorTitleFor(id);
-          }
-        }
-        break;
-      }
       case "session.deleted": {
         const id = data.sessionID || data.id;
         if (!id) break;
@@ -1065,14 +1106,41 @@ export function createStateTracker(ctx, _options = {}) {
       case "session.renamed": {
         const id = data.sessionID || data.id;
         if (!id) break;
+        const newTitle = typeof data.title === "string" ? data.title : undefined;
+        // 先更新缓存标题
         const cached = sessions.get(id);
         if (cached) {
-          sessions.set(id, { ...cached, title: data.title ?? cached.title });
-        } else if (data.title !== undefined) {
-          cacheSession({ id, title: data.title });
+          sessions.set(id, { ...cached, title: newTitle ?? cached.title });
+        } else if (newTitle !== undefined) {
+          cacheSession({ id, title: newTitle });
         }
-        if (supervisorIds.has(id) || sessions.get(id)?.agent === "supervisor") {
+        const isSupervisor =
+          supervisorIds.has(id) || sessions.get(id)?.agent === "supervisor";
+        if (isSupervisor) {
+          // supervisor 标题由专用机制固定；清理固定标题避免两套机制互相覆盖形成死循环
+          releaseFixedTitle(id);
           await checkSupervisorTitle(id);
+          break;
+        }
+        // 固定标题保护：仅当事件带 title 且与固定值不同时写回；限制总尝试次数防循环
+        const fixed = fixedTitles.get(id);
+        if (
+          fixed &&
+          newTitle !== undefined &&
+          newTitle !== fixed &&
+          !fixedTitleUpdateInFlight.has(id)
+        ) {
+          const attempts = fixedTitleWriteAttempts.get(id) || 0;
+          if (attempts >= MAX_FIXED_TITLE_WRITE_ATTEMPTS) {
+            logError(
+              ctx,
+              `固定标题写回次数超过上限（${MAX_FIXED_TITLE_WRITE_ATTEMPTS}） ${id}: 期望="${fixed}" 当前="${newTitle}"，已释放固定标题`,
+            );
+            releaseFixedTitle(id);
+          } else {
+            fixedTitleWriteAttempts.set(id, attempts + 1);
+            await writeBackFixedTitle(id, fixed);
+          }
         }
         break;
       }
@@ -1108,6 +1176,8 @@ export function createStateTracker(ctx, _options = {}) {
         running.delete(id);
         outcomes.set(id, "succeeded");
         syntheticPending.delete(id);
+        // 首次一轮执行结束：释放固定标题，避免后续永久覆盖用户手动改名
+        releaseFixedTitle(id);
         if (supervisorIds.has(id) || sessions.get(id)?.agent === "supervisor") {
           await checkSupervisorTitle(id);
         }
@@ -1120,12 +1190,13 @@ export function createStateTracker(ctx, _options = {}) {
         running.delete(id);
         outcomes.set(id, "failed");
         syntheticPending.delete(id);
+        releaseFixedTitle(id);
         const reason = formatErrorReason(data.error ?? data.reason);
         if (reason) lastErrors.set(id, reason);
         break;
       }
       case "session.step.failed": {
-        const id = data.sessionID || data.sessionId || data.sessionID;
+        const id = data.sessionID || data.sessionId || data.id;
         if (!id) break;
         const reason = formatErrorReason(data.error ?? data.reason);
         if (reason) lastErrors.set(id, reason);
@@ -1138,6 +1209,7 @@ export function createStateTracker(ctx, _options = {}) {
         running.delete(id);
         outcomes.set(id, "interrupted");
         syntheticPending.delete(id);
+        releaseFixedTitle(id);
         const reason = formatErrorReason(data.reason ?? data.error);
         if (reason) lastInterruptReasons.set(id, reason);
         break;
@@ -1151,7 +1223,12 @@ export function createStateTracker(ctx, _options = {}) {
       }
       case "session.inbox.enqueued": {
         const inboxID = data.inboxID ?? data.id ?? data.item?.id;
-        const sessionID = data.sessionID || data.sessionId || data.sessions?.sessionID;
+        const sessionID =
+          data.sessionID ||
+          data.sessionId ||
+          data.item?.sessionID ||
+          data.item?.sessionId ||
+          data.sessions?.sessionID;
         if (!inboxID || !sessionID) {
           log(ctx, "忽略无法解析的 session.inbox.enqueued 事件:", ev?.id);
           break;
@@ -1166,20 +1243,27 @@ export function createStateTracker(ctx, _options = {}) {
       }
       case "session.inbox.delivered":
       case "session.inbox.cancelled": {
-        const inboxID = data.inboxID ?? data.id;
+        const inboxID = data.inboxID ?? data.id ?? data.item?.id;
         const prev = inboxID ? inbox.get(inboxID) : null;
-        const sessionID = data.sessionID || data.sessionId || prev?.sessionID || null;
+        const sessionID =
+          data.sessionID ||
+          data.sessionId ||
+          data.item?.sessionID ||
+          data.item?.sessionId ||
+          data.sessions?.sessionID ||
+          prev?.sessionID ||
+          null;
         if (inboxID) inbox.delete(inboxID);
         if (sessionID && type === "session.inbox.cancelled") addSettledTarget(sessionID);
         break;
       }
       case "session.inbox.delivery.changed": {
-        const inboxID = data.inboxID ?? data.id;
+        const inboxID = data.inboxID ?? data.id ?? data.item?.id;
         if (inboxID && inbox.has(inboxID)) {
           const rec = inbox.get(inboxID);
           inbox.set(inboxID, {
             ...rec,
-            delivery: data.delivery ?? rec.delivery ?? null,
+            delivery: data.delivery ?? data.item?.delivery ?? rec.delivery ?? null,
           });
         }
         break;
@@ -1213,12 +1297,14 @@ export function createStateTracker(ctx, _options = {}) {
         break;
       }
       case "permission.replied": {
-        const permissionID = data.id || data.permissionID || data.requestID;
+        const permissionID =
+          data.id || data.permissionID || data.requestID || data.request?.id;
         // 先根据权限 ID 找回所属会话，供 watch 清除 permission-waiting 去重标记
         let sessionID = data.sessionID || data.sessionId || null;
         const record = permissionID ? pendingPermissions.get(permissionID) : null;
         if (!sessionID && record) sessionID = record.sessionID;
-        if (permissionID && pendingPermissions.has(permissionID)) {
+        if (permissionID) {
+          // 有具体请求 ID 时只删该请求；即使已被删除也不清空同会话其他待处理请求
           pendingPermissions.delete(permissionID);
         } else if (sessionID) {
           clearPermissionsForSession(sessionID);
@@ -1254,14 +1340,13 @@ export function createStateTracker(ctx, _options = {}) {
           });
         } else {
           jobs.delete(jobID);
+          // 仅非 running（完成/失败/取消）变化才重新评估 settled，避免 running 更新重复触发
+          addSettledTarget(sessionID);
+          if (childSessionID) addSettledTarget(childSessionID);
         }
-        addSettledTarget(sessionID);
-        if (childSessionID) addSettledTarget(childSessionID);
         break;
       }
-      case "session.shell.started":
-      case "shell.created":
-      case "shell.started": {
+      case "session.shell.started": {
         const sessionID = data.sessionID || data.shell?.sessionID || data.info?.sessionID;
         const shellID = data.shell?.id || data.shellID || data.id || data.info?.id;
         if (!sessionID || !shellID) {
@@ -1271,9 +1356,7 @@ export function createStateTracker(ctx, _options = {}) {
         shells.set(shellID, sessionID);
         break;
       }
-      case "session.shell.ended":
-      case "shell.exited":
-      case "shell.ended": {
+      case "session.shell.ended": {
         const shellID = data.shell?.id || data.shellID || data.id || data.info?.id;
         let sessionID = data.sessionID || data.shell?.sessionID || data.info?.sessionID || null;
         if (shellID && shells.has(shellID)) {
@@ -1288,22 +1371,6 @@ export function createStateTracker(ctx, _options = {}) {
           }
         }
         if (sessionID) addSettledTarget(sessionID);
-        break;
-      }
-      case "session.status": {
-        // 兼容旧事件（v2.6.7 未观察到）；仅做尽力而为的更新
-        const id = data.sessionID || data.id;
-        const status = typeof data.status === "string" ? data.status : data.info?.status;
-        if (typeof data.outcome === "string" && VALID_OUTCOMES.has(data.outcome)) {
-          if (id) outcomes.set(id, data.outcome);
-        }
-        if (!id || !status) break;
-        if (status === "running" || status === "busy") {
-          running.add(id);
-        } else if (status === "idle" || status === "completed" || status === "settled") {
-          running.delete(id);
-          addSettledTarget(id);
-        }
         break;
       }
       default: {
@@ -1406,6 +1473,10 @@ export function createStateTracker(ctx, _options = {}) {
     hasPendingInbox,
     pendingInboxCount,
     describeProject: (info) => describeProject(ctx, info),
+    // create_session(title) 固定标题支持
+    registerFixedTitle,
+    releaseFixedTitle,
+    getFixedTitle,
     // supervisor 会话标题固定
     ensureSupervisorTitle: enforceSupervisorTitleFor,
     scanSupervisorSessions,
@@ -1425,6 +1496,8 @@ export function createStateTracker(ctx, _options = {}) {
         lastErrors: new Map(lastErrors),
         lastInterruptReasons: new Map(lastInterruptReasons),
         syntheticPending: new Set(syntheticPending),
+        fixedTitles: new Map(fixedTitles),
+        fixedTitleWriteAttempts: new Map(fixedTitleWriteAttempts),
         supervisorIds: new Set(supervisorIds),
       };
     },

@@ -55,7 +55,7 @@ test("无策略时不干预 subagent 调用", async () => {
   assert.equal(ctx.calls.get.length, 0);
 });
 
-test("非 subagent/task 工具不干预", async () => {
+test("非 subagent 工具不干预", async () => {
   const ctx = fakeCtx();
   const store = fakeStore({ ses_parent: [ORACLE_POLICY] });
   const handler = createSubagentBeforeHook(ctx, { store });
@@ -90,13 +90,24 @@ test("新建子代理（无 sessionID）：注入策略模型，并覆盖已有 
   assert.equal(event2.input.model, POLICY_MODEL_STR);
 });
 
-test("task 工具兼容同样逻辑", async () => {
+test("旧 task 工具与旧参数别名不再拦截（只认 subagent + input.agent）", async () => {
   const ctx = fakeCtx();
   const store = fakeStore({ ses_parent: [ORACLE_POLICY] });
   const handler = createSubagentBeforeHook(ctx, { store });
-  const event = { tool: "task", sessionID: "ses_parent", input: { agent: "oracle" } };
-  await handler(event);
-  assert.equal(event.input.model, POLICY_MODEL_STR);
+  // 旧 task 工具不再拦截
+  const taskEvent = { tool: "task", sessionID: "ses_parent", input: { agent: "oracle" } };
+  await handler(taskEvent);
+  assert.equal(taskEvent.input.model, undefined);
+  // subagent 但使用旧参数别名（subagent / subagent_type / subagentType）不再识别
+  for (const input of [
+    { subagent: "oracle" },
+    { subagent_type: "oracle" },
+    { subagentType: "oracle" },
+  ]) {
+    const event = { tool: "subagent", sessionID: "ses_parent", input: { ...input } };
+    await handler(event);
+    assert.equal(event.input.model, undefined, JSON.stringify(input));
+  }
 });
 
 test("通过显示名/别名解析到规范 agent id 后命中策略", async () => {

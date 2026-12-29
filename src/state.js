@@ -10,6 +10,8 @@ import {
   extractAssistantText,
   findLastAssistantText,
   findLatestAssistantModel,
+  findLatestAssistantError,
+  formatErrorReason,
   summarizeTokenUsage,
   findLatestAssistantUsage,
   findModelInfo,
@@ -106,6 +108,35 @@ export function buildSupervisorSessionTitle(ctx, info) {
 }
 
 /**
+ * 描述会话所属项目/工作区/路径（供状态与详情输出）：
+ * - projectID: info.projectID > ctx.location.project.id
+ * - workspace: info.location.directory > ctx.location.directory
+ * - projectDirectory: 会话与当前 ctx 属于同一 projectID 时取 ctx 项目目录，否则取 workspace
+ * - projectName: projectDirectory 的目录名
+ * - sessionPath: workspace + subpath（去前导斜杠）
+ */
+export function describeProject(ctx, info) {
+  const ctxLocation = ctx?.location && typeof ctx.location === "object" ? ctx.location : {};
+  const ctxProject =
+    ctxLocation.project && typeof ctxLocation.project === "object" ? ctxLocation.project : null;
+  const projectID = info?.projectID ?? ctxProject?.id ?? null;
+  const workspace = info?.location?.directory ?? ctxLocation.directory ?? null;
+  const subpath = info?.subpath ?? null;
+  const sameProject =
+    info?.projectID != null && ctxProject?.id != null && info.projectID === ctxProject.id;
+  const projectDirectory = sameProject
+    ? ctxProject.directory || ctxProject.canonical || workspace
+    : workspace;
+  const projectName = getProjectNameFromDirectory(projectDirectory) || null;
+  let sessionPath = null;
+  if (typeof workspace === "string" && workspace.trim() !== "") {
+    const cleanSubpath = typeof subpath === "string" ? subpath.replace(/^\/+/, "") : "";
+    sessionPath = cleanSubpath ? `${workspace}/${cleanSubpath}` : workspace;
+  }
+  return { projectID, projectName, projectDirectory, workspace, subpath, sessionPath };
+}
+
+/**
  * 将持续 supervisor 会话的标题固定为 `<项目名> supervisor`（无项目名时为 `supervisor`）。
  * sessionIdOrInfo 可以是会话 ID（需 options.agent === "supervisor"）或含 { id/sessionID, agent, title, location } 的会话信息对象。
  * options.title 可显式指定目标标题；否则按 info（缺失时回退 ctx.location）计算。
@@ -146,12 +177,16 @@ export function createStateTracker(ctx, _options = {}) {
 
   // 运行时状态
   const running = new Set(); // sessionID
-  const pendingPermissions = new Map(); // permissionID -> sessionID
+  const pendingPermissions = new Map(); // permissionID -> { id, sessionID, action, resources, save, metadata, source, message, askedAt }
   const outcomes = new Map(); // sessionID -> "succeeded" | "failed" | "interrupted"
   const sessions = new Map(); // sessionID -> 缓存的会话信息
   const children = new Map(); // parentID -> Set<childID>（来自事件缓存）
-  const jobs = new Map(); // jobID -> { id, sessionID, status, kind }（仅保存 running）
+  const jobs = new Map(); // jobID -> { id, sessionID, kind, status, childSessionID, title, command }（仅保存 running）
   const shells = new Map(); // shellID -> sessionID（仅保存 running）
+  const inbox = new Map(); // inboxID -> { sessionID, delivery?, kind? }（未投递/未取消的 inbox 消息）
+  const lastErrors = new Map(); // sessionID -> string（最近一次失败原因）
+  const lastInterruptReasons = new Map(); // sessionID -> string（最近一次中断原因）
+  const syntheticPending = new Set(); // 收到 session.synthetic 后等待新一轮执行（避免瞬时 settled）
   const supervisorIds = new Set(); // 已知的 supervisor agent 会话 ID（用于固定标题）
 
   let stopped = false;
@@ -181,37 +216,109 @@ export function createStateTracker(ctx, _options = {}) {
   }
 
   function hasPendingPermissions(sessionID) {
-    for (const sid of pendingPermissions.values()) {
-      if (sid === sessionID) return true;
+    for (const record of pendingPermissions.values()) {
+      if (record.sessionID === sessionID) return true;
     }
     return false;
   }
 
   function pendingPermissionCount(sessionID) {
     let count = 0;
-    for (const sid of pendingPermissions.values()) {
-      if (sid === sessionID) count += 1;
+    for (const record of pendingPermissions.values()) {
+      if (record.sessionID === sessionID) count += 1;
     }
     return count;
   }
 
   function clearPermissionsForSession(sessionID) {
-    for (const [pid, sid] of pendingPermissions) {
-      if (sid === sessionID) pendingPermissions.delete(pid);
+    for (const [pid, record] of Array.from(pendingPermissions.entries())) {
+      if (record.sessionID === sessionID) pendingPermissions.delete(pid);
     }
   }
 
   function getPendingPermissionIds(sessionID) {
     const ids = [];
-    for (const [pid, sid] of pendingPermissions) {
-      if (sid === sessionID) ids.push(pid);
+    for (const [pid, record] of pendingPermissions.entries()) {
+      if (record.sessionID === sessionID) ids.push(pid);
     }
     return ids;
   }
 
+  function getPendingPermissions(sessionID) {
+    const out = [];
+    for (const record of pendingPermissions.values()) {
+      if (sessionID == null || record.sessionID === sessionID) out.push(record);
+    }
+    return out;
+  }
+
+  function getPendingPermission(requestID) {
+    if (requestID == null) return null;
+    return pendingPermissions.get(String(requestID)) || pendingPermissions.get(requestID) || null;
+  }
+
+  function clearPendingPermission(requestID) {
+    if (requestID == null) return false;
+    return pendingPermissions.delete(String(requestID)) || pendingPermissions.delete(requestID);
+  }
+
+  function normalizePermissionResources(value) {
+    if (Array.isArray(value)) return value.filter((item) => item != null);
+    if (value == null) return [];
+    return [value];
+  }
+
+  // 从 permission.list 结果解析记录列表（支持数组 / {data} / {items}）；无法解析返回 null
+  function normalizePermissionList(result) {
+    if (Array.isArray(result)) return result;
+    if (result && typeof result === "object") {
+      if (Array.isArray(result.data)) return result.data;
+      if (Array.isArray(result.items)) return result.items;
+    }
+    return null;
+  }
+
+  async function refreshPendingPermissions(sessionID) {
+    if (!sessionID) return;
+    if (!ctx?.permission || typeof ctx.permission.list !== "function") return;
+    let result;
+    try {
+      result = await ctx.permission.list({ sessionID });
+    } catch (err) {
+      log(ctx, `刷新待处理权限失败 ${sessionID}:`, err?.message || err);
+      return;
+    }
+    const items = normalizePermissionList(result);
+    if (items == null) return; // 返回形状不可解析时保持现有记录
+    const seen = new Set();
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const sid = item.sessionID || item.sessionId || sessionID;
+      const id = getPermissionRequestId(null, item, sid);
+      if (!id) continue;
+      seen.add(id);
+      const prev = pendingPermissions.get(id) || null;
+      pendingPermissions.set(id, {
+        id,
+        sessionID: sid,
+        action: item.action ?? prev?.action ?? null,
+        resources: normalizePermissionResources(item.resources ?? prev?.resources),
+        save: item.save ?? prev?.save ?? null,
+        metadata: item.metadata ?? prev?.metadata ?? null,
+        source: item.source ?? prev?.source ?? null,
+        message: item.message ?? prev?.message ?? null,
+        askedAt: prev?.askedAt ?? item.askedAt ?? Date.now(),
+      });
+    }
+    // 移除该会话中已不在宿主列表里的记录（已回复/过期）
+    for (const [rid, record] of Array.from(pendingPermissions.entries())) {
+      if (record.sessionID === sessionID && !seen.has(rid)) pendingPermissions.delete(rid);
+    }
+  }
+
   function hasRunningJobFor(sessionID) {
     for (const job of jobs.values()) {
-      if (job.sessionID === sessionID) return true;
+      if (job.sessionID === sessionID || job.childSessionID === sessionID) return true;
     }
     return false;
   }
@@ -221,6 +328,34 @@ export function createStateTracker(ctx, _options = {}) {
       if (sid === sessionID) return true;
     }
     return false;
+  }
+
+  function hasPendingInbox(sessionID) {
+    for (const item of inbox.values()) {
+      if (item.sessionID === sessionID) return true;
+    }
+    return false;
+  }
+
+  function pendingInboxCount(sessionID) {
+    let count = 0;
+    for (const item of inbox.values()) {
+      if (item.sessionID === sessionID) count += 1;
+    }
+    return count;
+  }
+
+  // 读取待回答表单/问题（ctx.session.form.list 不可用时忽略，返回 0）
+  async function getPendingFormsCount(sessionID) {
+    if (!ctx?.session?.form || typeof ctx.session.form.list !== "function") return 0;
+    try {
+      const res = await ctx.session.form.list({ sessionID });
+      const list = normalizePermissionList(res);
+      return list ? list.length : 0;
+    } catch (err) {
+      log(ctx, `读取待回答表单失败 ${sessionID}:`, err?.message || err);
+      return 0;
+    }
   }
 
   function resolveDirectory(info) {
@@ -279,13 +414,19 @@ export function createStateTracker(ctx, _options = {}) {
     if (!sessionID) return;
     running.delete(sessionID);
     outcomes.delete(sessionID);
+    lastErrors.delete(sessionID);
+    lastInterruptReasons.delete(sessionID);
+    syntheticPending.delete(sessionID);
     supervisorIds.delete(sessionID);
     clearPermissionsForSession(sessionID);
     for (const job of Array.from(jobs.values())) {
-      if (job.sessionID === sessionID) jobs.delete(job.id);
+      if (job.sessionID === sessionID || job.childSessionID === sessionID) jobs.delete(job.id);
     }
     for (const [shellID, sid] of Array.from(shells.entries())) {
       if (sid === sessionID) shells.delete(shellID);
+    }
+    for (const [inboxID, item] of Array.from(inbox.entries())) {
+      if (item.sessionID === sessionID) inbox.delete(inboxID);
     }
     const cached = sessions.get(sessionID);
     sessions.delete(sessionID);
@@ -546,8 +687,9 @@ export function createStateTracker(ctx, _options = {}) {
 
   /**
    * settled（输出就绪）判定：
-   * 1. 本会话不在运行；2. 无未决权限；3. 无活跃后代；
-   * 4. 无运行中的后台 job/shell；5. outcome=succeeded；6. 存在最终 assistant 文本输出。
+   * 1. 本会话不在运行；2. 无未决权限；3. 无待投递 inbox 消息；
+   * 4. 无待回答表单；5. 无活跃后代；6. 无运行中的后台 job/shell；
+   * 7. outcome=succeeded；8. 存在最终 assistant 文本输出；9. 无待处理的 session.synthetic。
    */
   async function isSettledDetailed(sessionID, providedInfo) {
     const no = (reason) => ({ settled: false, reason });
@@ -562,11 +704,25 @@ export function createStateTracker(ctx, _options = {}) {
     if (isTimeBusy(fresh?.time)) {
       return no("session.time.busy 晚于 idle（或 idle 缺失），仍在运行");
     }
+    if (syntheticPending.has(sessionID)) {
+      return no("收到新的 synthetic 消息，等待新一轮执行");
+    }
 
     // 2) 未决权限
     if (hasPendingPermissions(sessionID)) return no("存在未处理的权限请求");
 
-    // 3) 后代会话检查（递归，深度上限 5）
+    // 3) 待投递/未消费的 inbox 消息
+    if (hasPendingInbox(sessionID)) {
+      return no(`存在未投递/未处理的 inbox 消息（${pendingInboxCount(sessionID)} 条）`);
+    }
+
+    // 4) 待回答的表单/问题
+    const pendingForms = await getPendingFormsCount(sessionID);
+    if (pendingForms > 0) {
+      return no(`存在未回答的表单/问题（${pendingForms} 个）`);
+    }
+
+    // 5) 后代会话检查（递归，深度上限 5）
     const descendants = await getDescendants(sessionID, { rootInfo: fresh });
     const descendantIds = new Set(descendants.map((d) => d.id));
     for (const d of descendants) {
@@ -580,21 +736,26 @@ export function createStateTracker(ctx, _options = {}) {
       if (hasRunningShell(d.id)) return no(`后代会话 ${d.id} 有运行中的 shell`);
     }
 
-    // 4) 本会话及后代的后台 job / shell
+    // 6) 本会话及后代的后台 job / shell（含 childSessionID 归属）
     for (const job of jobs.values()) {
-      if (job.sessionID === sessionID || descendantIds.has(job.sessionID)) {
+      if (
+        job.sessionID === sessionID ||
+        job.childSessionID === sessionID ||
+        descendantIds.has(job.sessionID) ||
+        (job.childSessionID && descendantIds.has(job.childSessionID))
+      ) {
         return no(`存在运行中的后台 job ${job.id}（kind=${job.kind || "unknown"}）`);
       }
     }
     if (hasRunningShell(sessionID)) return no("存在运行中的 shell");
 
-    // 5) outcome 必须为 succeeded
+    // 7) outcome 必须为 succeeded
     const outcome = outcomes.get(sessionID) ?? fresh?.outcome ?? null;
     if (outcome !== "succeeded") {
       return no(`outcome 不是 succeeded（当前：${outcome ?? "未知"}）`);
     }
 
-    // 6) 最终 assistant 文本输出 + shell 消息兜底检查
+    // 8) 最终 assistant 文本输出 + shell 消息兜底检查
     try {
       const raw = await ctx.session.context({ sessionID });
       const messages = normalizeMessages(raw);
@@ -627,6 +788,12 @@ export function createStateTracker(ctx, _options = {}) {
 
   async function getStatusDetails(sessionID, opts = {}) {
     const { includeDescendants = false, includeOutput = true } = opts;
+    // 尽量刷新待处理权限，使 pendingPermissions 返回准确（不可用时忽略）
+    try {
+      await refreshPendingPermissions(sessionID);
+    } catch (err) {
+      log(ctx, `刷新待处理权限失败 ${sessionID}:`, err?.message || err);
+    }
     let info = await refreshSession(sessionID);
     if (!info) {
       const cached = sessions.get(sessionID);
@@ -705,6 +872,14 @@ export function createStateTracker(ctx, _options = {}) {
       ? await fetchModelInfoFor(modelResolution.model, directory)
       : null;
 
+    const failureReason =
+      lastErrors.get(sessionID) ??
+      (contextMessages ? findLatestAssistantError(contextMessages) : null) ??
+      null;
+    const interruptReason = lastInterruptReasons.get(sessionID) ?? null;
+    const pendingPermissionsForSession = getPendingPermissions(sessionID);
+    const project = describeProject(ctx, info);
+
     return {
       sessionID,
       title: info?.title || "(无标题)",
@@ -714,12 +889,18 @@ export function createStateTracker(ctx, _options = {}) {
       modelName: modelInfo?.name ?? null,
       modelLimit: modelInfo?.limit ?? null,
       directory,
+      ...project,
       state: derived.state,
       outcome: derived.outcome,
+      failureReason,
+      interruptReason,
       settled,
       settledReason,
       permissionWaiting: hasPendingPermissions(sessionID),
       pendingPermissionCount: pendingPermissionCount(sessionID),
+      pendingPermissions: pendingPermissionsForSession,
+      pendingInboxCount: pendingInboxCount(sessionID),
+      pendingFormsCount: await getPendingFormsCount(sessionID),
       createdAt: info?.time?.created ?? null,
       updatedAt: info?.time?.updated ?? null,
       busy: isTimeBusy(info?.time),
@@ -780,13 +961,23 @@ export function createStateTracker(ctx, _options = {}) {
         ? (latestInputContext / contextLimit) * 100
         : null;
 
+    const failureReason =
+      base.failureReason ??
+      lastErrors.get(sessionID) ??
+      (messages ? findLatestAssistantError(messages) : null) ??
+      null;
+    const interruptReason = base.interruptReason ?? lastInterruptReasons.get(sessionID) ?? null;
+
     return {
       ...base,
+      ...describeProject(ctx, info),
       parentID: info.parentID ?? null,
       model: modelRef,
       modelSource: modelResolution.source,
       modelName: modelInfo?.name ?? null,
       modelLimit: modelInfo?.limit ?? null,
+      failureReason,
+      interruptReason,
       cumulativeTokens,
       cost,
       latestCall,
@@ -812,6 +1003,11 @@ export function createStateTracker(ctx, _options = {}) {
     const type = typeof ev.type === "string" ? ev.type : "";
     const data = ev.data && typeof ev.data === "object" ? ev.data : {};
     let watchEvent = ev;
+    // 所有状态更新与 watch 事件处理完成后再触发 settled 检查（避免被同一事件取消）
+    const settledTargets = new Set();
+    const addSettledTarget = (id) => {
+      if (id) settledTargets.add(id);
+    };
 
     switch (type) {
       case "session.created": {
@@ -866,11 +1062,41 @@ export function createStateTracker(ctx, _options = {}) {
         forgetSession(id);
         break;
       }
+      case "session.renamed": {
+        const id = data.sessionID || data.id;
+        if (!id) break;
+        const cached = sessions.get(id);
+        if (cached) {
+          sessions.set(id, { ...cached, title: data.title ?? cached.title });
+        } else if (data.title !== undefined) {
+          cacheSession({ id, title: data.title });
+        }
+        if (supervisorIds.has(id) || sessions.get(id)?.agent === "supervisor") {
+          await checkSupervisorTitle(id);
+        }
+        break;
+      }
+      case "session.moved": {
+        const id = data.sessionID || data.id;
+        if (!id) break;
+        const cached = sessions.get(id);
+        const patch = { id };
+        if (data.location !== undefined) patch.location = data.location;
+        if (data.projectID !== undefined) patch.projectID = data.projectID;
+        if (data.subpath !== undefined) patch.subpath = data.subpath;
+        if (data.directory !== undefined) patch.directory = data.directory;
+        if (cached) sessions.set(id, { ...cached, ...patch });
+        else cacheSession(patch);
+        break;
+      }
       case "session.execution.started": {
         const id = data.sessionID || data.id;
         if (!id) break;
         running.add(id);
         outcomes.delete(id); // 新一轮执行开始，清除上一轮结果
+        lastErrors.delete(id);
+        lastInterruptReasons.delete(id);
+        syntheticPending.delete(id);
         if (supervisorIds.has(id) || sessions.get(id)?.agent === "supervisor") {
           await checkSupervisorTitle(id);
         }
@@ -881,9 +1107,11 @@ export function createStateTracker(ctx, _options = {}) {
         if (!id) break;
         running.delete(id);
         outcomes.set(id, "succeeded");
+        syntheticPending.delete(id);
         if (supervisorIds.has(id) || sessions.get(id)?.agent === "supervisor") {
           await checkSupervisorTitle(id);
         }
+        addSettledTarget(id);
         break;
       }
       case "session.execution.failed": {
@@ -891,6 +1119,17 @@ export function createStateTracker(ctx, _options = {}) {
         if (!id) break;
         running.delete(id);
         outcomes.set(id, "failed");
+        syntheticPending.delete(id);
+        const reason = formatErrorReason(data.error ?? data.reason);
+        if (reason) lastErrors.set(id, reason);
+        break;
+      }
+      case "session.step.failed": {
+        const id = data.sessionID || data.sessionId || data.sessionID;
+        if (!id) break;
+        const reason = formatErrorReason(data.error ?? data.reason);
+        if (reason) lastErrors.set(id, reason);
+        // 不改变 outcome
         break;
       }
       case "session.execution.interrupted": {
@@ -898,27 +1137,93 @@ export function createStateTracker(ctx, _options = {}) {
         if (!id) break;
         running.delete(id);
         outcomes.set(id, "interrupted");
+        syntheticPending.delete(id);
+        const reason = formatErrorReason(data.reason ?? data.error);
+        if (reason) lastInterruptReasons.set(id, reason);
+        break;
+      }
+      case "session.synthetic": {
+        // 宿主向目标注入 synthetic 消息（如 background-result）：即将开始新一轮，避免误报 settled
+        const id = data.sessionID || data.sessionId || data.id;
+        if (!id) break;
+        syntheticPending.add(id);
+        break;
+      }
+      case "session.inbox.enqueued": {
+        const inboxID = data.inboxID ?? data.id ?? data.item?.id;
+        const sessionID = data.sessionID || data.sessionId || data.sessions?.sessionID;
+        if (!inboxID || !sessionID) {
+          log(ctx, "忽略无法解析的 session.inbox.enqueued 事件:", ev?.id);
+          break;
+        }
+        const item = data.item && typeof data.item === "object" ? data.item : {};
+        inbox.set(inboxID, {
+          sessionID,
+          delivery: item.delivery ?? data.delivery ?? null,
+          kind: item.kind ?? item.type ?? null,
+        });
+        break;
+      }
+      case "session.inbox.delivered":
+      case "session.inbox.cancelled": {
+        const inboxID = data.inboxID ?? data.id;
+        const prev = inboxID ? inbox.get(inboxID) : null;
+        const sessionID = data.sessionID || data.sessionId || prev?.sessionID || null;
+        if (inboxID) inbox.delete(inboxID);
+        if (sessionID && type === "session.inbox.cancelled") addSettledTarget(sessionID);
+        break;
+      }
+      case "session.inbox.delivery.changed": {
+        const inboxID = data.inboxID ?? data.id;
+        if (inboxID && inbox.has(inboxID)) {
+          const rec = inbox.get(inboxID);
+          inbox.set(inboxID, {
+            ...rec,
+            delivery: data.delivery ?? rec.delivery ?? null,
+          });
+        }
         break;
       }
       case "permission.asked": {
         const sessionID = data.sessionID || data.sessionId;
         if (!sessionID) break;
-        const permissionID = getPermissionRequestId(ev, data, sessionID);
-        pendingPermissions.set(permissionID, sessionID);
+        const reqData =
+          data.request && typeof data.request === "object"
+            ? { ...data, ...data.request }
+            : data;
+        const permissionID = getPermissionRequestId(ev, reqData, sessionID);
+        const prev = pendingPermissions.get(permissionID) || null;
+        pendingPermissions.set(permissionID, {
+          id: permissionID,
+          sessionID,
+          action:
+            typeof reqData.action === "string"
+              ? reqData.action
+              : typeof reqData.permission === "string"
+                ? reqData.permission
+                : (prev?.action ?? null),
+          resources: normalizePermissionResources(reqData.resources ?? prev?.resources),
+          save: reqData.save ?? prev?.save ?? null,
+          metadata: reqData.metadata ?? prev?.metadata ?? null,
+          source: reqData.source ?? prev?.source ?? null,
+          message:
+            typeof reqData.message === "string" ? reqData.message : (prev?.message ?? null),
+          askedAt: prev?.askedAt ?? Date.now(),
+        });
         break;
       }
       case "permission.replied": {
         const permissionID = data.id || data.permissionID || data.requestID;
         // 先根据权限 ID 找回所属会话，供 watch 清除 permission-waiting 去重标记
         let sessionID = data.sessionID || data.sessionId || null;
-        if (!sessionID && permissionID && pendingPermissions.has(permissionID)) {
-          sessionID = pendingPermissions.get(permissionID);
-        }
+        const record = permissionID ? pendingPermissions.get(permissionID) : null;
+        if (!sessionID && record) sessionID = record.sessionID;
         if (permissionID && pendingPermissions.has(permissionID)) {
           pendingPermissions.delete(permissionID);
         } else if (sessionID) {
           clearPermissionsForSession(sessionID);
         }
+        if (sessionID) addSettledTarget(sessionID);
         if (sessionID && !data.sessionID) {
           watchEvent = { ...ev, data: { ...data, sessionID } };
         }
@@ -931,16 +1236,27 @@ export function createStateTracker(ctx, _options = {}) {
         const sessionID = rawInfo.sessionID || rawInfo.sessionId || data.sessionID || prev?.sessionID || null;
         const status = typeof rawInfo.status === "string" ? rawInfo.status : "";
         const kind = rawInfo.kind || rawInfo.type || null;
+        const childSessionID =
+          rawInfo.childSessionID ?? rawInfo.childSessionId ?? prev?.childSessionID ?? null;
         if (!jobID || !sessionID || !status) {
           log(ctx, "忽略无法解析的 experimental.job.updated 事件:", ev?.id, "data keys=", Object.keys(data));
           break;
         }
         if (status === "running") {
-          jobs.set(jobID, { id: jobID, sessionID, status, kind });
+          jobs.set(jobID, {
+            id: jobID,
+            sessionID,
+            status,
+            kind,
+            childSessionID,
+            title: typeof rawInfo.title === "string" ? rawInfo.title : (prev?.title ?? null),
+            command: typeof rawInfo.command === "string" ? rawInfo.command : (prev?.command ?? null),
+          });
         } else {
           jobs.delete(jobID);
         }
-        await triggerSettledCheck(sessionID);
+        addSettledTarget(sessionID);
+        if (childSessionID) addSettledTarget(childSessionID);
         break;
       }
       case "session.shell.started":
@@ -971,7 +1287,7 @@ export function createStateTracker(ctx, _options = {}) {
             }
           }
         }
-        if (sessionID) await triggerSettledCheck(sessionID);
+        if (sessionID) addSettledTarget(sessionID);
         break;
       }
       case "session.status": {
@@ -986,7 +1302,7 @@ export function createStateTracker(ctx, _options = {}) {
           running.add(id);
         } else if (status === "idle" || status === "completed" || status === "settled") {
           running.delete(id);
-          await triggerSettledCheck(id);
+          addSettledTarget(id);
         }
         break;
       }
@@ -1006,10 +1322,9 @@ export function createStateTracker(ctx, _options = {}) {
       logError(ctx, `watch 事件处理失败 ${type}:`, err);
     }
 
-    // 执行成功（以及后续 job/shell 结束）触发 settled 检查
-    if (type === "session.execution.succeeded") {
-      const id = data.sessionID || data.id;
-      if (id) await triggerSettledCheck(id);
+    // 执行成功（以及后续 job/shell 结束、inbox 取消、权限回复）再触发 settled 检查
+    for (const target of settledTargets) {
+      await triggerSettledCheck(target);
     }
   }
 
@@ -1082,8 +1397,15 @@ export function createStateTracker(ctx, _options = {}) {
     hasPendingPermissions,
     pendingPermissionCount,
     getPendingPermissionIds,
+    getPendingPermissions,
+    getPendingPermission,
+    clearPendingPermission,
+    refreshPendingPermissions,
     hasRunningJobFor,
     hasRunningShell,
+    hasPendingInbox,
+    pendingInboxCount,
+    describeProject: (info) => describeProject(ctx, info),
     // supervisor 会话标题固定
     ensureSupervisorTitle: enforceSupervisorTitleFor,
     scanSupervisorSessions,
@@ -1099,6 +1421,10 @@ export function createStateTracker(ctx, _options = {}) {
         children: new Map(Array.from(children.entries()).map(([k, v]) => [k, new Set(v)])),
         jobs: new Map(jobs),
         shells: new Map(shells),
+        inbox: new Map(inbox),
+        lastErrors: new Map(lastErrors),
+        lastInterruptReasons: new Map(lastInterruptReasons),
+        syntheticPending: new Set(syntheticPending),
         supervisorIds: new Set(supervisorIds),
       };
     },

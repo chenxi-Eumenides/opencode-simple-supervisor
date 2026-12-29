@@ -16,6 +16,7 @@ import {
   formatMessageLine,
   formatRecentMessages,
   formatStatusDetails,
+  formatSessionDetails,
   formatSessionList,
   filterOutSupervisorSessions,
   formatWatchEventMessage,
@@ -26,6 +27,10 @@ import {
   normalizeAgentList,
   normalizeMessages,
   formatTime,
+  formatErrorReason,
+  findLatestAssistantError,
+  formatModelIdForDisplay,
+  formatPermissionRequestLines,
 } from "../../src/format.js";
 
 test("parseModel 解析 provider/model 与 variant", () => {
@@ -438,4 +443,274 @@ test("formatStatusDetails 模型 ID 兜底：无法解析显示 未知（不显�
   });
   assert.ok(text.includes("模型 ID: 未知"), text);
   assert.ok(!text.includes("（未指定）"), text);
+});
+
+test("formatErrorReason 支持多种错误形状且不输出 [object Object]", () => {
+  assert.equal(formatErrorReason(null), null);
+  assert.equal(formatErrorReason(undefined), null);
+  assert.equal(formatErrorReason(""), null);
+  assert.equal(formatErrorReason("  plain error  "), "plain error");
+  assert.equal(formatErrorReason(new Error("boom")), "boom");
+  assert.equal(
+    formatErrorReason({ type: "APIError", message: "rate limited", status: 429 }),
+    "APIError: rate limited (status=429)",
+  );
+  assert.equal(
+    formatErrorReason({ message: "too many", reason: "quota", retryAfterMs: 5000 }),
+    "too many (reason=quota, retryAfterMs=5000)",
+  );
+  assert.equal(
+    formatErrorReason({ message: "bad gateway", response: { status: 502, body: "upstream down" } }),
+    "bad gateway (status=502, body=upstream down)",
+  );
+  assert.equal(
+    formatErrorReason({ error: { type: "ProviderError", message: "nested failure" } }),
+    "ProviderError: nested failure",
+  );
+  const fromJson = formatErrorReason({ code: 42 });
+  assert.ok(fromJson && fromJson.includes("42") && !fromJson.includes("[object Object]"));
+  const long = formatErrorReason("x".repeat(600));
+  assert.ok(long.length < 600 && long.includes("已截断"));
+  // 嵌套 Error 对象
+  assert.equal(formatErrorReason({ error: new Error("inner boom") }), "inner boom");
+});
+
+test("findLatestAssistantError 逆序查找 assistant 错误", () => {
+  const messages = [
+    { type: "assistant", error: { message: "old failure" } },
+    { type: "user", text: "hi" },
+    { type: "assistant", content: [{ type: "text", text: "ok" }] },
+    { type: "assistant", error: { type: "APIError", message: "rate limited", status: 429 } },
+  ];
+  assert.equal(findLatestAssistantError(messages), "APIError: rate limited (status=429)");
+  // finish=error 且有文本
+  assert.equal(
+    findLatestAssistantError([
+      { type: "assistant", finish: "error", content: [{ type: "text", text: "模型调用失败" }] },
+    ]),
+    "模型调用失败",
+  );
+  assert.equal(findLatestAssistantError([{ type: "assistant", error: { message: "x" } }, { type: "user", text: "y" }]), "x");
+  assert.equal(findLatestAssistantError([{ type: "assistant", content: [{ type: "text", text: "ok" }] }]), null);
+  assert.equal(findLatestAssistantError(null), null);
+});
+
+test("formatMessageLine / formatRecentMessages 展示 assistant 错误（即使无文本）", () => {
+  assert.equal(
+    formatMessageLine({ type: "assistant", error: { message: "rate limited" } }),
+    "[assistant] 失败：rate limited",
+  );
+  const withText = formatMessageLine({
+    type: "assistant",
+    content: [{ type: "text", text: "部分输出" }],
+    error: "boom",
+  });
+  assert.ok(withText.includes("[assistant]"));
+  assert.ok(withText.includes("部分输出"));
+  assert.ok(withText.includes("失败：boom"));
+
+  const out = formatRecentMessages({
+    sessionID: "ses_err",
+    title: "出错会话",
+    messages: [
+      { type: "user", text: "任务" },
+      { type: "assistant", error: { type: "APIError", message: "limit" } },
+    ],
+  });
+  assert.ok(out.includes("[assistant] 失败：APIError: limit"), out);
+});
+
+test("formatModelIdForDisplay 导出并兼容空值", () => {
+  assert.equal(formatModelIdForDisplay({ providerID: "p", id: "m" }, "Model M"), "p/m（Model M）");
+  assert.equal(formatModelIdForDisplay({ providerID: "p", id: "m" }), "p/m");
+  assert.equal(formatModelIdForDisplay(null), "未知");
+});
+
+test("formatPermissionRequestLines 输出完整权限请求字段", () => {
+  const lines = formatPermissionRequestLines({
+    id: "req_1",
+    action: "bash",
+    resources: ["rm -rf /tmp/x", { path: "/tmp/a" }, "third", "fourth"],
+    save: ["bash"],
+    metadata: { k: "v" },
+    source: { type: "tool", id: "t1", messageID: "m1" },
+    message: "执行脚本",
+  }).join("\n");
+  assert.ok(lines.includes("permission: bash (rm -rf /tmp/x, /tmp/a, third)"), lines);
+  assert.ok(lines.includes("request: req_1"), lines);
+  assert.ok(lines.includes("resources: rm -rf /tmp/x, /tmp/a, third, fourth"), lines);
+  assert.ok(lines.includes("save: bash"), lines);
+  assert.ok(lines.includes("message: 执行脚本"), lines);
+  assert.ok(lines.includes("source: tool id=t1 messageID=m1"), lines);
+  assert.ok(lines.includes('metadata: {"k":"v"}'), lines);
+  assert.ok(lines.includes("options: once（仅本次允许）/ always（总是允许）/ reject（拒绝）"), lines);
+});
+
+test("formatStatusDetails 展示失败/中断原因与模型默认来源", () => {
+  const base = {
+    sessionID: "ses_f",
+    title: "失败会话",
+    agent: "orchestrator",
+    model: { providerID: "p", id: "m" },
+    modelSource: "agent_default",
+    modelName: "Model M",
+    directory: "/tmp/demo",
+    state: "failed",
+    outcome: "failed",
+    settled: false,
+    permissionWaiting: false,
+    pendingPermissionCount: 0,
+    createdAt: 1,
+    updatedAt: 2,
+    descendantCount: 0,
+    activeDescendants: [],
+    lastOutputOmitted: true,
+  };
+  const text = formatStatusDetails({ ...base, failureReason: "APIError: boom (status=500)" });
+  assert.ok(text.includes("失败原因: APIError: boom (status=500)"), text);
+  assert.ok(text.includes("未显式指定"), text);
+  assert.ok(text.includes("来源: agent_default"), text);
+  assert.ok(text.includes("p/m（Model M）"), text);
+
+  const noReason = formatStatusDetails(base);
+  assert.ok(noReason.includes("失败原因: 未知（宿主未提供错误信息）"), noReason);
+
+  const interrupted = formatStatusDetails({
+    ...base,
+    state: "interrupted",
+    outcome: "interrupted",
+    modelSource: "session",
+    interruptReason: "用户取消",
+  });
+  assert.ok(interrupted.includes("中断原因: 用户取消"), interrupted);
+  assert.ok(!interrupted.includes("失败原因:"), interrupted);
+  // session 来源不标注“未显式指定”
+  assert.ok(!interrupted.includes("未显式指定"), interrupted);
+});
+
+test("formatSessionDetails 展示项目字段、失败原因、模型默认与权限请求摘要", () => {
+  const text = formatSessionDetails({
+    sessionID: "ses_d",
+    title: "详情会话",
+    state: "failed",
+    outcome: "failed",
+    settled: false,
+    agent: "orchestrator",
+    directory: "/work/proj/sub",
+    parentID: null,
+    projectName: "proj",
+    projectID: "prj_1",
+    workspace: "/work/proj",
+    subpath: "sub",
+    projectDirectory: "/work/proj",
+    sessionPath: "/work/proj/sub",
+    model: { providerID: "g", id: "global-m" },
+    modelSource: "global_default",
+    modelName: null,
+    modelLimit: null,
+    failureReason: "APIError: bad (status=500)",
+    cumulativeTokens: null,
+    cost: null,
+    latestCall: null,
+    latestInputContext: null,
+    contextLimit: null,
+    contextUsagePercent: null,
+    descendantCount: 0,
+    activeDescendants: [],
+    permissionWaiting: true,
+    pendingPermissionCount: 1,
+    pendingPermissions: [
+      { id: "req_1", action: "bash", resources: ["rm -rf /tmp/x"] },
+    ],
+  });
+  for (const expected of [
+    "所属项目: proj | projectID: prj_1",
+    "所属工作区: /work/proj | 会话路径: /work/proj/sub",
+    "项目目录: /work/proj",
+    "模型 ID: g/global-m | 模型名: 未知 | 上下文限制: 未知 | 来源: global_default（会话未显式指定，采用默认）",
+    "失败原因: APIError: bad (status=500)",
+    "权限等待: 是（待处理请求 1 个）",
+    "- bash (rm -rf /tmp/x) [request: req_1]",
+  ]) {
+    assert.ok(text.includes(expected), `缺少输出：${expected}\n实际：\n${text}`);
+  }
+
+  const unknownProject = formatSessionDetails({
+    sessionID: "ses_u",
+    title: "缺失字段",
+    state: "idle",
+    outcome: "succeeded",
+    settled: true,
+    model: null,
+    modelSource: null,
+  });
+  assert.ok(unknownProject.includes("所属项目: 未知 | projectID: 未知"), unknownProject);
+  assert.ok(unknownProject.includes("所属工作区: 未知 | 会话路径: 未知"), unknownProject);
+  assert.ok(unknownProject.includes("项目目录: 未知"), unknownProject);
+});
+
+test("formatWatchEventMessage settled/failed/interrupted/permission 新模板", () => {
+  const settled = formatWatchEventMessage({
+    event: "settled",
+    targetDetails: {
+      sessionID: "ses_t",
+      title: "目标任务",
+      state: "idle",
+      outcome: "succeeded",
+      settled: true,
+      lastOutput: { preview: "最终输出摘要" },
+    },
+  });
+  assert.ok(settled.includes("last_output_summary:"));
+  assert.ok(settled.includes("最终输出摘要"));
+  assert.ok(settled.includes("核对任务是否真正完成"));
+
+  const noOutput = formatWatchEventMessage({
+    event: "settled",
+    targetDetails: { sessionID: "ses_t", title: "目标任务", state: "idle", outcome: "succeeded", lastOutput: null },
+  });
+  assert.ok(noOutput.includes("无 assistant 文本输出"), noOutput);
+
+  const failed = formatWatchEventMessage({
+    event: "failed",
+    targetDetails: { sessionID: "ses_t", title: "任务", state: "failed", outcome: "failed", failureReason: "assistant failure" },
+    extra: { error: { type: "APIError", message: "boom", status: 500 } },
+  });
+  assert.ok(failed.includes("error: APIError: boom (status=500)"), failed);
+  assert.ok(failed.includes("failure_reason: assistant failure"), failed);
+
+  const interrupted = formatWatchEventMessage({
+    event: "interrupted",
+    targetDetails: { sessionID: "ses_t", title: "任务", state: "interrupted", outcome: "interrupted" },
+    extra: { reason: "user cancelled" },
+  });
+  assert.ok(interrupted.includes("reason: user cancelled"), interrupted);
+
+  // extra 缺字段时用 targetDetails.pendingPermissions 兜底
+  const permission = formatWatchEventMessage({
+    event: "permission-waiting",
+    targetDetails: {
+      sessionID: "ses_t",
+      title: "任务",
+      state: "permission-waiting",
+      outcome: null,
+      pendingPermissions: [
+        {
+          id: "req_fallback",
+          action: "edit",
+          resources: ["a.txt"],
+          save: ["edit"],
+          source: { type: "tool", id: "t1" },
+          message: "修改文件",
+        },
+      ],
+    },
+    extra: { requestID: "req_fallback" },
+  });
+  assert.ok(permission.includes("permission: edit (a.txt)"), permission);
+  assert.ok(permission.includes("request: req_fallback"), permission);
+  assert.ok(permission.includes("save: edit"), permission);
+  assert.ok(permission.includes("source: tool id=t1"), permission);
+  assert.ok(permission.includes("message: 修改文件"), permission);
+  assert.ok(permission.includes("supervisor_reply_permission(session_id=ses_t, request_id=req_fallback"), permission);
 });

@@ -9,6 +9,7 @@ import {
   getProjectNameFromDirectory,
   resolveSupervisorProjectName,
   buildSupervisorSessionTitle,
+  describeProject,
 } from "../../src/state.js";
 
 function createFakeCtx({
@@ -977,4 +978,503 @@ test("resolveDefaultModelForAgent：agent 默认优先，其次全局默认，�
     console.error = originalError;
   }
   assert.deepEqual(badResult, { model: null, source: null });
+});
+
+test("失败/中断原因：execution.failed、step.failed、interrupted 记录并在 status/details 返回", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_parent: baseParent() },
+    contexts: { ses_parent: ASSISTANT_TEXT },
+  });
+  const state = createStateTracker(ctx);
+  state.cacheSession(baseParent());
+
+  await state.handleEvent({
+    type: "session.execution.failed",
+    data: {
+      sessionID: "ses_parent",
+      error: { type: "APIError", message: "rate limited", status: 429 },
+    },
+  });
+  assert.deepEqual(state.deriveState("ses_parent"), { state: "failed", outcome: "failed" });
+  let details = await state.getStatusDetails("ses_parent", { includeOutput: false });
+  assert.equal(details.failureReason, "APIError: rate limited (status=429)");
+  assert.equal(details.outcome, "failed");
+  const detailsTool = await state.getSessionDetails("ses_parent");
+  assert.equal(detailsTool.failureReason, "APIError: rate limited (status=429)");
+
+  // started 清除上一轮错误
+  await state.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_parent" } });
+  assert.equal(state.getInternals().lastErrors.has("ses_parent"), false);
+  details = await state.getStatusDetails("ses_parent", { includeOutput: false });
+  assert.equal(details.failureReason, null);
+
+  // step.failed 记录原因但不改变 outcome
+  await state.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_parent" } });
+  await state.handleEvent({
+    type: "session.step.failed",
+    data: { sessionID: "ses_parent", assistantMessageID: "msg_1", error: { message: "tool crashed" } },
+  });
+  assert.deepEqual(state.deriveState("ses_parent"), { state: "idle", outcome: "succeeded" });
+  details = await state.getStatusDetails("ses_parent", { includeOutput: false });
+  assert.equal(details.failureReason, "tool crashed");
+
+  // interrupted 记录原因
+  await state.handleEvent({
+    type: "session.execution.interrupted",
+    data: { sessionID: "ses_parent", reason: "user aborted" },
+  });
+  details = await state.getStatusDetails("ses_parent", { includeOutput: false });
+  assert.equal(details.outcome, "interrupted");
+  assert.equal(details.interruptReason, "user aborted");
+});
+
+test("失败原因：消息中的 assistant error 在未收到事件 error 时作为兜底", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_parent: baseParent() },
+    contexts: {
+      ses_parent: [
+        { type: "user", text: "任务" },
+        { type: "assistant", error: { type: "APIError", message: "overloaded", status: 529 } },
+      ],
+    },
+  });
+  const state = createStateTracker(ctx);
+  state.cacheSession(baseParent());
+  await state.handleEvent({
+    type: "session.execution.failed",
+    data: { sessionID: "ses_parent" },
+  });
+  const details = await state.getStatusDetails("ses_parent", { includeOutput: true });
+  assert.equal(details.failureReason, "APIError: overloaded (status=529)");
+
+  const full = await state.getSessionDetails("ses_parent");
+  assert.equal(full.failureReason, "APIError: overloaded (status=529)");
+});
+
+test("inbox 事件阻止 settled；delivered/cancelled 后恢复，并统计 pendingInboxCount", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_parent: baseParent() },
+    contexts: { ses_parent: ASSISTANT_TEXT },
+  });
+  const state = createStateTracker(ctx);
+  state.cacheSession(baseParent());
+
+  await state.handleEvent({
+    type: "session.inbox.enqueued",
+    data: {
+      sessionID: "ses_parent",
+      inboxID: "ib_1",
+      item: { delivery: "queue", kind: "user" },
+    },
+  });
+  assert.equal(state.hasPendingInbox("ses_parent"), true);
+  assert.equal(state.pendingInboxCount("ses_parent"), 1);
+  let check = await state.isSettledDetailed("ses_parent");
+  assert.equal(check.settled, false);
+  assert.ok(check.reason.includes("inbox"), check.reason);
+
+  // delivered 移除后恢复
+  await state.handleEvent({
+    type: "session.inbox.delivered",
+    data: { sessionID: "ses_parent", inboxID: "ib_1" },
+  });
+  assert.equal(state.hasPendingInbox("ses_parent"), false);
+  check = await state.isSettledDetailed("ses_parent");
+  assert.equal(check.settled, true);
+
+  // cancelled 也会移除
+  await state.handleEvent({
+    type: "session.inbox.enqueued",
+    data: { sessionID: "ses_parent", inboxID: "ib_2", item: {} },
+  });
+  await state.handleEvent({
+    type: "session.inbox.cancelled",
+    data: { sessionID: "ses_parent", inboxID: "ib_2" },
+  });
+  assert.equal(state.pendingInboxCount("ses_parent"), 0);
+
+  // getStatusDetails 返回 pendingInboxCount
+  await state.handleEvent({
+    type: "session.inbox.enqueued",
+    data: { sessionID: "ses_parent", inboxID: "ib_3", item: {} },
+  });
+  const details = await state.getStatusDetails("ses_parent", { includeOutput: false });
+  assert.equal(details.pendingInboxCount, 1);
+});
+
+test("session.synthetic 后等待新一轮执行（阻止 settled），execution.started/succeeded 后清除", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_parent: baseParent() },
+    contexts: { ses_parent: ASSISTANT_TEXT },
+  });
+  const state = createStateTracker(ctx);
+  state.cacheSession(baseParent());
+  await state.handleEvent({ type: "session.synthetic", data: { sessionID: "ses_parent", text: "x" } });
+  assert.equal(state.getInternals().syntheticPending.has("ses_parent"), true);
+  let check = await state.isSettledDetailed("ses_parent");
+  assert.equal(check.settled, false);
+  assert.ok(check.reason.includes("synthetic"), check.reason);
+
+  await state.handleEvent({ type: "session.execution.started", data: { sessionID: "ses_parent" } });
+  assert.equal(state.getInternals().syntheticPending.has("ses_parent"), false);
+  await state.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_parent" } });
+  check = await state.isSettledDetailed("ses_parent");
+  assert.equal(check.settled, true);
+
+  // 再来一次 synthetic，succeeded 也会清除（兼容缺少 started 的情况）
+  await state.handleEvent({ type: "session.synthetic", data: { sessionID: "ses_parent" } });
+  assert.equal((await state.isSettledDetailed("ses_parent")).settled, false);
+  await state.handleEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_parent" } });
+  assert.equal((await state.isSettledDetailed("ses_parent")).settled, true);
+});
+
+test("待回答表单阻止 settled；空表单/异常时放行", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_parent: baseParent() },
+    contexts: { ses_parent: ASSISTANT_TEXT },
+  });
+  let formList = [{ id: "form_1" }];
+  let formError = null;
+  ctx.session.form = {
+    async list() {
+      if (formError) throw formError;
+      return { data: formList };
+    },
+  };
+  const state = createStateTracker(ctx);
+  state.cacheSession(baseParent());
+
+  let check = await state.isSettledDetailed("ses_parent");
+  assert.equal(check.settled, false);
+  assert.ok(check.reason.includes("表单"), check.reason);
+
+  formList = [];
+  check = await state.isSettledDetailed("ses_parent");
+  assert.equal(check.settled, true);
+
+  // 数组直接返回
+  formList = [{ id: "form_2" }];
+  ctx.session.form.list = async () => {
+    if (formError) throw formError;
+    return formList;
+  };
+  check = await state.isSettledDetailed("ses_parent");
+  assert.equal(check.settled, false);
+
+  // 异常忽略，不阻止
+  formError = new Error("form unavailable");
+  check = await state.isSettledDetailed("ses_parent");
+  assert.equal(check.settled, true);
+  const details = await state.getStatusDetails("ses_parent", { includeOutput: false });
+  assert.equal(typeof details.pendingFormsCount, "number");
+});
+
+test("job 的 childSessionID 归属也会阻止 settled", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_parent: baseParent() },
+    contexts: { ses_parent: ASSISTANT_TEXT },
+  });
+  const state = createStateTracker(ctx);
+  state.cacheSession(baseParent());
+
+  await state.handleEvent({
+    type: "experimental.job.updated",
+    data: {
+      info: {
+        id: "job_sub",
+        sessionID: "ses_other",
+        childSessionID: "ses_parent",
+        status: "running",
+        kind: "subagent",
+      },
+    },
+  });
+  const check = await state.isSettledDetailed("ses_parent");
+  assert.equal(check.settled, false);
+  assert.ok(check.reason.includes("job_sub"), check.reason);
+  assert.equal(state.hasRunningJobFor("ses_parent"), true);
+  const details = await state.getStatusDetails("ses_parent", { includeOutput: false });
+  assert.equal(details.settled, false);
+
+  await state.handleEvent({
+    type: "experimental.job.updated",
+    data: {
+      info: {
+        id: "job_sub",
+        sessionID: "ses_other",
+        childSessionID: "ses_parent",
+        status: "completed",
+        kind: "subagent",
+      },
+    },
+  });
+  assert.equal((await state.isSettledDetailed("ses_parent")).settled, true);
+});
+
+test("pendingPermissions 存完整记录；get/clear/refresh 与 replied 清理", async () => {
+  const ctx = createFakeCtx();
+  let listResult = { data: [] };
+  let listError = null;
+  const listCalls = [];
+  ctx.permission = {
+    async list(input) {
+      listCalls.push(input);
+      if (listError) throw listError;
+      return listResult;
+    },
+  };
+  const state = createStateTracker(ctx);
+  await state.handleEvent({
+    type: "permission.asked",
+    data: {
+      sessionID: "ses_p",
+      id: "req_1",
+      action: "bash",
+      resources: ["rm -rf /tmp/x"],
+      save: ["bash"],
+      metadata: { cwd: "/tmp" },
+      source: { type: "tool", id: "t1", messageID: "m1" },
+      message: "需要执行命令",
+    },
+  });
+  const record = state.getPendingPermission("req_1");
+  assert.ok(record);
+  assert.equal(record.sessionID, "ses_p");
+  assert.equal(record.action, "bash");
+  assert.deepEqual(record.resources, ["rm -rf /tmp/x"]);
+  assert.deepEqual(record.save, ["bash"]);
+  assert.deepEqual(record.metadata, { cwd: "/tmp" });
+  assert.deepEqual(record.source, { type: "tool", id: "t1", messageID: "m1" });
+  assert.equal(record.message, "需要执行命令");
+  assert.ok(typeof record.askedAt === "number");
+  assert.equal(state.getPendingPermissions().length, 1);
+  assert.equal(state.getPendingPermissions("ses_p").length, 1);
+  assert.equal(state.getPendingPermissions("other").length, 0);
+
+  // refresh：合并宿主列表（保留已有 richer 字段 + 补充新字段），移除已不在列表的记录
+  listResult = {
+    data: [{ id: "req_1", sessionID: "ses_p", action: "bash" }, { id: "req_2", sessionID: "ses_p", action: "edit", resources: ["a.txt"] }],
+  };
+  await state.refreshPendingPermissions("ses_p");
+  assert.equal(listCalls[0].sessionID, "ses_p");
+  const afterRefresh = state.getPendingPermission("req_1");
+  assert.equal(afterRefresh.message, "需要执行命令"); // 保留 richer 字段
+  assert.equal(afterRefresh.action, "bash");
+  assert.ok(state.getPendingPermission("req_2"));
+
+  listResult = { data: [{ id: "req_2", sessionID: "ses_p", action: "edit", resources: ["a.txt"] }] };
+  await state.refreshPendingPermissions("ses_p");
+  assert.equal(state.getPendingPermission("req_1"), null);
+  assert.ok(state.getPendingPermission("req_2"));
+
+  // refresh 失败忽略且不清空现有记录
+  listError = new Error("permission list unavailable");
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    await state.refreshPendingPermissions("ses_p");
+  } finally {
+    console.error = originalError;
+  }
+  assert.ok(state.getPendingPermission("req_2"));
+
+  // getStatusDetails 触发 refresh 并返回 pendingPermissions
+  listError = null;
+  listResult = { data: [{ id: "req_2", sessionID: "ses_p", action: "edit", resources: ["a.txt"] }] };
+  const ctx2 = createFakeCtx({
+    sessions: { ses_p: baseParent({ id: "ses_p" }) },
+    contexts: { ses_p: ASSISTANT_TEXT },
+  });
+  ctx2.permission = ctx.permission;
+  const state2 = createStateTracker(ctx2);
+  await state2.handleEvent({
+    type: "permission.asked",
+    data: { sessionID: "ses_p", id: "req_2", action: "edit", resources: ["a.txt"] },
+  });
+  const details = await state2.getStatusDetails("ses_p", { includeOutput: false });
+  assert.equal(details.pendingPermissions.length, 1);
+  assert.equal(details.pendingPermissions[0].id, "req_2");
+  assert.equal(details.pendingPermissionCount, 1);
+  assert.equal(details.permissionWaiting, true);
+
+  // clearPendingPermission
+  assert.equal(state2.clearPendingPermission("req_2"), true);
+  assert.equal(state2.getPendingPermission("req_2"), null);
+  assert.equal(state2.hasPendingPermissions("ses_p"), false);
+
+  // permission.replied 清理
+  await state2.handleEvent({
+    type: "permission.asked",
+    data: { sessionID: "ses_p", id: "req_3", action: "read", resources: ["b.txt"] },
+  });
+  assert.ok(state2.getPendingPermission("req_3"));
+  await state2.handleEvent({ type: "permission.replied", data: { sessionID: "ses_p", id: "req_3" } });
+  assert.equal(state2.getPendingPermission("req_3"), null);
+});
+
+test("pendingPermissions 兼容 permission.asked 的嵌套 request 与 requestID 字段", async () => {
+  const ctx = createFakeCtx();
+  const state = createStateTracker(ctx);
+  await state.handleEvent({
+    type: "permission.asked",
+    data: {
+      sessionID: "ses_p",
+      request: {
+        id: "req_nested",
+        action: "bash",
+        resources: ["ls"],
+        save: ["bash"],
+        metadata: { a: 1 },
+        source: { type: "tool", id: "t2" },
+        message: "nested msg",
+      },
+    },
+  });
+  const record = state.getPendingPermission("req_nested");
+  assert.ok(record);
+  assert.equal(record.action, "bash");
+  assert.deepEqual(record.resources, ["ls"]);
+  assert.equal(record.message, "nested msg");
+  assert.deepEqual(record.source, { type: "tool", id: "t2" });
+});
+
+test("describeProject 与 status/details 项目字段（同项目/跨项目/缺失降级）", async () => {
+  const ctx = {
+    location: {
+      directory: "/work/projA/sub",
+      project: { id: "prj_A", directory: "/work/projA", canonical: "/real/projA" },
+    },
+  };
+  // 与 ctx 同项目
+  assert.deepEqual(
+    describeProject(ctx, {
+      projectID: "prj_A",
+      location: { directory: "/work/projA/sub" },
+      subpath: "/nested/dir",
+    }),
+    {
+      projectID: "prj_A",
+      projectName: "projA",
+      projectDirectory: "/work/projA",
+      workspace: "/work/projA/sub",
+      subpath: "/nested/dir",
+      sessionPath: "/work/projA/sub/nested/dir",
+    },
+  );
+  // 跨项目：projectDirectory 取 workspace
+  const other = describeProject(ctx, {
+    projectID: "prj_B",
+    location: { directory: "/work/projB" },
+    subpath: null,
+  });
+  assert.equal(other.projectID, "prj_B");
+  assert.equal(other.projectDirectory, "/work/projB");
+  assert.equal(other.projectName, "projB");
+  assert.equal(other.sessionPath, "/work/projB");
+  assert.equal(other.subpath, null);
+  // canonical 兜底
+  const canonicalCtx = { location: { project: { id: "prj_C", canonical: "/real/projC" } } };
+  assert.equal(describeProject(canonicalCtx, { projectID: "prj_C" }).projectDirectory, "/real/projC");
+  // 无任何项目信息
+  assert.deepEqual(describeProject({}, null), {
+    projectID: null,
+    projectName: null,
+    projectDirectory: null,
+    workspace: null,
+    subpath: null,
+    sessionPath: null,
+  });
+
+  // status/details 返回并继承字段
+  const fakeCtx = createFakeCtx({
+    sessions: {
+      ses_a: baseParent({
+        id: "ses_a",
+        projectID: "prj_A",
+        subpath: "sub",
+        location: { directory: "/tmp/demo" },
+      }),
+    },
+    contexts: { ses_a: ASSISTANT_TEXT },
+  });
+  fakeCtx.location = {
+    directory: "/tmp/demo",
+    project: { id: "prj_A", directory: "/home/projA" },
+  };
+  const state = createStateTracker(fakeCtx);
+  const details = await state.getStatusDetails("ses_a", { includeOutput: false });
+  assert.equal(details.projectID, "prj_A");
+  assert.equal(details.projectName, "projA");
+  assert.equal(details.projectDirectory, "/home/projA");
+  assert.equal(details.workspace, "/tmp/demo");
+  assert.equal(details.subpath, "sub");
+  assert.equal(details.sessionPath, "/tmp/demo/sub");
+  const full = await state.getSessionDetails("ses_a");
+  assert.equal(full.projectID, "prj_A");
+  assert.equal(full.projectName, "projA");
+  assert.equal(full.projectDirectory, "/home/projA");
+  assert.equal(full.workspace, "/tmp/demo");
+  assert.equal(full.subpath, "sub");
+  assert.equal(full.sessionPath, "/tmp/demo/sub");
+});
+
+test("session.renamed / session.moved 更新缓存标题与位置信息", async () => {
+  const ctx = createFakeCtx();
+  const state = createStateTracker(ctx);
+  await state.handleEvent({
+    type: "session.created",
+    data: { sessionID: "ses_r", title: "旧标题", location: { directory: "/old/dir" } },
+  });
+  await state.handleEvent({
+    type: "session.renamed",
+    data: { sessionID: "ses_r", title: "新标题" },
+  });
+  assert.equal(state.peekSession("ses_r").title, "新标题");
+
+  await state.handleEvent({
+    type: "session.moved",
+    data: {
+      sessionID: "ses_r",
+      location: { directory: "/new/dir" },
+      projectID: "prj_new",
+      subpath: "sub",
+    },
+  });
+  const cached = state.peekSession("ses_r");
+  assert.deepEqual(cached.location, { directory: "/new/dir" });
+  assert.equal(cached.projectID, "prj_new");
+  assert.equal(cached.subpath, "sub");
+});
+
+test("forgetSession 也清理 lastErrors/interrupt/inbox/jobs(childSessionID)/synthetic", async () => {
+  const ctx = createFakeCtx();
+  const state = createStateTracker(ctx);
+  await state.handleEvent({ type: "session.created", data: { sessionID: "ses_x", title: "X" } });
+  await state.handleEvent({
+    type: "session.execution.failed",
+    data: { sessionID: "ses_x", error: { message: "boom" } },
+  });
+  await state.handleEvent({
+    type: "session.execution.interrupted",
+    data: { sessionID: "ses_x", reason: "stop" },
+  });
+  await state.handleEvent({
+    type: "session.inbox.enqueued",
+    data: { sessionID: "ses_x", inboxID: "ib_x", item: {} },
+  });
+  await state.handleEvent({
+    type: "experimental.job.updated",
+    data: {
+      info: { id: "job_x", sessionID: "ses_other", childSessionID: "ses_x", status: "running", kind: "subagent" },
+    },
+  });
+  await state.handleEvent({ type: "session.synthetic", data: { sessionID: "ses_x" } });
+  state.forgetSession("ses_x");
+  const internals = state.getInternals();
+  assert.equal(internals.lastErrors.has("ses_x"), false);
+  assert.equal(internals.lastInterruptReasons.has("ses_x"), false);
+  assert.equal(internals.inbox.size, 0);
+  assert.equal(internals.jobs.size, 0);
+  assert.equal(internals.syntheticPending.has("ses_x"), false);
+  assert.equal(state.hasPendingInbox("ses_x"), false);
 });

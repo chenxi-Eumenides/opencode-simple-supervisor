@@ -30,6 +30,12 @@ const TOOL_NAMES = [
   "supervisor_set_subagent_model",
   "supervisor_delete_session",
   "supervisor_watch",
+  "supervisor_get_capabilities",
+  "supervisor_rename_session",
+  "supervisor_list_watches",
+  "supervisor_reply_permission",
+  "supervisor_automation_create",
+  "supervisor_automation_list",
 ];
 
 function withEnv(key, value, fn) {
@@ -58,7 +64,7 @@ function writeAppendFile(rootDir, content, kind = "project") {
   return filePath;
 }
 
-test("buildSupervisorPrompt 包含 XML 分段、11 个工具与关键规则", () => {
+test("buildSupervisorPrompt 包含 XML 分段、17 个工具与关键规则", () => {
   const prompt = buildSupervisorPrompt();
   for (const tag of ["Role", "Tools", "Workflow", "StateAndCompletion", "Watch", "Reporting"]) {
     assert.ok(prompt.includes(`<${tag}>`), `缺少 <${tag}>`);
@@ -75,7 +81,11 @@ test("buildSupervisorPrompt 包含 XML 分段、11 个工具与关键规则", ()
   assert.ok(prompt.includes("不要编造"), "包含不得编造事实");
   assert.ok(prompt.includes("settled") && prompt.includes("候选信号"), "settled 只是候选信号");
   assert.ok(prompt.includes("不要报告完成"), "无法确认不报完成");
-  assert.ok(prompt.includes("watch 不会自动启用"), "watch 不会自动启用");
+  assert.ok(prompt.includes("自动添加 watch"), "发送/新建默认自动 watch");
+  assert.ok(prompt.includes("auto_watch=false"), "可关闭自动 watch");
+  assert.ok(prompt.includes("补齐缺失默认事件"), "已有 watch 规则补齐缺失默认事件");
+  assert.ok(prompt.includes("不删其他事件"), "保留其他事件/周期");
+  assert.ok(prompt.includes("supervisor_list_watches"), "列出 watch 工具");
   assert.ok(prompt.includes("推荐做法 > 告知用户你的决定"), "原则：推荐 > 告知 > 限制");
   assert.ok(prompt.includes("由你自行判断"), "工具使用/等待方式由 supervisor 判断");
   assert.ok(prompt.includes("结束回合等待通知"), "推荐开启 watch 并结束回合");
@@ -97,7 +107,40 @@ test("buildSupervisorPrompt 包含 XML 分段、11 个工具与关键规则", ()
   assert.ok(prompt.includes("supervisor_get_session_details"), "包含用量详情工具");
   assert.ok(prompt.includes("supervisor_list_models"), "包含模型列表工具");
   assert.ok(prompt.includes("supervisor_delete_session"), "包含删除会话工具");
-  assert.ok(prompt.includes("11 个 supervisor_* 工具"), "工具数量描述为 11");
+  assert.ok(prompt.includes("17 个 supervisor_* 工具"), "工具数量描述为 17");
+  assert.ok(prompt.includes("supervisor_get_capabilities"), "包含能力查询工具");
+  assert.ok(prompt.includes("supervisor_rename_session"), "包含重命名工具");
+  assert.ok(prompt.includes("supervisor_list_watches"), "包含列出 watch 工具");
+  assert.ok(prompt.includes("supervisor_reply_permission"), "包含权限回复工具");
+  assert.ok(prompt.includes("supervisor_automation_create"), "包含创建定时任务工具");
+  assert.ok(prompt.includes("supervisor_automation_list"), "包含列出定时任务工具");
+  assert.ok(prompt.includes("delivery"), "包含 delivery 说明");
+  assert.ok(prompt.includes("queue") && prompt.includes("steer"), "包含 queue/steer 语义");
+  assert.ok(prompt.includes("permission-waiting") && prompt.includes("decision"), "包含权限回复策略");
+  assert.ok(prompt.includes("不要擅自扩大权限") && prompt.includes("always"), "不擅自 always 提示");
+  assert.ok(prompt.includes("once") && prompt.includes("reject"), "权限决定选项");
+  assert.ok(prompt.includes("subagent"), "包含子代理委派提醒");
+  assert.ok(prompt.includes("大/可拆分任务"), "大任务提醒多委派子代理");
+  assert.ok(prompt.includes("小任务"), "小任务不强行提醒");
+  assert.ok(prompt.includes("不能重命名 supervisor 自身"), "不能重命名自身");
+  assert.ok(prompt.includes("定时任务是硬规则"), "定时任务硬规则");
+  assert.ok(prompt.includes("只有用户明确要求") || prompt.includes("用户明确要求或约定"), "automation 仅用户要求");
+  assert.ok(prompt.includes("last_output_summary"), "settled 通知带摘要说明");
+  for (const token of [
+    "include_children=false",
+    "limit=20",
+    "include_variants=true",
+    "include_disabled=false",
+    "include_status=true",
+    "dry_run=false",
+    "all=false",
+    "auto_watch=true",
+    "delivery=\"queue\"",
+    "include_descendants=false",
+    "last_assistant_only=false",
+  ]) {
+    assert.ok(prompt.includes(token), `工具参数默认值缺少 ${token}`);
+  }
   assert.ok(prompt.includes("不主动删除"), "包含不主动删除硬规则");
   assert.ok(prompt.includes("只有用户明确要求"), "包含只有用户明确要求才可删除");
   assert.ok(prompt.includes("不得自行"), "包含不得自行清理/删除");

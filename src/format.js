@@ -518,6 +518,127 @@ export function findLastAssistantText(messages) {
   return "";
 }
 
+/* -------------------------------------------------------------------------- */
+/* 失败原因提取与格式化                                                        */
+/* -------------------------------------------------------------------------- */
+
+const ERROR_REASON_MAX_CHARS = 300;
+
+/**
+ * 将任意形状的错误对象/字符串格式化为可读原因摘要：
+ * 兼容字符串、Error、{ type, message, status, reason, response: { body }, retryAfterMs }、嵌套 { error }。
+ * 禁止输出 [object Object]；过长截断到约 300 字符；无法提取时返回 null。
+ */
+export function formatErrorReason(error) {
+  if (error == null) return null;
+  if (typeof error === "string") {
+    const s = error.trim();
+    return s ? shorten(s, ERROR_REASON_MAX_CHARS) : null;
+  }
+  if (typeof error === "number" || typeof error === "boolean") return String(error);
+  if (typeof error !== "object") return null;
+
+  // 嵌套 { error: ... }
+  if (error.error != null && error.error !== error) {
+    const inner = formatErrorReason(error.error);
+    if (inner) return inner;
+  }
+
+  const typeName =
+    typeof error.type === "string" && error.type.trim()
+      ? error.type.trim()
+      : typeof error.name === "string" &&
+          error.name.trim() &&
+          error.name.trim() !== "Error"
+        ? error.name.trim()
+        : "";
+  const message = typeof error.message === "string" ? error.message.trim() : "";
+  const reason = typeof error.reason === "string" ? error.reason.trim() : "";
+
+  let bodyText = "";
+  const resp = error.response;
+  if (typeof resp === "string" && resp.trim()) {
+    bodyText = resp.trim();
+  } else if (resp && typeof resp === "object") {
+    if (typeof resp.body === "string" && resp.body.trim()) bodyText = resp.body.trim();
+    else if (typeof resp.message === "string" && resp.message.trim()) bodyText = resp.message.trim();
+    else if (resp.body != null) {
+      try {
+        bodyText = JSON.stringify(resp.body);
+      } catch {
+        bodyText = "";
+      }
+    }
+  }
+
+  let head = "";
+  if (typeName && message) {
+    head = message.toLowerCase().startsWith(typeName.toLowerCase())
+      ? message
+      : `${typeName}: ${message}`;
+  } else if (message) {
+    head = message;
+  } else if (typeName) {
+    head = typeName;
+  } else if (reason) {
+    head = reason;
+  } else if (bodyText) {
+    head = bodyText;
+  } else if (typeof error.error === "string" && error.error.trim()) {
+    head = error.error.trim();
+  } else {
+    try {
+      const json = JSON.stringify(error);
+      head = json && json !== "{}" ? json : "";
+    } catch {
+      head = "";
+    }
+  }
+  if (!head) return null;
+
+  const extras = [];
+  const status = error.status ?? error.statusCode ?? resp?.status ?? resp?.statusCode;
+  if (status != null && status !== "") extras.push(`status=${status}`);
+  if (reason && !head.includes(reason)) extras.push(`reason=${reason}`);
+  if (error.retryAfterMs != null && Number.isFinite(Number(error.retryAfterMs))) {
+    extras.push(`retryAfterMs=${error.retryAfterMs}`);
+  }
+  if (bodyText && !head.includes(bodyText)) extras.push(`body=${shorten(bodyText, 200)}`);
+
+  const text = extras.length > 0 ? `${head} (${extras.join(", ")})` : head;
+  return shorten(text, ERROR_REASON_MAX_CHARS);
+}
+
+// 从单条 assistant 消息提取错误原因（msg.error 或 finish 标记为错误且有文本）
+function assistantMessageErrorReason(msg) {
+  if (!msg || typeof msg !== "object" || msg.type !== "assistant") return null;
+  const fromError = formatErrorReason(msg.error);
+  if (fromError) return fromError;
+  const finish = typeof msg.finish === "string" ? msg.finish.trim().toLowerCase() : "";
+  if (finish === "error" || finish === "failed") {
+    const alt = formatErrorReason(msg.errorReason ?? msg.errorInfo ?? msg.message);
+    if (alt) return alt;
+    const text = extractAssistantText(msg) || (typeof msg.text === "string" ? msg.text : "");
+    if (text.trim() !== "") return shorten(text.trim(), ERROR_REASON_MAX_CHARS);
+    return "未知错误（finish=error）";
+  }
+  return null;
+}
+
+/**
+ * 逆序查找最近一条带错误的 assistant 消息，返回格式化后的错误原因；找不到返回 null。
+ */
+export function findLatestAssistantError(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const msg = list[i];
+    if (!msg || msg.type !== "assistant") continue;
+    const reason = assistantMessageErrorReason(msg);
+    if (reason) return reason;
+  }
+  return null;
+}
+
 // 格式化单条消息；无有效内容时返回 null（调用方跳过）
 export function formatMessageLine(msg, { maxChars = 2000 } = {}) {
   if (!msg || typeof msg !== "object") return null;
@@ -532,10 +653,15 @@ export function formatMessageLine(msg, { maxChars = 2000 } = {}) {
   if (type === "assistant") {
     const text = extractAssistantText(msg);
     const tools = extractAssistantToolNames(msg);
+    const errorReason = assistantMessageErrorReason(msg);
+    if (text.trim() === "" && tools.length === 0) {
+      // 即使没有文本/工具，错误也必须展示
+      return errorReason ? `[assistant] 失败：${errorReason}` : null;
+    }
     const blocks = [];
     if (text.trim() !== "") blocks.push(shorten(text, maxChars));
     if (tools.length > 0) blocks.push(tools.map((n) => `[tool: ${n}]`).join(" "));
-    if (blocks.length === 0) return null;
+    if (errorReason) blocks.push(`失败：${errorReason}`);
     return `[assistant]\n${blocks.join("\n")}`;
   }
 
@@ -616,22 +742,43 @@ export function filterOutSupervisorSessions(sessions) {
   return { sessions: kept, ignoredCount };
 }
 
-export function formatSessionListEntry(session, stateResult) {
+export function formatSessionListEntry(session, stateResult, options = {}) {
   if (!session || typeof session !== "object") return "";
   const state = stateResult?.state || "unknown";
+  const outcome = stateResult?.outcome ?? session.outcome ?? "-";
   const title = typeof session.title === "string" && session.title.trim() ? session.title : "(无标题)";
   const id = session.id || "(未知ID)";
   const updated = formatTime(session.time?.updated);
   const dir = session.location?.directory || "-";
+  const modelRef = normalizeModelRef(options.model ?? session.model);
+  const modelSource = options.modelSource ?? "session";
+  let modelText = "未知";
+  if (modelRef) {
+    modelText = formatModel(modelRef);
+    if (FALLBACK_MODEL_SOURCES.has(modelSource)) {
+      modelText += `（默认: ${modelSource}）`;
+    }
+  }
+  const project = options.project && typeof options.project === "object" ? options.project : {};
+  const projectName =
+    typeof project.projectName === "string" && project.projectName.trim()
+      ? project.projectName.trim()
+      : null;
+  const projectID = project.projectID ?? session.projectID ?? null;
+  const projectText =
+    projectName || projectID ? `${projectName || "未知"} (${projectID || "未知"})` : "未知";
   return [
     `- [${state}] ${title} (${id})`,
-    `  agent=${session.agent ?? "-"} | model=${formatModel(session.model)} | updated=${updated} | dir=${dir}`,
+    `  agent=${session.agent ?? "-"} | outcome=${outcome} | model=${modelText} | updated=${updated}`,
+    `  project=${projectText} | dir=${dir}`,
   ].join("\n");
 }
 
 export function formatSessionList({
   sessions = [],
   stateOf,
+  projectOf,
+  modelOf,
   directory,
   project,
   filter,
@@ -652,17 +799,38 @@ export function formatSessionList({
   }
   for (const s of sessions) {
     const st = stateOf ? stateOf(s) : { state: "unknown", outcome: null };
-    lines.push(formatSessionListEntry(s, st));
+    const projectInfo = projectOf ? projectOf(s) : undefined;
+    const modelInfo = modelOf ? modelOf(s) : null;
+    lines.push(
+      formatSessionListEntry(s, st, {
+        project: projectInfo,
+        model: modelInfo?.model,
+        modelSource: modelInfo?.source,
+      }),
+    );
   }
   return lines.join("\n");
 }
 
-function formatModelIdForDisplay(modelRef, modelName) {
+export function formatModelIdForDisplay(modelRef, modelName) {
   const normalized = normalizeModelRef(modelRef);
   if (!normalized) return "未知";
   const id = formatModel(normalized);
   const name = typeof modelName === "string" && modelName.trim() ? modelName.trim() : null;
   return name ? `${id}（${name}）` : id;
+}
+
+// 非 session 显式指定的模型来源：展示时注明“未显式指定/回退”
+const FALLBACK_MODEL_SOURCES = new Set(["agent_default", "global_default", "latest_message"]);
+
+function formatStatusModelLabel(d) {
+  const normalized = normalizeModelRef(d?.model);
+  if (!normalized) return "未知";
+  const label = formatModelIdForDisplay(normalized, d.modelName);
+  if (FALLBACK_MODEL_SOURCES.has(d.modelSource)) {
+    return `${label}（未显式指定，采用默认/推断；来源: ${d.modelSource}）`;
+  }
+  return label;
 }
 
 export function formatStatusDetails(d, { includeDescendants = false } = {}) {
@@ -675,13 +843,19 @@ export function formatStatusDetails(d, { includeDescendants = false } = {}) {
     }`,
   );
   lines.push(
-    `agent: ${d.agent ?? "-"} | 模型 ID: ${formatModelIdForDisplay(d.model, d.modelName)} | directory: ${
+    `agent: ${d.agent ?? "-"} | 模型 ID: ${formatStatusModelLabel(d)} | directory: ${
       d.directory ?? "-"
     }`,
   );
   lines.push(
     `最近活动: ${formatTime(d.updatedAt)}${d.busy ? " (busy)" : ""} | 创建: ${formatTime(d.createdAt)}`,
   );
+  if (d.outcome === "failed") {
+    lines.push(`失败原因: ${d.failureReason || "未知（宿主未提供错误信息）"}`);
+  }
+  if (d.outcome === "interrupted" && d.interruptReason) {
+    lines.push(`中断原因: ${d.interruptReason}`);
+  }
   if (d.permissionWaiting) {
     lines.push(`权限等待: 是（待处理请求 ${d.pendingPermissionCount ?? "?"} 个）`);
   } else {
@@ -740,6 +914,14 @@ export function formatSessionDetails(d) {
       d.settled === true ? "true" : d.settled === false ? "false" : "未知"
     }`,
   );
+  const unknown = (value) => (value == null || value === "" ? "未知" : value);
+  lines.push(
+    `所属项目: ${unknown(d.projectName)} | projectID: ${unknown(d.projectID)}`,
+  );
+  lines.push(
+    `所属工作区: ${unknown(d.workspace)} | 会话路径: ${unknown(d.sessionPath)}`,
+  );
+  lines.push(`项目目录: ${unknown(d.projectDirectory)}`);
   lines.push(
     `agent: ${d.agent ?? "未知"} | directory: ${d.directory ?? "未知"} | 父会话: ${
       d.parentID ?? "（无）"
@@ -750,11 +932,19 @@ export function formatSessionDetails(d) {
   const limitText = modelLimit
     ? `context=${fmtCount(modelLimit.context)} | input=${fmtCount(modelLimit.input)} | output=${fmtCount(modelLimit.output)}`
     : "未知";
+  const modelSource = d.modelSource ?? "未知";
+  const sourceSuffix = FALLBACK_MODEL_SOURCES.has(d.modelSource)
+    ? "（会话未显式指定，采用默认）"
+    : "";
   lines.push(
-    `模型 ID: ${formatModelIdForDisplay(d.model)} | 模型名: ${d.modelName ?? "未知"} | 上下文限制: ${limitText} | 来源: ${
-      d.modelSource ?? "未知"
-    }`,
+    `模型 ID: ${formatModelIdForDisplay(d.model)} | 模型名: ${d.modelName ?? "未知"} | 上下文限制: ${limitText} | 来源: ${modelSource}${sourceSuffix}`,
   );
+  if (d.outcome === "failed") {
+    lines.push(`失败原因: ${d.failureReason || "未知（宿主未提供错误信息）"}`);
+  }
+  if (d.outcome === "interrupted" && d.interruptReason) {
+    lines.push(`中断原因: ${d.interruptReason}`);
+  }
 
   const cumulative = d.cumulativeTokens || null;
   if (cumulative) {
@@ -801,6 +991,21 @@ export function formatSessionDetails(d) {
   lines.push(
     `子会话: 共 ${d.descendantCount ?? 0} 个，活跃 ${activeCount} 个 | 权限等待: ${waiting}`,
   );
+  if (d.permissionWaiting && Array.isArray(d.pendingPermissions) && d.pendingPermissions.length > 0) {
+    const shown = d.pendingPermissions.slice(0, 3);
+    for (const rec of shown) {
+      const action = typeof rec?.action === "string" && rec.action.trim() ? rec.action.trim() : "unknown";
+      const resources = normalizePermissionResources(rec?.resources)
+        .slice(0, 3)
+        .map(formatResourceItem)
+        .join(", ");
+      const reqId = rec?.id ?? rec?.requestID ?? "?";
+      lines.push(`  - ${action}${resources ? ` (${resources})` : ""} [request: ${reqId}]`);
+    }
+    if (d.pendingPermissions.length > shown.length) {
+      lines.push(`  （其余 ${d.pendingPermissions.length - shown.length} 个请求未列出）`);
+    }
+  }
   return lines.join("\n");
 }
 
@@ -824,6 +1029,122 @@ export function getPermissionRequestId(ev, data, sessionID) {
   return `perm:${sessionID}:${action}:${resources}`;
 }
 
+function normalizePermissionResources(value) {
+  if (Array.isArray(value)) return value.filter((item) => item != null);
+  if (value == null) return [];
+  return [value];
+}
+
+function formatResourceItem(item) {
+  if (typeof item === "string") return item;
+  if (typeof item === "number" || typeof item === "boolean") return String(item);
+  if (item && typeof item === "object") {
+    const preferred =
+      item.path ?? item.file ?? item.command ?? item.url ?? item.pattern ?? item.name ?? null;
+    if (typeof preferred === "string" && preferred.trim()) return preferred.trim();
+    try {
+      return JSON.stringify(item);
+    } catch {
+      return String(item);
+    }
+  }
+  return String(item);
+}
+
+/**
+ * 格式化权限请求详情行（供 watch 通知与工具复用）。
+ * record: { id, action, resources, save, metadata, source, message, ... }
+ */
+export function formatPermissionRequestLines(record = {}) {
+  const rec = record && typeof record === "object" ? record : {};
+  const lines = [];
+  const action = typeof rec.action === "string" && rec.action.trim() ? rec.action.trim() : "unknown";
+  const resources = normalizePermissionResources(rec.resources);
+  const preview = resources.slice(0, 3).map(formatResourceItem);
+  lines.push(`permission: ${action}${preview.length > 0 ? ` (${preview.join(", ")})` : ""}`);
+  const requestId = rec.id ?? rec.requestID ?? null;
+  if (requestId != null && String(requestId).trim() !== "") {
+    lines.push(`request: ${requestId}`);
+  }
+  if (resources.length > 0) {
+    lines.push(`resources: ${shorten(resources.map(formatResourceItem).join(", "), 500)}`);
+  }
+  if (rec.save != null) {
+    const saveText = Array.isArray(rec.save)
+      ? rec.save.join(", ")
+      : typeof rec.save === "string"
+        ? rec.save
+        : (() => {
+            try {
+              return JSON.stringify(rec.save);
+            } catch {
+              return String(rec.save);
+            }
+          })();
+    if (saveText) lines.push(`save: ${shorten(saveText, 300)}`);
+  }
+  if (typeof rec.message === "string" && rec.message.trim()) {
+    lines.push(`message: ${shorten(rec.message.trim(), 500)}`);
+  }
+  if (rec.source && typeof rec.source === "object") {
+    const parts = [];
+    if (rec.source.type) parts.push(String(rec.source.type));
+    if (rec.source.id) parts.push(`id=${rec.source.id}`);
+    const msgId = rec.source.messageID ?? rec.source.messageId;
+    if (msgId) parts.push(`messageID=${msgId}`);
+    if (parts.length > 0) lines.push(`source: ${parts.join(" ")}`);
+  } else if (typeof rec.source === "string" && rec.source.trim()) {
+    lines.push(`source: ${rec.source.trim()}`);
+  }
+  if (rec.metadata != null) {
+    let metaText = "";
+    if (typeof rec.metadata === "string") metaText = rec.metadata;
+    else {
+      try {
+        metaText = JSON.stringify(rec.metadata);
+      } catch {
+        metaText = String(rec.metadata);
+      }
+    }
+    if (metaText && metaText !== "{}") lines.push(`metadata: ${shorten(metaText, 300)}`);
+  }
+  lines.push("options: once（仅本次允许）/ always（总是允许）/ reject（拒绝）");
+  return lines;
+}
+
+function resolvePermissionDisplayRecord(extra, targetDetails) {
+  const requestID = extra.requestID ?? extra.id ?? null;
+  const pending = Array.isArray(targetDetails?.pendingPermissions)
+    ? targetDetails.pendingPermissions
+    : [];
+  const match =
+    requestID != null
+      ? pending.find((r) => r && (r.id === requestID || r.requestID === requestID)) || null
+      : null;
+  const pick = (key) => {
+    if (extra[key] !== undefined && extra[key] !== null) return extra[key];
+    return match?.[key];
+  };
+  const extraResources = Array.isArray(extra.resources) ? extra.resources : null;
+  const resources =
+    extraResources && extraResources.length > 0
+      ? extraResources
+      : Array.isArray(match?.resources)
+        ? match.resources
+        : (extraResources ?? []);
+  return {
+    id: requestID ?? match?.id ?? null,
+    sessionID: targetDetails?.sessionID ?? extra.sessionID ?? null,
+    action: pick("action"),
+    resources,
+    save: pick("save"),
+    metadata: pick("metadata"),
+    source: pick("source"),
+    message: pick("message"),
+    askedAt: pick("askedAt"),
+  };
+}
+
 export function formatWatchEventMessage({ event, targetDetails, extra = {} }) {
   const title = targetDetails?.title || "(无标题)";
   const id = targetDetails?.sessionID || extra.sessionID || "(未知ID)";
@@ -835,16 +1156,51 @@ export function formatWatchEventMessage({ event, targetDetails, extra = {} }) {
     `session: ${title} (${id})`,
     `state: ${state} (outcome: ${outcome})`,
   ];
+  if (event === "settled") {
+    const preview = targetDetails?.lastOutput?.preview;
+    if (typeof preview === "string" && preview.trim() !== "") {
+      lines.push("last_output_summary:");
+      lines.push(shorten(preview, 500));
+      lines.push("请阅读输出摘要并核对任务是否真正完成；如尚未完成或需要补充，请继续跟进或向用户汇报。");
+    } else {
+      lines.push("last_output_summary: （无 assistant 文本输出）");
+      lines.push("请核对任务状态并向用户汇报。");
+    }
+    return lines.join("\n");
+  }
+  if (event === "failed") {
+    const eventError = formatErrorReason(extra.error);
+    if (eventError) lines.push(`error: ${eventError}`);
+    const failReason = targetDetails?.failureReason;
+    if (failReason) lines.push(`failure_reason: ${failReason}`);
+    lines.push("请判断是否需要向用户汇报或做后续处理。");
+    return lines.join("\n");
+  }
+  if (event === "interrupted") {
+    const rawReason =
+      targetDetails?.interruptReason ??
+      extra.reason ??
+      extra.interruptReason ??
+      null;
+    const reason =
+      typeof rawReason === "string" && rawReason.trim()
+        ? rawReason.trim()
+        : formatErrorReason(rawReason);
+    if (reason) lines.push(`reason: ${reason}`);
+    lines.push("请判断是否需要向用户汇报或做后续处理。");
+    return lines.join("\n");
+  }
   if (event === "permission-waiting") {
-    if (extra.action) {
-      const res = Array.isArray(extra.resources) && extra.resources.length > 0
-        ? ` (${extra.resources.slice(0, 3).join(", ")})`
-        : "";
-      lines.push(`permission: ${extra.action}${res}`);
-    }
-    if (extra.requestID) {
-      lines.push(`request: ${extra.requestID}`);
-    }
+    const record = resolvePermissionDisplayRecord(extra, targetDetails);
+    lines.push(...formatPermissionRequestLines(record));
+    const requestId = record.id ?? "(未知)";
+    lines.push(
+      `回复方式：supervisor_reply_permission(session_id=${id}, request_id=${requestId}, decision="once"|"always"|"reject", message="可选说明")`,
+    );
+    lines.push(
+      "请根据用户授权范围与风险决定：仅在明确授权/低风险必要操作时允许，不确定时向用户报告请求详情等待指示。",
+    );
+    return lines.join("\n");
   }
   lines.push("请判断是否需要向用户汇报或做后续处理。");
   return lines.join("\n");

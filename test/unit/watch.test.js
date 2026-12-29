@@ -90,13 +90,17 @@ const RULE_SETTLED = {
   interval_minutes: null,
 };
 
-test("settled 通知每轮只发一次；目标重新 running 后可再次通知", async () => {
+test("settled 通知需等待稳定确认窗口；每轮只发一次，活动事件后可再次通知", async () => {
+  const timings = { settledGraceMs: 10, permissionDelayMs: 20 };
   const ctx = fakeCtx();
   const store = fakeStore([RULE_SETTLED]);
   const stateApi = fakeStateApi();
-  const watch = createWatchManager(ctx, { store, stateApi });
+  const watch = createWatchManager(ctx, { store, stateApi, timings });
 
   await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  assert.equal(ctx.calls.length, 0); // grace 窗口内不发送
+  assert.equal(watch._getPendingRetryCount(), 1);
+  await wait(30);
   assert.equal(ctx.calls.length, 1);
   assert.equal(ctx.calls[0].sessionID, "ses_sup");
   assert.equal(ctx.calls[0].delivery, "queue");
@@ -104,15 +108,19 @@ test("settled 通知每轮只发一次；目标重新 running 后可再次通知
   assert.ok(ctx.calls[0].text.includes("event: settled"));
   assert.ok(ctx.calls[0].text.includes("目标会话 (ses_target)"));
   assert.ok(ctx.calls[0].text.includes("state: idle (outcome: succeeded)"));
+  assert.ok(ctx.calls[0].text.includes("last_output_summary:"));
+  assert.ok(ctx.calls[0].text.includes("完成"));
   assert.deepEqual(ctx.calls[0].metadata, {
     source: "opencode-simple-supervisor",
     kind: "watch-event",
     event: "settled",
     targetSessionID: "ses_target",
   });
+  assert.equal(watch._getPendingRetryCount(), 0);
 
   // 重复检查不重复通知
   await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  await wait(30);
   assert.equal(ctx.calls.length, 1);
 
   // 重新 running 清除标记
@@ -122,9 +130,125 @@ test("settled 通知每轮只发一次；目标重新 running 后可再次通知
     stateApi,
   );
   await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  await wait(30);
   assert.equal(ctx.calls.length, 2);
 
   watch.dispose();
+});
+
+test("settled grace 窗口内出现活动事件会取消确认，不发送通知", async () => {
+  const activityEvents = [
+    { type: "session.execution.started", data: { sessionID: "ses_target" } },
+    { type: "session.step.started", data: { sessionID: "ses_target" } },
+    { type: "session.status", data: { sessionID: "ses_target", status: "running" } },
+    { type: "session.inbox.enqueued", data: { sessionID: "ses_target", inboxID: "ib1", item: {} } },
+    { type: "session.inbox.delivered", data: { sessionID: "ses_target", inboxID: "ib1" } },
+    { type: "session.inbox.cancelled", data: { sessionID: "ses_target", inboxID: "ib1" } },
+    { type: "session.synthetic", data: { sessionID: "ses_target" } },
+    { type: "session.shell.started", data: { sessionID: "ses_target", shell: { id: "sh1" } } },
+    {
+      type: "experimental.job.updated",
+      data: { info: { id: "job1", sessionID: "ses_target", status: "running", kind: "shell" } },
+    },
+  ];
+  for (const ev of activityEvents) {
+    const timings = { settledGraceMs: 20, permissionDelayMs: 20 };
+    const ctx = fakeCtx();
+    const store = fakeStore([RULE_SETTLED]);
+    const stateApi = fakeStateApi();
+    const watch = createWatchManager(ctx, { store, stateApi, timings });
+    await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+    assert.equal(watch._getPendingRetryCount(), 1, `应已排队确认定时器：${ev.type}`);
+    // grace 窗口内发生活动事件 -> 取消
+    await watch.handleSessionEvent(ctx, ev, stateApi);
+    assert.equal(watch._getPendingRetryCount(), 0, `活动事件应取消定时器：${ev.type}`);
+    await wait(40);
+    assert.equal(ctx.calls.length, 0, `活动事件后不应发送：${ev.type}`);
+    assert.equal(watch._getNotifiedState().settled.size, 0, `活动事件应清除 settled 标记：${ev.type}`);
+    watch.dispose();
+  }
+});
+
+test("job 事件带 childSessionID 时也清除子会话的 settled 标记与确认定时器", async () => {
+  const timings = { settledGraceMs: 20, permissionDelayMs: 20 };
+  const ctx = fakeCtx();
+  const ruleChild = { ...RULE_SETTLED, target_session_id: "ses_child" };
+  const store = fakeStore([RULE_SETTLED, ruleChild]);
+  const stateApi = fakeStateApi();
+  const watch = createWatchManager(ctx, { store, stateApi, timings });
+
+  await watch.handleSettledCheck(ctx, "ses_child", stateApi);
+  assert.equal(watch._getPendingRetryCount(), 1);
+  await watch.handleSessionEvent(
+    ctx,
+    {
+      type: "experimental.job.updated",
+      data: {
+        info: {
+          id: "job_child",
+          sessionID: "ses_target",
+          childSessionID: "ses_child",
+          status: "running",
+          kind: "subagent",
+        },
+      },
+    },
+    stateApi,
+  );
+  assert.equal(watch._getPendingRetryCount(), 0);
+  await wait(40);
+  assert.equal(ctx.calls.length, 0);
+  watch.dispose();
+});
+
+test("settled 通知带最终输出摘要；无摘要时给出提示", async () => {
+  const timings = { settledGraceMs: 10, permissionDelayMs: 20 };
+  const ctx = fakeCtx();
+  const store = fakeStore([RULE_SETTLED]);
+  const stateApi = fakeStateApi({
+    details: {
+      sessionID: "ses_target",
+      title: "目标会话",
+      state: "idle",
+      outcome: "succeeded",
+      settled: true,
+      lastOutput: { preview: "最终输出摘要内容" },
+      pendingInboxCount: 0,
+      pendingFormsCount: 0,
+      activeDescendants: [],
+      descendantCount: 0,
+    },
+  });
+  const watch = createWatchManager(ctx, { store, stateApi, timings });
+  await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  await wait(30);
+  assert.equal(ctx.calls.length, 1);
+  assert.ok(ctx.calls[0].text.includes("last_output_summary:"));
+  assert.ok(ctx.calls[0].text.includes("最终输出摘要内容"));
+  watch.dispose();
+
+  const ctx2 = fakeCtx();
+  const store2 = fakeStore([RULE_SETTLED]);
+  const stateApi2 = fakeStateApi({
+    details: {
+      sessionID: "ses_target",
+      title: "目标会话",
+      state: "idle",
+      outcome: "succeeded",
+      settled: true,
+      lastOutput: null,
+      pendingInboxCount: 0,
+      pendingFormsCount: 0,
+      activeDescendants: [],
+      descendantCount: 0,
+    },
+  });
+  const watch2 = createWatchManager(ctx2, { store: store2, stateApi: stateApi2, timings });
+  await watch2.handleSettledCheck(ctx2, "ses_target", stateApi2);
+  await wait(30);
+  assert.equal(ctx2.calls.length, 1);
+  assert.ok(ctx2.calls[0].text.includes("无 assistant 文本输出"));
+  watch2.dispose();
 });
 
 test("settled 未满足时不通知，且没有对应规则时不评估", async () => {
@@ -207,7 +331,7 @@ test("failed / interrupted 仅在规则订阅时通知", async () => {
 });
 
 test("permission-waiting：瞬时已回复不通知、持续 pending 按请求去重、新请求可再通知", async () => {
-  const timings = { permissionDelayMs: 15, settledRetryDelayMs: 10, settledRetryMax: 1 };
+  const timings = { permissionDelayMs: 15, settledGraceMs: 10 };
   const ctx = fakeCtx();
   const store = fakeStore([
     {
@@ -317,8 +441,8 @@ test("permission-waiting：瞬时已回复不通知、持续 pending 按请求�
   watch.dispose();
 });
 
-test("settled 竞态：复核时目标重新 running 不发通知；后续真正 idle 才通知且只一次", async () => {
-  const timings = { settledRetryDelayMs: 10, settledRetryMax: 1, permissionDelayMs: 20 };
+test("settled 竞态：确认复核时目标重新 running 不发通知；后续真正 idle 才通知且只一次", async () => {
+  const timings = { settledGraceMs: 10, permissionDelayMs: 20 };
   const ctx = fakeCtx();
   const store = fakeStore([RULE_SETTLED]);
   const stateApi = fakeStateApi();
@@ -342,25 +466,29 @@ test("settled 竞态：复核时目标重新 running 不发通知；后续真正
       outcome: "succeeded",
       settled: true,
       lastOutput: { preview: "完成" },
+      pendingInboxCount: 0,
+      pendingFormsCount: 0,
     };
   };
   const watch = createWatchManager(ctx, { store, stateApi, timings });
 
-  // 判定时看似 settled，但发送前实时读取发现又 running -> 不发送
+  // 判定时看似 settled，但确认窗口到期后实时读取发现又 running -> 不发送
   await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  await wait(30);
   assert.equal(ctx.calls.length, 0);
 
   // 稍后再次 settled（实时读取为 idle/succeeded/settled）-> 通知一次，文本为最新状态
   phase = "idle";
   await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  await wait(30);
   assert.equal(ctx.calls.length, 1);
   assert.ok(ctx.calls[0].text.includes("event: settled"));
   assert.ok(ctx.calls[0].text.includes("state: idle (outcome: succeeded)"));
   assert.ok(!ctx.calls[0].text.includes("state: running"));
 
-  // 重复事件不重复（含迟到重查定时器）
+  // 重复事件不重复（含迟到定时器）
   await watch.handleSettledCheck(ctx, "ses_target", stateApi);
-  await wait(40);
+  await wait(30);
   assert.equal(ctx.calls.length, 1);
 
   // 重新进入 running 清除标记；下一次真正 settle 可再次通知
@@ -370,17 +498,22 @@ test("settled 竞态：复核时目标重新 running 不发通知；后续真正
     stateApi,
   );
   await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  await wait(30);
   assert.equal(ctx.calls.length, 2);
   watch.dispose();
 });
 
-test("settled 复核未通过时短暂重查：恢复 idle 后通知一次，迟到定时器不重复", async () => {
-  const timings = { settledRetryDelayMs: 15, settledRetryMax: 2, permissionDelayMs: 20 };
+test("settled 确认复核未通过时不发送且不自动重试；后续再次确认通过才发送一次", async () => {
+  const timings = { settledGraceMs: 15, permissionDelayMs: 20 };
   const ctx = fakeCtx();
   const store = fakeStore([RULE_SETTLED]);
   const stateApi = fakeStateApi();
   let phase = "running";
-  stateApi.isSettledDetailed = async () => ({ settled: true, reason: "ok" });
+  let settledCalls = 0;
+  stateApi.isSettledDetailed = async () => {
+    settledCalls += 1;
+    return { settled: true, reason: "ok" };
+  };
   stateApi.getStatusDetails = async () =>
     phase === "running"
       ? {
@@ -398,26 +531,34 @@ test("settled 复核未通过时短暂重查：恢复 idle 后通知一次，迟
           outcome: "succeeded",
           settled: true,
           lastOutput: { preview: "完成" },
+          pendingInboxCount: 0,
+          pendingFormsCount: 0,
         };
   const watch = createWatchManager(ctx, { store, stateApi, timings });
 
   await watch.handleSettledCheck(ctx, "ses_target", stateApi);
-  assert.equal(ctx.calls.length, 0);
   assert.equal(watch._getPendingRetryCount(), 1);
+  await wait(40);
+  assert.equal(ctx.calls.length, 0);
+  // 不自动重试（只调用了初次检查 + 确认窗口到期后的复核各一次）
+  assert.equal(settledCalls, 2);
+  assert.equal(watch._getPendingRetryCount(), 0);
 
-  // 重查前目标恢复 idle/settled -> 重查时发送一次
+  // 目标之后恢复 idle，再次触发检查 -> 确认通过发送一次
   phase = "idle";
+  await watch.handleSettledCheck(ctx, "ses_target", stateApi);
   await wait(40);
   assert.equal(ctx.calls.length, 1);
   assert.ok(ctx.calls[0].text.includes("state: idle (outcome: succeeded)"));
-  // 后续额外等待不会因迟到定时器重复发送
-  await wait(60);
+  // 后续额外等待不会重复发送
+  await wait(40);
   assert.equal(ctx.calls.length, 1);
   assert.equal(watch._getPendingRetryCount(), 0);
   watch.dispose();
 });
 
 test("通知发送失败只记日志、不影响其他规则，并可后续重试", async () => {
+  const timings = { settledGraceMs: 10, permissionDelayMs: 20 };
   const failOnce = new Set(["ses_sup_a"]);
   const ctx = fakeCtx({
     syntheticImpl(input) {
@@ -433,13 +574,14 @@ test("通知发送失败只记日志、不影响其他规则，并可后续重�
     { ...RULE_SETTLED, supervisor_session_id: "ses_sup_b" },
   ]);
   const stateApi = fakeStateApi();
-  const watch = createWatchManager(ctx, { store, stateApi });
+  const watch = createWatchManager(ctx, { store, stateApi, timings });
 
   const originalError = console.error;
   const errors = [];
   console.error = (...args) => errors.push(args);
   try {
     await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+    await wait(30);
   } finally {
     console.error = originalError;
   }
@@ -450,6 +592,7 @@ test("通知发送失败只记日志、不影响其他规则，并可后续重�
 
   // 再次评估时 sup_a 重试成功，sup_b 不重复
   await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  await wait(30);
   assert.equal(ctx.calls.length, 2);
   assert.equal(ctx.calls[1].sessionID, "ses_sup_a");
   watch.dispose();
@@ -476,14 +619,17 @@ test("ruleBelongsToLocation：按 supervisor_directory 判断归属，缺失时�
 test("watch 通知只由规则所属 location 的插件实例发送（多 location 去重）", async () => {
   const ruleWithLocation = { ...RULE_SETTLED, supervisor_directory: "/tmp/demo" };
   const stateApi = fakeStateApi();
+  const timings = { settledGraceMs: 10, permissionDelayMs: 20 };
 
   // 同 location：正常发送
   const sameCtx = fakeCtx({ locationDirectory: "/tmp/demo/" });
   const sameWatch = createWatchManager(sameCtx, {
     store: fakeStore([ruleWithLocation]),
     stateApi,
+    timings,
   });
   await sameWatch.handleSettledCheck(sameCtx, "ses_target", stateApi);
+  await wait(30);
   assert.equal(sameCtx.calls.length, 1);
   await sameWatch.handleSessionEvent(
     sameCtx,
@@ -503,7 +649,7 @@ test("watch 通知只由规则所属 location 的插件实例发送（多 locati
     { ...ruleWithLocation, events: ["settled", "failed", "interrupted", "permission-waiting"] },
   ]);
   const otherStateApi = fakeStateApi();
-  const otherWatch = createWatchManager(otherCtx, { store: otherStore, stateApi: otherStateApi });
+  const otherWatch = createWatchManager(otherCtx, { store: otherStore, stateApi: otherStateApi, timings });
   await otherWatch.handleSettledCheck(otherCtx, "ses_target", otherStateApi);
   assert.equal(otherStateApi.calls.settledChecks.length, 0);
   await otherWatch.handleSessionEvent(
@@ -521,14 +667,20 @@ test("watch 通知只由规则所属 location 的插件实例发送（多 locati
     { type: "permission.asked", data: { sessionID: "ses_target", id: "p2", action: "bash" } },
     otherStateApi,
   );
+  await wait(30);
   assert.equal(otherCtx.calls.length, 0);
   otherWatch.dispose();
 
   // 旧规则缺 supervisor_directory：兼容仍发送
   const legacyCtx = fakeCtx({ locationDirectory: "/tmp/other" });
-  const legacyWatch = createWatchManager(legacyCtx, { store: fakeStore([RULE_SETTLED]), stateApi: fakeStateApi() });
+  const legacyWatch = createWatchManager(legacyCtx, {
+    store: fakeStore([RULE_SETTLED]),
+    stateApi: fakeStateApi(),
+    timings,
+  });
   const legacyState = fakeStateApi();
   await legacyWatch.handleSettledCheck(legacyCtx, "ses_target", legacyState);
+  await wait(30);
   assert.equal(legacyCtx.calls.length, 1);
   legacyWatch.dispose();
 });
@@ -607,4 +759,209 @@ test("周期反馈按间隔向 supervisor 发送 synthetic 消息", async () => 
   assert.equal(call.metadata.kind, "watch-periodic");
   assert.equal(call.metadata.targetSessionID, "ses_target");
   assert.ok(stateApi.calls.statusDetails.length >= 1);
+});
+
+test("permission-waiting 通知带完整请求字段与回复方式（优先取 state 中最新 record）", async () => {
+  const timings = { permissionDelayMs: 10, settledGraceMs: 10 };
+  const ctx = fakeCtx();
+  const store = fakeStore([
+    {
+      supervisor_session_id: "ses_sup",
+      target_session_id: "ses_target",
+      events: ["permission-waiting"],
+      interval_minutes: null,
+    },
+  ]);
+  const record = {
+    id: "req_full",
+    sessionID: "ses_target",
+    action: "bash",
+    resources: ["rm -rf /tmp/x", { path: "a.txt" }],
+    save: ["bash"],
+    metadata: { reason: "test" },
+    source: { type: "tool", id: "t1", messageID: "m1" },
+    message: "需要执行脚本",
+    askedAt: 123,
+  };
+  const stateApi = fakeStateApi({
+    pendingRequests: new Map([["ses_target", new Set(["req_full"])]]),
+  });
+  stateApi.getPendingPermission = (id) => (id === "req_full" ? record : null);
+  stateApi.getPendingPermissions = (sid) =>
+    sid === "ses_target" ? [record] : [];
+  const watch = createWatchManager(ctx, { store, stateApi, timings });
+
+  // 事件只带 id，详情应从 state record 取
+  await watch.handleSessionEvent(
+    ctx,
+    { type: "permission.asked", data: { sessionID: "ses_target", id: "req_full" } },
+    stateApi,
+  );
+  await wait(40);
+  assert.equal(ctx.calls.length, 1);
+  const text = ctx.calls[0].text;
+  assert.ok(text.includes("event: permission-waiting"), text);
+  assert.ok(text.includes("state: permission-waiting"), text);
+  assert.ok(text.includes("permission: bash (rm -rf /tmp/x, a.txt)"), text);
+  assert.ok(text.includes("request: req_full"), text);
+  assert.ok(text.includes("resources: rm -rf /tmp/x, a.txt"), text);
+  assert.ok(text.includes("save: bash"), text);
+  assert.ok(text.includes("message: 需要执行脚本"), text);
+  assert.ok(text.includes("source: tool id=t1 messageID=m1"), text);
+  assert.ok(text.includes('metadata: {"reason":"test"}'), text);
+  assert.ok(text.includes("options: once（仅本次允许）/ always（总是允许）/ reject（拒绝）"), text);
+  assert.ok(
+    text.includes(
+      '回复方式：supervisor_reply_permission(session_id=ses_target, request_id=req_full, decision="once"|"always"|"reject", message="可选说明")',
+    ),
+    text,
+  );
+  assert.ok(text.includes("请根据用户授权范围与风险决定"), text);
+  assert.equal(ctx.calls[0].metadata.requestID, "req_full");
+  watch.dispose();
+});
+
+test("permission.replied 清理待确认权限；延迟窗口内回复不通知", async () => {
+  const timings = { permissionDelayMs: 25, settledGraceMs: 10 };
+  const ctx = fakeCtx();
+  const store = fakeStore([
+    {
+      supervisor_session_id: "ses_sup",
+      target_session_id: "ses_target",
+      events: ["permission-waiting"],
+      interval_minutes: null,
+    },
+  ]);
+  const pending = new Map([["ses_target", new Set(["p_reply"])]]);
+  const stateApi = fakeStateApi({ pendingRequests: pending });
+  const watch = createWatchManager(ctx, { store, stateApi, timings });
+  await watch.handleSessionEvent(
+    ctx,
+    {
+      type: "permission.asked",
+      data: { sessionID: "ses_target", id: "p_reply", action: "bash", resources: ["ls"] },
+    },
+    stateApi,
+  );
+  pending.get("ses_target").delete("p_reply");
+  await watch.handleSessionEvent(
+    ctx,
+    { type: "permission.replied", data: { sessionID: "ses_target", id: "p_reply" } },
+    stateApi,
+  );
+  await wait(50);
+  assert.equal(ctx.calls.length, 0);
+  assert.equal(watch._getPendingRetryCount(), 0);
+  watch.dispose();
+});
+
+test("failed 通知包含 error 与 failure_reason；interrupted 通知包含 reason", async () => {
+  const timings = { settledGraceMs: 10, permissionDelayMs: 20 };
+  const ctx = fakeCtx();
+  const store = fakeStore([
+    {
+      supervisor_session_id: "ses_sup",
+      target_session_id: "ses_target",
+      events: ["failed", "interrupted"],
+      interval_minutes: null,
+    },
+  ]);
+  const stateApi = fakeStateApi({
+    details: {
+      sessionID: "ses_target",
+      title: "目标会话",
+      state: "failed",
+      outcome: "failed",
+      settled: false,
+      failureReason: "APIError: rate limited (status=429)",
+      lastOutput: null,
+    },
+  });
+  const watch = createWatchManager(ctx, { store, stateApi, timings });
+  await watch.handleSessionEvent(
+    ctx,
+    {
+      type: "session.execution.failed",
+      data: {
+        sessionID: "ses_target",
+        error: { type: "APIError", message: "rate limited", status: 429 },
+      },
+    },
+    stateApi,
+  );
+  assert.equal(ctx.calls.length, 1);
+  assert.ok(ctx.calls[0].text.includes("event: failed"));
+  assert.ok(ctx.calls[0].text.includes("error: APIError: rate limited (status=429)"), ctx.calls[0].text);
+  assert.ok(ctx.calls[0].text.includes("failure_reason: APIError: rate limited (status=429)"));
+
+  // failureReason 与 event error 不同的情况
+  const ctx2 = fakeCtx();
+  const stateApi2 = fakeStateApi({
+    details: {
+      sessionID: "ses_target",
+      title: "目标会话",
+      state: "failed",
+      outcome: "failed",
+      settled: false,
+      failureReason: "assistant 失败原因",
+      lastOutput: null,
+    },
+  });
+  const watch2 = createWatchManager(ctx2, { store, stateApi: stateApi2, timings });
+  await watch2.handleSessionEvent(
+    ctx2,
+    {
+      type: "session.execution.failed",
+      data: { sessionID: "ses_target", error: { message: "event error" } },
+    },
+    stateApi2,
+  );
+  assert.equal(ctx2.calls.length, 1);
+  assert.ok(ctx2.calls[0].text.includes("error: event error"), ctx2.calls[0].text);
+  assert.ok(ctx2.calls[0].text.includes("failure_reason: assistant 失败原因"), ctx2.calls[0].text);
+
+  // interrupted
+  const ctx3 = fakeCtx();
+  const stateApi3 = fakeStateApi({
+    details: {
+      sessionID: "ses_target",
+      title: "目标会话",
+      state: "interrupted",
+      outcome: "interrupted",
+      settled: false,
+      interruptReason: "user cancelled",
+      lastOutput: null,
+    },
+  });
+  const watch3 = createWatchManager(ctx3, { store, stateApi: stateApi3, timings });
+  await watch3.handleSessionEvent(
+    ctx3,
+    { type: "session.execution.interrupted", data: { sessionID: "ses_target", reason: "user cancelled" } },
+    stateApi3,
+  );
+  assert.equal(ctx3.calls.length, 1);
+  assert.ok(ctx3.calls[0].text.includes("event: interrupted"));
+  assert.ok(ctx3.calls[0].text.includes("reason: user cancelled"), ctx3.calls[0].text);
+  watch.dispose();
+  watch2.dispose();
+  watch3.dispose();
+});
+
+test("dispose 清理 settled 确认定时器与周期定时器", async () => {
+  const timings = { settledGraceMs: 500, permissionDelayMs: 500 };
+  const ctx = fakeCtx();
+  const store = fakeStore([
+    RULE_SETTLED,
+    { ...RULE_SETTLED, target_session_id: "ses_periodic", events: [], interval_minutes: 5 },
+  ]);
+  const stateApi = fakeStateApi();
+  const watch = createWatchManager(ctx, { store, stateApi, timings });
+  watch.syncTimers(ctx);
+  await watch.handleSettledCheck(ctx, "ses_target", stateApi);
+  assert.equal(watch._getPendingRetryCount(), 1);
+  assert.equal(watch._getTimerCount(), 1);
+  watch.dispose();
+  assert.equal(watch._getPendingRetryCount(), 0);
+  assert.equal(watch._getTimerCount(), 0);
+  assert.equal(ctx.calls.length, 0);
 });

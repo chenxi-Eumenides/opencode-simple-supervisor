@@ -490,3 +490,142 @@ test("getStatusDetails 模型解析：优先 session，其次（已读消息时�
   assert.deepEqual(sessionDetails.model, { providerID: "p", id: "session-m" });
   assert.equal(sessionDetails.modelSource, "session");
 });
+
+test("模型默认值：status/details 在无 session model 时显示默认模型与来源（ctx.model.default 两种形状）", async () => {
+  const modelList = {
+    data: [
+      { id: "agent-m", modelID: "agent-m", providerID: "p", name: "Agent Model", limit: { context: 6000 } },
+      { id: "global-m", modelID: "global-m", providerID: "g", name: "Global Model", limit: { context: 7000 } },
+    ],
+  };
+  const infoNoModel = {
+    id: "ses_a",
+    title: "默认模型会话",
+    agent: "orchestrator",
+    location: { directory: "/tmp/demo" },
+    outcome: "succeeded",
+    time: { created: 1, updated: 2 },
+  };
+
+  // agent 默认 -> status/details 都标明未显式指定与来源
+  const ctxAgent = createDetailsCtx({
+    info: { ...infoNoModel },
+    messages: [],
+    modelList,
+    agents: [{ id: "orchestrator", name: "Orchestrator", model: { providerID: "p", id: "agent-m" } }],
+    modelDefault: { data: { providerID: "g", id: "global-m" } },
+  });
+  const stateAgent = createStateTracker(ctxAgent);
+  const statusAgent = await stateAgent.getStatusDetails("ses_a", { includeOutput: false });
+  assert.deepEqual(statusAgent.model, { providerID: "p", id: "agent-m" });
+  assert.equal(statusAgent.modelSource, "agent_default");
+  assert.equal(statusAgent.modelName, "Agent Model");
+  assert.equal(statusAgent.modelLimit.context, 6000);
+  const statusAgentText = formatStatusDetails(statusAgent);
+  assert.ok(statusAgentText.includes("模型 ID: p/agent-m（Agent Model）（未显式指定，采用默认/推断；来源: agent_default）"), statusAgentText);
+  const detailsAgent = await stateAgent.getSessionDetails("ses_a");
+  const detailsAgentText = formatSessionDetails(detailsAgent);
+  assert.ok(detailsAgentText.includes("模型 ID: p/agent-m"), detailsAgentText);
+  assert.ok(detailsAgentText.includes("来源: agent_default（会话未显式指定，采用默认）"), detailsAgentText);
+
+  // 无 agent 默认 -> 全局默认；ctx.model.default 直接返回对象（非 {data}）
+  const ctxGlobal = createDetailsCtx({
+    info: { ...infoNoModel },
+    messages: [],
+    modelList,
+    agents: [{ id: "orchestrator", name: "Orchestrator", model: null }],
+    modelDefault: { providerID: "g", id: "global-m" },
+  });
+  const stateGlobal = createStateTracker(ctxGlobal);
+  const statusGlobal = await stateGlobal.getStatusDetails("ses_a", { includeOutput: false });
+  assert.deepEqual(statusGlobal.model, { providerID: "g", id: "global-m" });
+  assert.equal(statusGlobal.modelSource, "global_default");
+  const statusGlobalText = formatStatusDetails(statusGlobal);
+  assert.ok(statusGlobalText.includes("未显式指定"), statusGlobalText);
+  assert.ok(statusGlobalText.includes("来源: global_default"), statusGlobalText);
+  assert.ok(statusGlobalText.includes("g/global-m（Global Model）"), statusGlobalText);
+  const detailsGlobal = await stateGlobal.getSessionDetails("ses_a");
+  assert.deepEqual(detailsGlobal.model, { providerID: "g", id: "global-m" });
+  const detailsGlobalText = formatSessionDetails(detailsGlobal);
+  assert.ok(detailsGlobalText.includes("来源: global_default（会话未显式指定，采用默认）"), detailsGlobalText);
+  assert.ok(detailsGlobalText.includes("模型名: Global Model"), detailsGlobalText);
+
+  // 都解析不到才显示未知
+  const ctxNone = createDetailsCtx({
+    info: { ...infoNoModel },
+    messages: [],
+    modelList: { data: [] },
+  });
+  const stateNone = createStateTracker(ctxNone);
+  const detailsNone = await stateNone.getSessionDetails("ses_a");
+  assert.equal(detailsNone.model, null);
+  assert.equal(detailsNone.modelSource, null);
+  const noneText = formatSessionDetails(detailsNone);
+  assert.ok(noneText.includes("模型 ID: 未知"), noneText);
+  assert.ok(!noneText.includes("（未指定）"), noneText);
+});
+
+test("details 展示 failureReason（事件错误或 assistant 错误兜底）与项目字段", async () => {
+  const info = {
+    id: "ses_a",
+    title: "失败详情",
+    agent: "orchestrator",
+    projectID: "prj_1",
+    subpath: "sub",
+    location: { directory: "/tmp/demo" },
+    outcome: "failed",
+    time: { created: 1, updated: 2 },
+  };
+  const messages = [
+    { type: "user", text: "任务" },
+    { type: "assistant", error: { type: "APIError", message: "rate limited", status: 429 } },
+  ];
+  const ctx = createDetailsCtx({ info: { ...info }, messages });
+  ctx.location = {
+    directory: "/tmp/demo",
+    project: { id: "prj_1", directory: "/home/proj1" },
+  };
+  const state = createStateTracker(ctx);
+  await state.handleEvent({
+    type: "session.execution.failed",
+    data: { sessionID: "ses_a" },
+  });
+  const details = await state.getSessionDetails("ses_a");
+  assert.equal(details.failureReason, "APIError: rate limited (status=429)");
+  assert.equal(details.projectID, "prj_1");
+  assert.equal(details.projectName, "proj1");
+  assert.equal(details.projectDirectory, "/home/proj1");
+  assert.equal(details.workspace, "/tmp/demo");
+  assert.equal(details.subpath, "sub");
+  assert.equal(details.sessionPath, "/tmp/demo/sub");
+
+  const text = formatSessionDetails(details);
+  assert.ok(text.includes("失败原因: APIError: rate limited (status=429)"), text);
+  assert.ok(text.includes("所属项目: proj1 | projectID: prj_1"), text);
+  assert.ok(text.includes("所属工作区: /tmp/demo | 会话路径: /tmp/demo/sub"), text);
+  assert.ok(text.includes("项目目录: /home/proj1"), text);
+});
+
+test("details 中断原因与 pendingPermissions 展示", async () => {
+  const info = {
+    id: "ses_a",
+    title: "中断会话",
+    agent: "orchestrator",
+    location: { directory: "/tmp/demo" },
+    outcome: "interrupted",
+    time: { created: 1, updated: 2 },
+  };
+  const ctx = createDetailsCtx({ info: { ...info }, messages: [] });
+  const state = createStateTracker(ctx);
+  await state.handleEvent({
+    type: "session.execution.interrupted",
+    data: { sessionID: "ses_a", reason: "user cancelled" },
+  });
+  const details = await state.getSessionDetails("ses_a");
+  assert.equal(details.outcome, "interrupted");
+  assert.equal(details.interruptReason, "user cancelled");
+  assert.equal(details.failureReason, null);
+  const text = formatSessionDetails(details);
+  assert.ok(text.includes("中断原因: user cancelled"), text);
+  assert.ok(!text.includes("失败原因:"), text);
+});

@@ -23,33 +23,19 @@ Lightweight supervisor plugin for [OpenCode](https://opencode.ai) V2. It adds a 
 
 需要 OpenCode V2（`opencode plugin` 命令可用）。安装后重启 OpenCode 或新建会话。
 
-### 方式 A：`opencode plugin add`（GitHub，推荐）
+### 方式 A：`opencode plugin add`（npm）
+
+包发布到 npm 后：
 
 ```bash
-opencode plugin add github:chenxi-Eumenides/opencode-simple-supervisor
+opencode plugin add opencode-simple-supervisor
+# 或指定版本
+opencode plugin add opencode-simple-supervisor@1.0.0
 ```
 
-也可以使用完整 Git 地址或固定分支/提交：
+### 方式 B：本地构建 / 开发（当前最稳妥）
 
-```bash
-opencode plugin add git+https://github.com/chenxi-Eumenides/opencode-simple-supervisor.git
-opencode plugin add 'github:chenxi-Eumenides/opencode-simple-supervisor#main'
-```
-
-> 发布到 npm 后，也可以写 `opencode plugin add opencode-simple-supervisor`。当前仓库可直接通过 Git 安装，不依赖 npm 发布。
-
-### 方式 B：`opencode.jsonc` 手动配置
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": [
-    "github:chenxi-Eumenides/opencode-simple-supervisor"
-  ]
-}
-```
-
-### 方式 C：本地构建 / 开发
+OpenCode 官方文档也支持 Git 包 specifier（如 `github:owner/repo`），但本地 OpenCode v2.6.7 实测 `opencode plugin add github:...` 会在 `git dep preparation` 阶段失败（宿主内置 npm CLI 报 `Unrecognized flag ... in command opencode`）。在宿主修复前，建议 clone 后使用本地插件，或等 npm 发布后用方式 A：
 
 ```bash
 git clone https://github.com/chenxi-Eumenides/opencode-simple-supervisor.git
@@ -59,13 +45,29 @@ mkdir -p ~/.config/opencode/plugins
 cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple-supervisor.js
 ```
 
-或者把本地目录加入 `plugins` 配置：
+或者把本地目录加入 `opencode.jsonc`：
 
 ```jsonc
 {
-  "plugins": ["./opencode-simple-supervisor"]
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    "./opencode-simple-supervisor"
+  ]
 }
 ```
+
+### 方式 C：`opencode.jsonc` 手动配置（已发布包）
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    "opencode-simple-supervisor"
+  ]
+}
+```
+
+> Git spec（`github:chenxi-Eumenides/opencode-simple-supervisor`、`git+https://github.com/chenxi-Eumenides/opencode-simple-supervisor.git#main`）在官方文档中受支持；若你的 OpenCode 版本没有上述 npm CLI 问题，也可直接使用。
 
 ## 快速开始
 
@@ -75,7 +77,7 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 ```text
 看看当前项目有哪些会话，谁在跑？
 
-把这件事交给「Live Compact 是否支持 opencode」：先定位报错原因，给出最小修复方案，完成后汇报。
+把这件事交给「重构后端接口」会话：先定位问题原因，给出最小修复方案，完成后汇报。
 
 帮我盯着上面那个会话，结束后汇总给我。
 

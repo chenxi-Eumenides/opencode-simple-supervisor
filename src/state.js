@@ -1,0 +1,925 @@
+// 会话状态聚合：订阅事件流、维护运行状态/权限请求/outcome/后台任务缓存，
+// 并提供 determineState（状态推导）与 isSettled（“输出就绪”判定）。
+import {
+  log,
+  logError,
+  normalizeSessionList,
+  normalizeMessages,
+  extractAssistantText,
+  findLastAssistantText,
+  summarizeTokenUsage,
+  findLatestAssistantUsage,
+  findModelInfo,
+  shorten,
+} from "./format.js";
+
+const VALID_OUTCOMES = new Set(["succeeded", "failed", "interrupted"]);
+const MAX_DESCENDANT_DEPTH = 5;
+const OUTPUT_PREVIEW_CHARS = 500;
+
+/**
+ * 判断 session.time 是否表示“当前仍在运行”。
+ * 注意：OpenCode 的 time.busy 是“最近一次开始忙”的时间戳，完成后仍会保留；
+ * 只有 busy 存在且（idle 不存在/为空/falsy，或 busy > idle）时才表示仍在运行。
+ * 时间戳可能是数字、字符串或可转数字的对象；无法转换成数字时保守视为 busy。
+ */
+export function isTimeBusy(time) {
+  if (!time || typeof time !== "object") return false;
+  const busyRaw = time.busy;
+  if (busyRaw == null || busyRaw === false) return false;
+  const busyNum = Number(busyRaw);
+  if (Number.isNaN(busyNum)) return true;
+  const idleRaw = time.idle;
+  if (idleRaw == null || idleRaw === false) return true;
+  const idleNum = Number(idleRaw);
+  // idle 为 0 / 空串 / NaN 等 falsy 值按“不存在”处理
+  if (!idleNum || Number.isNaN(idleNum)) return true;
+  return busyNum > idleNum;
+}
+
+/**
+ * 纯逻辑状态推导（便于单元测试）。
+ * 优先级：permission-waiting > running > failed > interrupted > idle > unknown
+ * isTimeBusy(info.time) 为 true 时视为 running（快照校正）。
+ */
+export function computeDerivedState({ running = false, permissionWaiting = false, outcome = null, info = null } = {}) {
+  const busy = isTimeBusy(info?.time);
+  const finalOutcome = outcome ?? info?.outcome ?? null;
+  let state;
+  if (permissionWaiting) state = "permission-waiting";
+  else if (running || busy) state = "running";
+  else if (finalOutcome === "failed") state = "failed";
+  else if (finalOutcome === "interrupted") state = "interrupted";
+  else if (finalOutcome === "succeeded") state = "idle";
+  else if (info) state = "idle";
+  else state = "unknown";
+  return { state, outcome: finalOutcome };
+}
+
+export const SUPERVISOR_SESSION_TITLE = "Supervisor";
+const titleFixInFlight = new Set();
+
+/**
+ * 将持续 supervisor 会话的标题固定为 "Supervisor"。
+ * sessionIdOrInfo 可以是会话 ID（需 options.agent === "supervisor"）或含 { id/sessionID, agent, title } 的会话信息对象。
+ * 使用模块级 in-flight Set 防止并发/事件循环重复调用；失败记录错误并返回 false，不抛出。
+ */
+export async function ensureSupervisorTitle(ctx, sessionIdOrInfo, options = {}) {
+  const info = sessionIdOrInfo && typeof sessionIdOrInfo === "object" ? sessionIdOrInfo : null;
+  const sessionID =
+    typeof sessionIdOrInfo === "string" ? sessionIdOrInfo : info?.id || info?.sessionID || null;
+  if (!sessionID) return false;
+  const agent = info ? info.agent ?? options.agent ?? null : options.agent ?? null;
+  if (agent !== "supervisor") return false;
+  if (info && info.title === SUPERVISOR_SESSION_TITLE) return false;
+  if (titleFixInFlight.has(sessionID)) return false;
+  if (!ctx?.session || typeof ctx.session.update !== "function") {
+    logError(ctx, `固定 supervisor 会话标题失败 ${sessionID}: ctx.session.update 不可用`);
+    return false;
+  }
+  titleFixInFlight.add(sessionID);
+  try {
+    await ctx.session.update({ sessionID, title: SUPERVISOR_SESSION_TITLE });
+    if (info) info.title = SUPERVISOR_SESSION_TITLE;
+    return true;
+  } catch (err) {
+    logError(ctx, `固定 supervisor 会话标题失败 ${sessionID}:`, err);
+    return false;
+  } finally {
+    titleFixInFlight.delete(sessionID);
+  }
+}
+
+export function createStateTracker(ctx, _options = {}) {
+  let watchManager = null;
+
+  // 运行时状态
+  const running = new Set(); // sessionID
+  const pendingPermissions = new Map(); // permissionID -> sessionID
+  const outcomes = new Map(); // sessionID -> "succeeded" | "failed" | "interrupted"
+  const sessions = new Map(); // sessionID -> 缓存的会话信息
+  const children = new Map(); // parentID -> Set<childID>（来自事件缓存）
+  const jobs = new Map(); // jobID -> { id, sessionID, status, kind }（仅保存 running）
+  const shells = new Map(); // shellID -> sessionID（仅保存 running）
+  const supervisorIds = new Set(); // 已知的 supervisor agent 会话 ID（用于固定标题）
+
+  let stopped = false;
+  let started = false;
+  let activeIterator = null;
+  let loopPromise = null;
+  const ignoredEventTypes = new Set();
+
+  /* ----------------------------- 基础辅助 ------------------------------ */
+
+  function addChild(parentID, childID) {
+    if (!parentID || !childID) return;
+    let set = children.get(parentID);
+    if (!set) {
+      set = new Set();
+      children.set(parentID, set);
+    }
+    set.add(childID);
+  }
+
+  function removeChild(parentID, childID) {
+    const set = children.get(parentID);
+    if (set) {
+      set.delete(childID);
+      if (set.size === 0) children.delete(parentID);
+    }
+  }
+
+  function hasPendingPermissions(sessionID) {
+    for (const sid of pendingPermissions.values()) {
+      if (sid === sessionID) return true;
+    }
+    return false;
+  }
+
+  function pendingPermissionCount(sessionID) {
+    let count = 0;
+    for (const sid of pendingPermissions.values()) {
+      if (sid === sessionID) count += 1;
+    }
+    return count;
+  }
+
+  function clearPermissionsForSession(sessionID) {
+    for (const [pid, sid] of pendingPermissions) {
+      if (sid === sessionID) pendingPermissions.delete(pid);
+    }
+  }
+
+  function getPendingPermissionIds(sessionID) {
+    const ids = [];
+    for (const [pid, sid] of pendingPermissions) {
+      if (sid === sessionID) ids.push(pid);
+    }
+    return ids;
+  }
+
+  function hasRunningJobFor(sessionID) {
+    for (const job of jobs.values()) {
+      if (job.sessionID === sessionID) return true;
+    }
+    return false;
+  }
+
+  function hasRunningShell(sessionID) {
+    for (const sid of shells.values()) {
+      if (sid === sessionID) return true;
+    }
+    return false;
+  }
+
+  function resolveDirectory(info) {
+    return info?.location?.directory || ctx?.location?.directory || null;
+  }
+
+  function cacheSession(info, { merge = false } = {}) {
+    if (!info || typeof info !== "object") return null;
+    const id = info.id || info.sessionID;
+    if (!id) return null;
+    const prev = sessions.get(id) || null;
+    const next = merge && prev ? { ...prev, ...info, id } : { ...info, id };
+    sessions.set(id, next);
+    if (next.parentID && next.parentID !== id) addChild(next.parentID, id);
+    return next;
+  }
+
+  function peekSession(sessionID) {
+    return sessions.get(sessionID) || null;
+  }
+
+  async function refreshSession(sessionID) {
+    if (!sessionID) return null;
+    try {
+      const res = await ctx.session.get({ sessionID });
+      const info = res?.data ?? res;
+      if (info && typeof info === "object") {
+        const cached = sessions.get(sessionID) || null;
+        const merged = { ...info, id: info.id || sessionID };
+        // 仅当新快照缺失时才沿用缓存的 location/parentID，避免旧 outcome 污染新快照
+        if (merged.location == null && cached?.location != null) merged.location = cached.location;
+        if (merged.parentID === undefined && cached?.parentID !== undefined) merged.parentID = cached.parentID;
+        sessions.set(sessionID, merged);
+        if (merged.parentID && merged.parentID !== sessionID) addChild(merged.parentID, sessionID);
+        return merged;
+      }
+      return sessions.get(sessionID) || null;
+    } catch (err) {
+      log(ctx, `读取会话信息失败 ${sessionID}:`, err?.message || err);
+      return sessions.get(sessionID) || null;
+    }
+  }
+
+  async function getSessionInfo(sessionID, { refresh = false } = {}) {
+    if (!refresh) {
+      const cached = sessions.get(sessionID);
+      if (cached) return cached;
+    }
+    return refreshSession(sessionID);
+  }
+
+  /* --------------------------- supervisor 固定标题 --------------------------- */
+
+  async function enforceSupervisorTitleFor(idOrInfo) {
+    let info = typeof idOrInfo === "string" ? sessions.get(idOrInfo) : idOrInfo;
+    const id = typeof idOrInfo === "string" ? idOrInfo : info?.id || info?.sessionID;
+    if (!id) return false;
+    if (
+      !supervisorIds.has(id) &&
+      info?.agent !== "supervisor" &&
+      sessions.get(id)?.agent !== "supervisor"
+    ) {
+      return false;
+    }
+    supervisorIds.add(id);
+    // 需要 agent/title 字段才能判断：缓存缺失或不完整时先取一次最新快照
+    if (!info || info.agent == null || info.title === undefined) {
+      const fresh = await refreshSession(id);
+      if (fresh) info = fresh;
+    }
+    if (!info || info.agent !== "supervisor") return false;
+    if (info.title === SUPERVISOR_SESSION_TITLE) return false;
+    const changed = await ensureSupervisorTitle(ctx, info);
+    if (changed) {
+      const cached = sessions.get(id);
+      if (cached) cached.title = SUPERVISOR_SESSION_TITLE;
+      info.title = SUPERVISOR_SESSION_TITLE;
+    }
+    return changed;
+  }
+
+  // 对已知 supervisor 会话：先获取最新快照，再检查标题是否被自动起名覆盖
+  async function checkSupervisorTitle(sessionID) {
+    if (!sessionID) return false;
+    if (!supervisorIds.has(sessionID) && sessions.get(sessionID)?.agent !== "supervisor") {
+      return false;
+    }
+    supervisorIds.add(sessionID);
+    const fresh = await refreshSession(sessionID);
+    if (!fresh || fresh.agent !== "supervisor") return false;
+    if (fresh.title === SUPERVISOR_SESSION_TITLE) return false;
+    const changed = await ensureSupervisorTitle(ctx, fresh);
+    if (changed) {
+      const cachedNow = sessions.get(sessionID);
+      if (cachedNow) cachedNow.title = SUPERVISOR_SESSION_TITLE;
+    }
+    return changed;
+  }
+
+  // setup 时扫描当前会话列表，补齐已存在的 supervisor 会话（历史会话或插件重启前创建）
+  async function scanSupervisorSessions() {
+    try {
+      const res = await ctx.session.list({ limit: 100 });
+      const list = normalizeSessionList(res);
+      let fixed = 0;
+      for (const s of list) {
+        if (!s || s.agent !== "supervisor") continue;
+        const id = s.id || s.sessionID;
+        if (!id) continue;
+        supervisorIds.add(id);
+        cacheSession(s);
+        if (s.title !== SUPERVISOR_SESSION_TITLE) {
+          if (await enforceSupervisorTitleFor(id)) fixed += 1;
+        }
+      }
+      if (fixed > 0) log(ctx, `已固定 ${fixed} 个 supervisor 会话标题`);
+      return fixed;
+    } catch (err) {
+      logError(ctx, "扫描 supervisor 会话失败:", err);
+      return 0;
+    }
+  }
+
+  /* ----------------------------- 状态计算 ------------------------------ */
+
+  function deriveState(sessionID, info) {
+    const mergedInfo = info ?? sessions.get(sessionID) ?? null;
+    const outcome = outcomes.get(sessionID) ?? mergedInfo?.outcome ?? null;
+    return computeDerivedState({
+      running: running.has(sessionID),
+      permissionWaiting: hasPendingPermissions(sessionID),
+      outcome,
+      info: mergedInfo,
+    });
+  }
+
+  async function listChildrenFromHost(parentID, directory) {
+    const input = { parentID, limit: 100 };
+    if (directory) input.directory = directory;
+    try {
+      const res = await ctx.session.list(input);
+      return normalizeSessionList(res);
+    } catch (err) {
+      logError(ctx, `列出子会话失败 parentID=${parentID}:`, err?.message || err);
+      return [];
+    }
+  }
+
+  async function getDescendants(sessionID, opts = {}) {
+    const maxDepth = opts.maxDepth ?? MAX_DESCENDANT_DEPTH;
+    const rootInfo = opts.rootInfo ?? sessions.get(sessionID) ?? null;
+    const rootDir = resolveDirectory(rootInfo);
+    const visited = new Set([sessionID]);
+    const result = [];
+    let frontier = [{ id: sessionID, depth: 0, directory: rootDir }];
+
+    while (frontier.length > 0) {
+      const next = [];
+      for (const node of frontier) {
+        if (node.depth >= maxDepth) continue;
+        const listed = await listChildrenFromHost(node.id, node.directory || rootDir);
+        const candidates = new Map(); // childID -> listed info
+        for (const child of listed) {
+          if (child && child.id) candidates.set(child.id, child);
+        }
+        for (const cachedChildID of children.get(node.id) || []) {
+          if (!candidates.has(cachedChildID)) candidates.set(cachedChildID, null);
+        }
+        for (const [childID, listedInfo] of candidates) {
+          if (visited.has(childID)) continue;
+          visited.add(childID);
+          const fresh = (await refreshSession(childID)) || listedInfo || sessions.get(childID) || null;
+          const derived = deriveState(childID, fresh);
+          const entry = {
+            id: childID,
+            parentID: node.id,
+            depth: node.depth + 1,
+            title: fresh?.title || "",
+            agent: fresh?.agent ?? null,
+            model: fresh?.model ?? null,
+            state: derived.state,
+            outcome: derived.outcome,
+            running: running.has(childID) || isTimeBusy(fresh?.time),
+            permissionWaiting: hasPendingPermissions(childID),
+            info: fresh,
+          };
+          result.push(entry);
+          next.push({
+            id: childID,
+            depth: node.depth + 1,
+            directory: resolveDirectory(fresh) || node.directory || rootDir,
+          });
+        }
+      }
+      frontier = next;
+    }
+    return result;
+  }
+
+  /**
+   * settled（输出就绪）判定：
+   * 1. 本会话不在运行；2. 无未决权限；3. 无活跃后代；
+   * 4. 无运行中的后台 job/shell；5. outcome=succeeded；6. 存在最终 assistant 文本输出。
+   */
+  async function isSettledDetailed(sessionID, providedInfo) {
+    const no = (reason) => ({ settled: false, reason });
+
+    const fresh = providedInfo ?? (await refreshSession(sessionID));
+    if (!fresh && !running.has(sessionID) && !outcomes.has(sessionID) && !sessions.has(sessionID)) {
+      return no("会话信息不可用");
+    }
+
+    // 1) 本会话是否仍在运行
+    if (running.has(sessionID)) return no("execution 仍在运行（事件状态）");
+    if (isTimeBusy(fresh?.time)) {
+      return no("session.time.busy 晚于 idle（或 idle 缺失），仍在运行");
+    }
+
+    // 2) 未决权限
+    if (hasPendingPermissions(sessionID)) return no("存在未处理的权限请求");
+
+    // 3) 后代会话检查（递归，深度上限 5）
+    const descendants = await getDescendants(sessionID, { rootInfo: fresh });
+    const descendantIds = new Set(descendants.map((d) => d.id));
+    for (const d of descendants) {
+      if (d.running || d.state === "running") {
+        return no(`后代会话 ${d.id} 仍在运行`);
+      }
+      if (d.permissionWaiting || d.state === "permission-waiting") {
+        return no(`后代会话 ${d.id} 正在等待权限`);
+      }
+      if (hasRunningJobFor(d.id)) return no(`后代会话 ${d.id} 有运行中的后台 job`);
+      if (hasRunningShell(d.id)) return no(`后代会话 ${d.id} 有运行中的 shell`);
+    }
+
+    // 4) 本会话及后代的后台 job / shell
+    for (const job of jobs.values()) {
+      if (job.sessionID === sessionID || descendantIds.has(job.sessionID)) {
+        return no(`存在运行中的后台 job ${job.id}（kind=${job.kind || "unknown"}）`);
+      }
+    }
+    if (hasRunningShell(sessionID)) return no("存在运行中的 shell");
+
+    // 5) outcome 必须为 succeeded
+    const outcome = outcomes.get(sessionID) ?? fresh?.outcome ?? null;
+    if (outcome !== "succeeded") {
+      return no(`outcome 不是 succeeded（当前：${outcome ?? "未知"}）`);
+    }
+
+    // 6) 最终 assistant 文本输出 + shell 消息兜底检查
+    try {
+      const raw = await ctx.session.context({ sessionID });
+      const messages = normalizeMessages(raw);
+      for (const msg of messages) {
+        if (msg && msg.type === "shell" && msg.status === "running") {
+          return no("上下文中存在运行中的 shell 消息");
+        }
+      }
+      const hasAssistantText = messages.some(
+        (msg) => msg && msg.type === "assistant" && extractAssistantText(msg).trim() !== "",
+      );
+      if (!hasAssistantText) return no("没有可供读取的 assistant 文本输出");
+    } catch (err) {
+      // 极端情况下无法读取上下文：记录日志，仍按其余条件判断
+      logError(ctx, `读取会话上下文失败（impact: settled 判定跳过输出检查）${sessionID}:`, err?.message || err);
+    }
+
+    return { settled: true, reason: "ok" };
+  }
+
+  async function isSettled(sessionID, info) {
+    try {
+      const result = await isSettledDetailed(sessionID, info);
+      return result.settled;
+    } catch (err) {
+      logError(ctx, `isSettled 检查异常 ${sessionID}:`, err);
+      return false;
+    }
+  }
+
+  async function getStatusDetails(sessionID, opts = {}) {
+    const { includeDescendants = false, includeOutput = true } = opts;
+    let info = await refreshSession(sessionID);
+    if (!info) {
+      const cached = sessions.get(sessionID);
+      if (!cached) {
+        const err = new Error(`会话不存在或无法读取：${sessionID}`);
+        err.code = "SESSION_NOT_FOUND";
+        throw err;
+      }
+      info = cached;
+    }
+
+    const derived = deriveState(sessionID, info);
+    let settled = false;
+    let settledReason = null;
+    try {
+      const check = await isSettledDetailed(sessionID, info);
+      settled = check.settled;
+      settledReason = check.reason;
+    } catch (err) {
+      logError(ctx, `计算 settled 失败 ${sessionID}:`, err);
+      settled = false;
+      settledReason = "检查 settled 时发生异常";
+    }
+
+    const descendants = await getDescendants(sessionID, { rootInfo: info });
+    const activeDescendants = descendants
+      .filter(
+        (d) =>
+          d.running ||
+          d.state === "running" ||
+          d.permissionWaiting ||
+          d.state === "permission-waiting" ||
+          hasRunningJobFor(d.id) ||
+          hasRunningShell(d.id),
+      )
+      .map((d) => ({
+        id: d.id,
+        title: d.title,
+        agent: d.agent,
+        state: d.state,
+        outcome: d.outcome,
+        parentID: d.parentID,
+        depth: d.depth,
+      }));
+
+    let lastOutput = null;
+    let lastOutputError = null;
+    if (includeOutput) {
+      try {
+        const raw = await ctx.session.context({ sessionID });
+        const messages = normalizeMessages(raw);
+        const text = findLastAssistantText(messages);
+        if (text) {
+          lastOutput = {
+            text,
+            fullLength: text.length,
+            truncated: text.length > OUTPUT_PREVIEW_CHARS,
+            preview: shorten(text, OUTPUT_PREVIEW_CHARS),
+          };
+        }
+      } catch (err) {
+        logError(ctx, `读取会话输出失败 ${sessionID}:`, err?.message || err);
+        lastOutputError = err?.message || String(err);
+      }
+    }
+
+    return {
+      sessionID,
+      title: info?.title || "(无标题)",
+      agent: info?.agent ?? null,
+      model: info?.model ?? null,
+      directory: resolveDirectory(info),
+      state: derived.state,
+      outcome: derived.outcome,
+      settled,
+      settledReason,
+      permissionWaiting: hasPendingPermissions(sessionID),
+      pendingPermissionCount: pendingPermissionCount(sessionID),
+      createdAt: info?.time?.created ?? null,
+      updatedAt: info?.time?.updated ?? null,
+      busy: isTimeBusy(info?.time),
+      descendants: includeDescendants ? descendants : undefined,
+      descendantCount: descendants.length,
+      activeDescendants,
+      lastOutput,
+      lastOutputError,
+      lastOutputOmitted: !includeOutput,
+    };
+  }
+
+  /**
+   * 单会话详细信息（用量/元数据）：复用 getStatusDetails 的状态部分，不读输出摘要。
+   * - 累计 tokens/cost 来自 session info；
+   * - 最近一次调用来自最后一条带 tokens 的 assistant 消息；
+   * - 模型上下文限制来自 ctx.model.list（失败/缺失时标注未知，不报错）。
+   */
+  async function getSessionDetails(sessionID) {
+    const base = await getStatusDetails(sessionID, {
+      includeDescendants: false,
+      includeOutput: false,
+    });
+    const info = (await getSessionInfo(sessionID)) || {};
+    const modelRef = info.model ?? base.model ?? null;
+    const directory = base.directory || resolveDirectory(info) || null;
+
+    const cumulativeTokens = summarizeTokenUsage(info.tokens);
+    const cost =
+      typeof info.cost === "number" && Number.isFinite(info.cost) ? info.cost : null;
+
+    let latestCall = null;
+    try {
+      const raw = await ctx.session.context({ sessionID });
+      latestCall = findLatestAssistantUsage(normalizeMessages(raw));
+    } catch (err) {
+      logError(ctx, `读取会话最近调用用量失败 ${sessionID}:`, err);
+    }
+
+    let modelInfo = null;
+    if (modelRef && typeof ctx.model?.list === "function") {
+      try {
+        const listInput = directory ? { location: { directory } } : undefined;
+        const modelList = await ctx.model.list(listInput);
+        modelInfo = findModelInfo(modelList, modelRef);
+      } catch (err) {
+        logError(ctx, `读取模型列表失败 ${sessionID}:`, err);
+      }
+    }
+
+    const contextLimit =
+      modelInfo?.limit?.context != null && Number.isFinite(Number(modelInfo.limit.context))
+        ? Number(modelInfo.limit.context)
+        : null;
+    const latestInputContext =
+      latestCall?.usage?.inputContext != null ? latestCall.usage.inputContext : null;
+    const contextUsagePercent =
+      latestInputContext != null && contextLimit != null && contextLimit > 0
+        ? (latestInputContext / contextLimit) * 100
+        : null;
+
+    return {
+      ...base,
+      parentID: info.parentID ?? null,
+      model: modelRef,
+      modelName: modelInfo?.name ?? null,
+      modelLimit: modelInfo?.limit ?? null,
+      cumulativeTokens,
+      cost,
+      latestCall,
+      latestInputContext,
+      contextLimit,
+      contextUsagePercent,
+    };
+  }
+
+  /* ----------------------------- 事件处理 ------------------------------ */
+
+  async function triggerSettledCheck(sessionID) {
+    if (!sessionID || stopped) return;
+    try {
+      await watchManager?.handleSettledCheck?.(ctx, sessionID, api);
+    } catch (err) {
+      logError(ctx, `watch settled 检查失败 ${sessionID}:`, err);
+    }
+  }
+
+  async function handleEvent(ev) {
+    if (!ev || typeof ev !== "object") return;
+    const type = typeof ev.type === "string" ? ev.type : "";
+    const data = ev.data && typeof ev.data === "object" ? ev.data : {};
+    let watchEvent = ev;
+
+    switch (type) {
+      case "session.created": {
+        const id = data.sessionID || data.id;
+        if (!id) break;
+        const info = {
+          id,
+          parentID: data.parentID,
+          projectID: data.projectID,
+          title: data.title,
+          agent: data.agent,
+          model: data.model,
+          location: data.location || (ev.location ? { directory: ev.location.directory } : undefined),
+          metadata: data.metadata,
+          time: data.time || { created: ev.created, updated: ev.created },
+          outcome: data.outcome,
+        };
+        const cached = cacheSession(info);
+        if (data.agent === "supervisor" || cached?.agent === "supervisor") {
+          supervisorIds.add(id);
+          await enforceSupervisorTitleFor(id);
+        }
+        break;
+      }
+      case "session.updated": {
+        const raw = data.session || data.info || data;
+        const id = raw?.id || raw?.sessionID || data.sessionID || data.id;
+        if (!id) break;
+        const next = { ...raw, id };
+        delete next.info;
+        delete next.session;
+        const merged = cacheSession(next, { merge: true });
+        const isSupervisor =
+          raw?.agent === "supervisor" ||
+          data.agent === "supervisor" ||
+          merged?.agent === "supervisor" ||
+          supervisorIds.has(id);
+        if (isSupervisor) {
+          supervisorIds.add(id);
+          if (merged?.title !== SUPERVISOR_SESSION_TITLE) {
+            await enforceSupervisorTitleFor(id);
+          }
+        }
+        break;
+      }
+      case "session.deleted": {
+        const id = data.sessionID || data.id;
+        if (!id) break;
+        running.delete(id);
+        outcomes.delete(id);
+        supervisorIds.delete(id);
+        clearPermissionsForSession(id);
+        for (const job of Array.from(jobs.values())) {
+          if (job.sessionID === id) jobs.delete(job.id);
+        }
+        for (const [shellID, sid] of Array.from(shells.entries())) {
+          if (sid === id) shells.delete(shellID);
+        }
+        const cached = sessions.get(id);
+        sessions.delete(id);
+        if (cached?.parentID) removeChild(cached.parentID, id);
+        children.delete(id);
+        break;
+      }
+      case "session.execution.started": {
+        const id = data.sessionID || data.id;
+        if (!id) break;
+        running.add(id);
+        outcomes.delete(id); // 新一轮执行开始，清除上一轮结果
+        if (supervisorIds.has(id) || sessions.get(id)?.agent === "supervisor") {
+          await checkSupervisorTitle(id);
+        }
+        break;
+      }
+      case "session.execution.succeeded": {
+        const id = data.sessionID || data.id;
+        if (!id) break;
+        running.delete(id);
+        outcomes.set(id, "succeeded");
+        if (supervisorIds.has(id) || sessions.get(id)?.agent === "supervisor") {
+          await checkSupervisorTitle(id);
+        }
+        break;
+      }
+      case "session.execution.failed": {
+        const id = data.sessionID || data.id;
+        if (!id) break;
+        running.delete(id);
+        outcomes.set(id, "failed");
+        break;
+      }
+      case "session.execution.interrupted": {
+        const id = data.sessionID || data.id;
+        if (!id) break;
+        running.delete(id);
+        outcomes.set(id, "interrupted");
+        break;
+      }
+      case "permission.asked": {
+        const sessionID = data.sessionID || data.sessionId;
+        if (!sessionID) break;
+        const permissionID = data.id || data.permissionID || ev.id || `perm:${sessionID}:${ev.created ?? Date.now()}`;
+        pendingPermissions.set(permissionID, sessionID);
+        break;
+      }
+      case "permission.replied": {
+        const permissionID = data.id || data.permissionID || data.requestID;
+        // 先根据权限 ID 找回所属会话，供 watch 清除 permission-waiting 去重标记
+        let sessionID = data.sessionID || data.sessionId || null;
+        if (!sessionID && permissionID && pendingPermissions.has(permissionID)) {
+          sessionID = pendingPermissions.get(permissionID);
+        }
+        if (permissionID && pendingPermissions.has(permissionID)) {
+          pendingPermissions.delete(permissionID);
+        } else if (sessionID) {
+          clearPermissionsForSession(sessionID);
+        }
+        if (sessionID && !data.sessionID) {
+          watchEvent = { ...ev, data: { ...data, sessionID } };
+        }
+        break;
+      }
+      case "experimental.job.updated": {
+        const rawInfo = data.info && typeof data.info === "object" ? data.info : data;
+        const jobID = rawInfo.id || data.jobID;
+        const prev = jobID ? jobs.get(jobID) : null;
+        const sessionID = rawInfo.sessionID || rawInfo.sessionId || data.sessionID || prev?.sessionID || null;
+        const status = typeof rawInfo.status === "string" ? rawInfo.status : "";
+        const kind = rawInfo.kind || rawInfo.type || null;
+        if (!jobID || !sessionID || !status) {
+          log(ctx, "忽略无法解析的 experimental.job.updated 事件:", ev?.id, "data keys=", Object.keys(data));
+          break;
+        }
+        if (status === "running") {
+          jobs.set(jobID, { id: jobID, sessionID, status, kind });
+        } else {
+          jobs.delete(jobID);
+        }
+        await triggerSettledCheck(sessionID);
+        break;
+      }
+      case "session.shell.started":
+      case "shell.created":
+      case "shell.started": {
+        const sessionID = data.sessionID || data.shell?.sessionID || data.info?.sessionID;
+        const shellID = data.shell?.id || data.shellID || data.id || data.info?.id;
+        if (!sessionID || !shellID) {
+          log(ctx, `忽略无法解析的 ${type} 事件:`, ev?.id);
+          break;
+        }
+        shells.set(shellID, sessionID);
+        break;
+      }
+      case "session.shell.ended":
+      case "shell.exited":
+      case "shell.ended": {
+        const shellID = data.shell?.id || data.shellID || data.id || data.info?.id;
+        let sessionID = data.sessionID || data.shell?.sessionID || data.info?.sessionID || null;
+        if (shellID && shells.has(shellID)) {
+          sessionID = shells.get(shellID);
+          shells.delete(shellID);
+        } else if (sessionID) {
+          for (const [sidKey, ssid] of Array.from(shells.entries())) {
+            if (ssid === sessionID) {
+              shells.delete(sidKey);
+              break;
+            }
+          }
+        }
+        if (sessionID) await triggerSettledCheck(sessionID);
+        break;
+      }
+      case "session.status": {
+        // 兼容旧事件（v2.6.7 未观察到）；仅做尽力而为的更新
+        const id = data.sessionID || data.id;
+        const status = typeof data.status === "string" ? data.status : data.info?.status;
+        if (typeof data.outcome === "string" && VALID_OUTCOMES.has(data.outcome)) {
+          if (id) outcomes.set(id, data.outcome);
+        }
+        if (!id || !status) break;
+        if (status === "running" || status === "busy") {
+          running.add(id);
+        } else if (status === "idle" || status === "completed" || status === "settled") {
+          running.delete(id);
+          await triggerSettledCheck(id);
+        }
+        break;
+      }
+      default: {
+        if (type && !ignoredEventTypes.has(type)) {
+          ignoredEventTypes.add(type);
+          log(ctx, "忽略未处理事件类型:", type);
+        }
+        break;
+      }
+    }
+
+    // 先让内部状态更新完成后，再通知 watch 模块处理事件级通知/去重
+    try {
+      await watchManager?.handleSessionEvent?.(ctx, watchEvent, api);
+    } catch (err) {
+      logError(ctx, `watch 事件处理失败 ${type}:`, err);
+    }
+
+    // 执行成功（以及后续 job/shell 结束）触发 settled 检查
+    if (type === "session.execution.succeeded") {
+      const id = data.sessionID || data.id;
+      if (id) await triggerSettledCheck(id);
+    }
+  }
+
+  function start() {
+    if (started) return loopPromise;
+    started = true;
+    loopPromise = (async () => {
+      try {
+        const iterable = ctx.event.subscribe();
+        activeIterator = iterable[Symbol.asyncIterator]();
+        while (!stopped) {
+          let step;
+          try {
+            step = await activeIterator.next();
+          } catch (err) {
+            if (!stopped) logError(ctx, "事件流读取失败:", err);
+            break;
+          }
+          if (stopped || step.done) break;
+          try {
+            await handleEvent(step.value);
+          } catch (err) {
+            logError(ctx, `处理事件异常（已继续监听）:`, step.value?.type, err);
+          }
+        }
+      } catch (err) {
+        if (!stopped) logError(ctx, "事件订阅初始化失败:", err);
+      }
+    })();
+    return loopPromise;
+  }
+
+  function stop() {
+    stopped = true;
+    try {
+      const it = activeIterator;
+      activeIterator = null;
+      if (it && typeof it.return === "function") {
+        const ret = it.return();
+        if (ret && typeof ret.catch === "function") ret.catch(() => {});
+      }
+    } catch {
+      // 忽略关闭时的异常
+    }
+  }
+
+  const api = {
+    // 生命周期
+    start,
+    stop,
+    isStopped: () => stopped,
+    handleEvent,
+    setWatchManager(manager) {
+      watchManager = manager;
+    },
+    // 状态读取
+    deriveState,
+    isSettled,
+    isSettledDetailed,
+    getDescendants,
+    getStatusDetails,
+    getSessionDetails,
+    refreshSession,
+    getSessionInfo,
+    cacheSession,
+    peekSession,
+    hasPendingPermissions,
+    pendingPermissionCount,
+    getPendingPermissionIds,
+    hasRunningJobFor,
+    hasRunningShell,
+    // supervisor 会话标题固定
+    ensureSupervisorTitle: enforceSupervisorTitleFor,
+    scanSupervisorSessions,
+    isSupervisorSession: (id) => supervisorIds.has(id),
+    getSupervisorIds: () => new Set(supervisorIds),
+    // 调试/测试用快照
+    getInternals() {
+      return {
+        running: new Set(running),
+        pendingPermissions: new Map(pendingPermissions),
+        outcomes: new Map(outcomes),
+        sessions: new Map(sessions),
+        children: new Map(Array.from(children.entries()).map(([k, v]) => [k, new Set(v)])),
+        jobs: new Map(jobs),
+        shells: new Map(shells),
+        supervisorIds: new Set(supervisorIds),
+      };
+    },
+  };
+
+  return api;
+}

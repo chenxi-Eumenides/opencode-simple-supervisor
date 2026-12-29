@@ -1,0 +1,41 @@
+{
+  "name": "opencode-simple-supervisor",
+  "version": "1.0.0",
+  "description": "Lightweight supervisor plugin for OpenCode V2: coordinate multiple sessions with scoped tools, opt-in watch, and subagent model policies.",
+  "type": "module",
+  "license": "MIT",
+  "main": "dist/opencode-simple-supervisor.js",
+  "exports": {
+    ".": {
+      "import": "./dist/opencode-simple-supervisor.js"
+    },
+    "./server": {
+      "import": "./dist/opencode-simple-supervisor.js"
+    }
+  },
+  "files": [
+    "dist/opencode-simple-supervisor.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "ai",
+    "agents",
+    "supervisor",
+    "orchestration"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chenxi-Eumenides/opencode-simple-supervisor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/chenxi-Eumenides/opencode-simple-supervisor/issues"
+  },
+  "homepage": "https://github.com/chenxi-Eumenides/opencode-simple-supervisor#readme",
+  "scripts": {
+    "build": "node scripts/build.js",
+    "test": "node --test test/unit/*.test.js"
+  }
+}

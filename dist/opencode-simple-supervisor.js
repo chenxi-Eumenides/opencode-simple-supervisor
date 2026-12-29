@@ -391,7 +391,7 @@ function stripDuplicateSupervisorEnvelope(text) {
 }
 function buildSupervisorEnvelope(message) {
   const body = stripDuplicateSupervisorEnvelope(message);
-  return ["[SUPERVISOR MESSAGE]", "From: supervisor agent", "---", body].join(`
+  return ["[SUPERVISOR MESSAGE] From: supervisor agent", "---", body].join(`
 `);
 }
 function filterOutSupervisorSessions(sessions) {

@@ -442,7 +442,7 @@ export function stripDuplicateSupervisorEnvelope(text) {
 
 export function buildSupervisorEnvelope(message) {
   const body = stripDuplicateSupervisorEnvelope(message);
-  return ["[SUPERVISOR MESSAGE]", "From: supervisor agent", "---", body].join("\n");
+  return ["[SUPERVISOR MESSAGE] From: supervisor agent", "---", body].join("\n");
 }
 
 /* -------------------------------------------------------------------------- */

@@ -93,7 +93,7 @@ async function applyPolicy(ctx, { input, caller, requestedAgent, policy }) {
     `已阻止复用 ${requestedAgent} 旧子会话 ${reuseID}：会话 ${caller} 的 ${requestedAgent} 子代理策略已变更，` +
       `当前策略模型 ${modelStr}，旧子会话模型 ${oldModelStr}。` +
       `请省略 sessionID 重新调用 subagent(agent="${requestedAgent}", ...) 新建 ${requestedAgent} 子代理；` +
-      `如需调整策略请让 supervisor 调用 supervisor_set_subagent_model。`,
+      `如需调整策略请让 supervisor 调用 supervisor_subagent_set_model。`,
   );
   e.__supervisorPolicyBlocked = true;
   throw e;
@@ -132,7 +132,7 @@ export function createSubagentBeforeHook(ctx, { store }) {
       );
       throw new Error(
         `[opencode-simple-supervisor] 子代理模型策略应用失败（caller=${caller}, agent=${requestedAgent}）：${reason}。` +
-          `为避免策略静默失效，本次 subagent 调用已阻止；请检查策略或让 supervisor 重新调用 supervisor_set_subagent_model。`,
+          `为避免策略静默失效，本次 subagent 调用已阻止；请检查策略或让 supervisor 重新调用 supervisor_subagent_set_model。`,
       );
     }
   };

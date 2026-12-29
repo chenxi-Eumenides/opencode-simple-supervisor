@@ -89,7 +89,7 @@ export function normalizeModelList(result) {
 }
 
 /**
- * 规范化 ctx.model.list() 条目（供 supervisor_get_capabilities 使用）：
+ * 规范化 ctx.model.list() 条目（供 supervisor_capabilities_get 使用）：
  * 跳过缺少 providerID/modelID 的条目；variants 支持 {id} 对象或字符串数组。
  */
 export function normalizeModelEntries(result) {
@@ -143,7 +143,7 @@ export function normalizeModelEntries(result) {
 }
 
 /**
- * 格式化 supervisor_get_capabilities 的模型列表输出。
+ * 格式化 supervisor_capabilities_get 的模型列表输出。
  * 过滤顺序：provider（精确、不区分大小写）→ filter（provider/model 与名称子串）→ disabled。
  */
 export function formatModelList({
@@ -351,7 +351,7 @@ export function resolveAgentKeyFromList(agents, input) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Token 用量与模型限制（supervisor_get_session_details 使用）                  */
+/* Token 用量与模型限制（supervisor_session_details 使用）                     */
 /* -------------------------------------------------------------------------- */
 
 function toFiniteNumberOrNull(value) {
@@ -726,7 +726,7 @@ export function buildSupervisorEnvelope(message) {
 
 /**
  * 从会话列表中排除所有 agent === "supervisor" 的会话（不限项目/父子层级），
- * 返回保留列表与忽略数量（供 supervisor_list_sessions 使用）。
+ * 返回保留列表与忽略数量（供 supervisor_session_list 使用）。
  */
 export function filterOutSupervisorSessions(sessions) {
   const list = Array.isArray(sessions) ? sessions : [];
@@ -878,16 +878,36 @@ export function formatStatusDetails(d, { includeDescendants = false } = {}) {
       for (const detailLine of detailLines) lines.push(`  ${detailLine}`);
       lines.push("  options: once（仅本次允许）/ always（总是允许）/ reject（拒绝）");
       lines.push(
-        `  回复方式：supervisor_reply_permission(session_id=${d.sessionID ?? "<session_id>"}, request_id=${
+        `  回复方式：supervisor_permission_reply(session_id=${d.sessionID ?? "<session_id>"}, request_id=${
           rec?.id ?? rec?.requestID ?? "<request_id>"
         }, decision="once"|"always"|"reject", message="可选说明")`,
       );
     }
     if (pending.length > shown.length) {
-      lines.push(`  （其余 ${pending.length - shown.length} 个请求未列出；可用 supervisor_get_session_details 查看）`);
+      lines.push(`  （其余 ${pending.length - shown.length} 个请求未列出；可用 supervisor_session_details 查看）`);
     }
   } else {
     lines.push("权限等待: 否");
+  }
+  {
+    const formsList = Array.isArray(d.pendingForms) ? d.pendingForms : [];
+    const formsCount = d.pendingFormsCount ?? formsList.length;
+    if (formsCount > 0 || formsList.length > 0) {
+      lines.push(`待回答表单: ${formsCount}`);
+      if (formsList.length === 0) {
+        lines.push("  （未获取到表单详情；可用 supervisor_session_details 查看）");
+      } else {
+        const shownForms = formsList.slice(0, 3);
+        for (const form of shownForms) {
+          lines.push(...formatFormDigestLines(form, d.sessionID));
+        }
+        if (formsList.length > shownForms.length) {
+          lines.push(
+            `  （其余 ${formsList.length - shownForms.length} 个表单未列出；可用 supervisor_session_details 查看）`,
+          );
+        }
+      }
+    }
   }
   lines.push(
     `子会话: 共 ${d.descendantCount ?? 0} 个，活跃 ${Array.isArray(d.activeDescendants) ? d.activeDescendants.length : 0} 个`,
@@ -913,7 +933,7 @@ export function formatStatusDetails(d, { includeDescendants = false } = {}) {
   } else if (d.lastOutputError) {
     lines.push(`最后输出摘要: 读取失败（${d.lastOutputError}）`);
   } else if (d.lastOutput && d.lastOutput.preview) {
-    lines.push("最后输出摘要（全文用 supervisor_read_messages 查看）:");
+    lines.push("最后输出摘要（全文用 supervisor_session_messages 查看）:");
     lines.push(d.lastOutput.preview);
   } else {
     lines.push("最后输出摘要: （暂无 assistant 文本输出）");
@@ -1034,11 +1054,31 @@ export function formatSessionDetails(d) {
       lines.push(`  （其余 ${d.pendingPermissions.length - shown.length} 个请求未列出）`);
     }
   }
+  {
+    const formsList = Array.isArray(d.pendingForms) ? d.pendingForms : [];
+    const formsCount = d.pendingFormsCount ?? formsList.length;
+    if (formsCount > 0 || formsList.length > 0) {
+      lines.push(`待回答表单: ${formsCount}`);
+      if (formsList.length === 0) {
+        lines.push("  （未获取到表单详情；可用 supervisor_session_details 查看）");
+      } else {
+        const shownForms = formsList.slice(0, 3);
+        for (const form of shownForms) {
+          lines.push(...formatFormDigestLines(form, d.sessionID));
+        }
+        if (formsList.length > shownForms.length) {
+          lines.push(
+            `  （其余 ${formsList.length - shownForms.length} 个表单未列出；可用 supervisor_session_details 查看）`,
+          );
+        }
+      }
+    }
+  }
   return lines.join("\n");
 }
 
 /* -------------------------------------------------------------------------- */
-/* Watch 通知模板                                                              */
+/* 会话通知模板                                                                */
 /* -------------------------------------------------------------------------- */
 
 /**
@@ -1140,6 +1180,144 @@ export function formatPermissionRequestLines(record = {}) {
   return lines;
 }
 
+/* -------------------------------------------------------------------------- */
+/* 表单（Form）详情与展示                                                      */
+/* -------------------------------------------------------------------------- */
+
+function clipInlineText(value, max = 200) {
+  const str = typeof value === "string" ? value : String(value ?? "");
+  const oneLine = str.replace(/\s+/g, " ").trim();
+  if (oneLine.length <= max) return oneLine;
+  return `${oneLine.slice(0, Math.max(0, max - 1))}…`;
+}
+
+function formatFormOption(opt) {
+  if (opt && typeof opt === "object") {
+    const value = opt.value ?? opt.id ?? "";
+    const label = opt.label ?? opt.name ?? "";
+    if (label && String(label) !== String(value)) return `${value}=${label}`;
+    return String(value);
+  }
+  return String(opt);
+}
+
+function summarizeFormField(field) {
+  const f = field && typeof field === "object" ? field : { key: String(field ?? "?") };
+  const key = f.key ?? f.name ?? "?";
+  const type = f.type ?? "unknown";
+  const required = f.required === true ? "必填" : "非必填";
+  const parts = [`key=${key}`, `type=${type}`, required];
+  if (typeof f.title === "string" && f.title.trim()) parts.push(`标题=${clipInlineText(f.title, 80)}`);
+  if (f.custom === true) parts.push("custom=true");
+  const options = Array.isArray(f.options) ? f.options : [];
+  if (options.length > 0) {
+    const shown = options.slice(0, 10).map(formatFormOption).join(", ");
+    const rest = options.length > 10 ? ` …(+${options.length - 10})` : "";
+    parts.push(`options: ${clipInlineText(shown, 240)}${rest}`);
+  }
+  if (typeof f.description === "string" && f.description.trim()) {
+    parts.push(`description: ${clipInlineText(f.description, 200)}`);
+  }
+  return parts.join(" | ");
+}
+
+/**
+ * 表单请求详情行（form-waiting 通知与工具复用）。
+ * 输出 form_id / form_title / metadata（若有）/ fields 列表（最多 20 个字段）。
+ */
+export function formatFormRequestLines(form = {}) {
+  const f = form && typeof form === "object" ? form : {};
+  const id = f.id ?? f.formID ?? "(未知)";
+  const lines = [];
+  lines.push(`form_id: ${id}`);
+  lines.push(
+    `form_title: ${
+      typeof f.title === "string" && f.title.trim() ? clipInlineText(f.title, 200) : "(无标题)"
+    }`,
+  );
+  if (f.metadata != null) {
+    let metaText = "";
+    if (typeof f.metadata === "string") metaText = f.metadata;
+    else {
+      try {
+        metaText = JSON.stringify(f.metadata);
+      } catch {
+        metaText = String(f.metadata);
+      }
+    }
+    if (metaText && metaText !== "{}") lines.push(`metadata: ${clipInlineText(metaText, 300)}`);
+  }
+  const fields = Array.isArray(f.fields) ? f.fields : [];
+  if (fields.length === 0) {
+    lines.push("fields: （宿主未提供字段详情）");
+  } else {
+    const maxFields = 20;
+    const shown = fields.slice(0, maxFields);
+    lines.push(
+      `fields（共 ${fields.length} 个${fields.length > maxFields ? `，仅显示前 ${maxFields} 个` : ""}）:`,
+    );
+    for (const field of shown) lines.push(`  - ${summarizeFormField(field)}`);
+  }
+  return lines;
+}
+
+// 状态/详情中的待回答表单摘要（compact）
+export function formatFormDigestLines(form, sessionID) {
+  const f = form && typeof form === "object" ? form : {};
+  const id = f.id ?? f.formID ?? "?";
+  const title =
+    typeof f.title === "string" && f.title.trim() ? clipInlineText(f.title, 120) : "(无标题)";
+  const fields = Array.isArray(f.fields) ? f.fields : [];
+  const shown = fields.slice(0, 8).map((field) => {
+    const fl = field && typeof field === "object" ? field : {};
+    const key = fl.key ?? fl.name ?? "?";
+    const type = fl.type ?? "unknown";
+    const required = fl.required === true ? "必填" : "非必填";
+    const options = Array.isArray(fl.options)
+      ? fl.options
+          .slice(0, 6)
+          .map(formatFormOption)
+          .join("/")
+      : "";
+    return `${key}(${type},${required}${options ? `,可选值: ${clipInlineText(options, 120)}` : ""})`;
+  });
+  const rest = fields.length > 8 ? ` …(+${fields.length - 8})` : "";
+  const lines = [
+    `- form_id=${id} 标题=${title}；字段: ${
+      shown.length > 0 ? shown.join("; ") : "（无）"
+    }${rest}`,
+  ];
+  lines.push(
+    `  回复方式：supervisor_form_reply(session_id=${sessionID ?? "<session_id>"}, form_id=${id}, answer={...} 或 cancel=true, message="可选说明")`,
+  );
+  return lines;
+}
+
+function resolveFormDisplay(extra = {}, targetDetails) {
+  const formID = extra.formID ?? extra.formId ?? null;
+  const pending = Array.isArray(targetDetails?.pendingForms) ? targetDetails.pendingForms : [];
+  const match =
+    formID != null
+      ? pending.find((f) => f && String(f.id ?? f.formID) === String(formID)) || null
+      : null;
+  const base = extra.form && typeof extra.form === "object" ? extra.form : {};
+  const pick = (key, fallback = null) => {
+    if (extra[key] !== undefined && extra[key] !== null) return extra[key];
+    if (base[key] !== undefined && base[key] !== null) return base[key];
+    if (match?.[key] !== undefined && match?.[key] !== null) return match[key];
+    return fallback;
+  };
+  return {
+    ...(match || {}),
+    ...base,
+    id: formID ?? base.id ?? match?.id ?? extra.id ?? "(未知)",
+    sessionID: pick("sessionID", targetDetails?.sessionID ?? extra.sessionID ?? null),
+    title: pick("title", ""),
+    metadata: pick("metadata", null),
+    fields: pick("fields", Array.isArray(match?.fields) ? match.fields : []),
+  };
+}
+
 function resolvePermissionDisplayRecord(extra, targetDetails) {
   const requestID = extra.requestID ?? extra.id ?? null;
   const pending = Array.isArray(targetDetails?.pendingPermissions)
@@ -1176,10 +1354,12 @@ function resolvePermissionDisplayRecord(extra, targetDetails) {
 export function formatWatchEventMessage({ event, targetDetails, extra = {} }) {
   const title = targetDetails?.title || "(无标题)";
   const id = targetDetails?.sessionID || extra.sessionID || "(未知ID)";
-  const state = targetDetails?.state || (event === "permission-waiting" ? "permission-waiting" : event);
+  const state =
+    targetDetails?.state ||
+    (event === "permission-waiting" || event === "form-waiting" ? event : event);
   const outcome = targetDetails?.outcome ?? extra.outcome ?? "-";
   const lines = [
-    "[opencode-simple-supervisor watch]",
+    "[opencode-simple-supervisor] 会话通知",
     `event: ${event}`,
     `session: ${title} (${id})`,
     `state: ${state} (outcome: ${outcome})`,
@@ -1223,10 +1403,22 @@ export function formatWatchEventMessage({ event, targetDetails, extra = {} }) {
     lines.push(...formatPermissionRequestLines(record));
     const requestId = record.id ?? "(未知)";
     lines.push(
-      `回复方式：supervisor_reply_permission(session_id=${id}, request_id=${requestId}, decision="once"|"always"|"reject", message="可选说明")`,
+      `回复方式：supervisor_permission_reply(session_id=${id}, request_id=${requestId}, decision="once"|"always"|"reject", message="可选说明")`,
     );
     lines.push(
       "请根据用户授权范围与风险决定：仅在明确授权/低风险必要操作时允许，不确定时向用户报告请求详情等待指示。",
+    );
+    return lines.join("\n");
+  }
+  if (event === "form-waiting") {
+    const form = resolveFormDisplay(extra, targetDetails);
+    lines.push(...formatFormRequestLines(form));
+    const formId = form.id ?? extra.formID ?? "(未知)";
+    lines.push(
+      `回复方式：supervisor_form_reply(session_id=${id}, form_id=${formId}, answer={...} 或 cancel=true, message="可选说明")`,
+    );
+    lines.push(
+      "请读取表单字段要求后调用 supervisor_form_reply 作答；不确定或涉及敏感操作时先向用户确认。",
     );
     return lines.join("\n");
   }
@@ -1234,27 +1426,8 @@ export function formatWatchEventMessage({ event, targetDetails, extra = {} }) {
   return lines.join("\n");
 }
 
-export function formatPeriodicWatchMessage({ targetDetails, now = Date.now() }) {
-  const title = targetDetails?.title || "(无标题)";
-  const id = targetDetails?.sessionID || "(未知ID)";
-  const state = targetDetails?.state || "unknown";
-  const outcome = targetDetails?.outcome ?? "-";
-  const lines = [
-    "[opencode-simple-supervisor periodic check]",
-    `session: ${title} (${id})`,
-    `state: ${state} (outcome: ${outcome}, settled: ${targetDetails?.settled === true ? "true" : "false"})`,
-    `checked_at: ${formatTime(now)}`,
-  ];
-  if (targetDetails?.lastOutput?.preview) {
-    lines.push("last_output_summary:");
-    lines.push(shorten(targetDetails.lastOutput.preview, 300));
-  }
-  lines.push("请判断该会话是否需要处理或向用户汇报；如无需处理可忽略本消息。");
-  return lines.join("\n");
-}
-
 /* -------------------------------------------------------------------------- */
-/* 策略与 watch 规则摘要                                                       */
+/* 策略摘要                                                                    */
 /* -------------------------------------------------------------------------- */
 
 export function formatPolicyList(policies) {
@@ -1267,17 +1440,4 @@ export function formatPolicyList(policies) {
         }）`,
     )
     .join("\n");
-}
-
-export function formatWatchRuleSummary(rule, titleOf) {
-  const events = Array.isArray(rule.events) && rule.events.length > 0 ? rule.events.join(", ") : "（无）";
-  const interval = rule.interval_minutes != null ? `${rule.interval_minutes} 分钟` : "（无）";
-  const title = typeof titleOf === "function" ? titleOf(rule.target_session_id) : "";
-  const target = title ? `${title} (${rule.target_session_id})` : rule.target_session_id;
-  return `- 目标 ${target}: events=[${events}] | interval=${interval}`;
-}
-
-export function formatWatchRuleList(rules, titleOf) {
-  if (!Array.isArray(rules) || rules.length === 0) return "（无）";
-  return rules.map((r) => formatWatchRuleSummary(r, titleOf)).join("\n");
 }

@@ -23,36 +23,31 @@ import {
   formatStatusDetails,
   formatSessionDetails,
   formatPermissionRequestLines,
+  formatFormRequestLines,
   formatPolicyList,
-  formatWatchRuleList,
-  formatWatchRuleSummary,
   filterOutSupervisorSessions,
 } from "./format.js";
 
 export const SUPERVISOR_TOOL_NAMES = [
-  "supervisor_list_sessions",
-  "supervisor_get_session_status",
-  "supervisor_get_session_details",
-  "supervisor_read_messages",
-  "supervisor_send_message",
-  "supervisor_create_session",
-  "supervisor_interrupt_session",
-  "supervisor_set_subagent_model",
-  "supervisor_delete_session",
-  "supervisor_watch",
-  "supervisor_get_capabilities",
-  "supervisor_rename_session",
-  "supervisor_list_watches",
-  "supervisor_reply_permission",
+  "supervisor_session_list",
+  "supervisor_session_create",
+  "supervisor_session_status",
+  "supervisor_session_details",
+  "supervisor_session_messages",
+  "supervisor_session_send",
+  "supervisor_session_rename",
+  "supervisor_session_interrupt",
+  "supervisor_session_delete",
+  "supervisor_subagent_set_model",
+  "supervisor_capabilities_get",
+  "supervisor_permission_reply",
+  "supervisor_form_reply",
   "supervisor_automation_create",
   "supervisor_automation_list",
+  "supervisor_automation_delete",
 ];
 
-export const ALLOWED_WATCH_EVENTS = ["settled", "failed", "interrupted", "permission-waiting"];
-
 export const ALLOWED_DELIVERY = ["queue", "steer"];
-
-export const AUTO_WATCH_EVENTS = ["settled", "failed", "permission-waiting"];
 
 function normalizeInput(input) {
   return input && typeof input === "object" && !Array.isArray(input) ? input : {};
@@ -176,115 +171,70 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     return fromPlugin || null;
   }
 
-  // 自动 watch：无规则则添加默认三事件；已有规则则补齐缺失的默认事件（保留其他事件与周期）；失败不阻断主流程
-  // 注意：不改动 interval，因此不调用 watch.syncTimers（避免频繁派发重置其他周期规则）
-  async function ensureAutoWatch(supervisorSessionID, targets) {
-    const result = { added: [], updated: [], existing: [], failed: [] };
-    const canSet = store && typeof store.setWatchRules === "function";
-    for (const target of targets) {
-      if (!target || target === supervisorSessionID) continue;
-      let existingRule = null;
-      try {
-        if (store && typeof store.getWatch === "function") {
-          existingRule = store.getWatch(supervisorSessionID, target);
-        } else if (store && typeof store.listWatchesForSupervisor === "function") {
-          const rules = store.listWatchesForSupervisor(supervisorSessionID);
-          existingRule = Array.isArray(rules)
-            ? rules.find((r) => r && r.target_session_id === target) || null
-            : null;
-        }
-      } catch (err) {
-        logError(ctx, `检查已有 watch 规则失败 ${target}:`, err);
-      }
-      if (existingRule) {
-        const existingEvents = Array.isArray(existingRule.events) ? existingRule.events : [];
-        const merged = [...existingEvents];
-        const addedEvents = [];
-        for (const ev of AUTO_WATCH_EVENTS) {
-          if (!merged.includes(ev)) {
-            merged.push(ev);
-            addedEvents.push(ev);
-          }
-        }
-        if (addedEvents.length === 0) {
-          result.existing.push(target);
-          continue;
-        }
-        if (!canSet) {
-          result.failed.push({ target, error: "store.setWatchRules 不可用（无法补齐缺失的默认事件）" });
-          continue;
-        }
-        try {
-          await store.setWatchRules(supervisorSessionID, [target], {
-            events: merged,
-          });
-          result.updated.push({ target, events: merged, addedEvents });
-        } catch (err) {
-          logError(ctx, `补齐已有 watch 规则失败 ${target}:`, err);
-          result.failed.push({ target, error: err instanceof Error ? err.message : String(err) });
-        }
-        continue;
-      }
-      if (!canSet) {
-        result.failed.push({ target, error: "store.setWatchRules 不可用" });
-        continue;
-      }
-      try {
-        await store.setWatchRules(supervisorSessionID, [target], {
-          events: [...AUTO_WATCH_EVENTS],
-        });
-        result.added.push(target);
-      } catch (err) {
-        logError(ctx, `自动开启 watch 失败 ${target}:`, err);
-        result.failed.push({ target, error: err instanceof Error ? err.message : String(err) });
-      }
+  // 内部自动通知追踪：将目标会话追加到本 supervisor 的自动通知归属表（不向 supervisor 暴露 watch 概念）
+  // 失败只记录日志并返回错误信息，不阻断主操作
+  async function trackTargets(supervisorSessionID, targets) {
+    if (!store || typeof store.trackTargets !== "function") {
+      logError(ctx, "store.trackTargets 不可用，无法注册后台自动通知");
+      return { ok: false, error: "store.trackTargets 不可用" };
     }
-    return result;
+    try {
+      await store.trackTargets(supervisorSessionID, targets);
+      return { ok: true, error: null };
+    } catch (err) {
+      logError(ctx, "注册后台自动通知失败:", err);
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
   }
 
-  function formatAutoWatchLines(autoWatch, result) {
-    if (!autoWatch) {
-      return [
-        '未自动开启 watch（auto_watch=false）。如需等待目标结果，可手动调用 supervisor_watch（如 events=["settled","failed","permission-waiting"]）并结束回合。',
-      ];
+  function formatTrackResult(result) {
+    if (!result || result.ok) return [];
+    return [`后台自动通知注册失败（不影响操作）：${result.error}。`];
+  }
+
+  // 解析子代理策略键（优先 agent 列表 id，其次 name；回退小写原值）
+  async function resolveSubagentPolicyKey(subagentInput) {
+    let agentList = null;
+    try {
+      agentList = await ctx.agent.list();
+    } catch (err) {
+      logError(ctx, "读取 agent 列表失败（策略键回退到小写原值）:", err);
     }
-    const lines = [];
-    if (result && result.added.length > 0) {
-      lines.push(
-        `已自动开启 watch（events=[${AUTO_WATCH_EVENTS.join(", ")}]）：${result.added.join(", ")}；收到通知后请先核实再汇报。`,
-      );
+    const resolved = resolveAgentKeyFromList(agentList, subagentInput);
+    const canonicalKey = resolved.key || subagentInput.trim().toLowerCase();
+    if (!canonicalKey) throw new Error("subagent 不能为空");
+    return { canonicalKey, resolved, agentList };
+  }
+
+  // 校验 create_session 的 subagent_models（普通对象，key 非空，value 可 parseModel）；在创建会话前调用
+  function normalizeSubagentModels(input) {
+    if (input === undefined || input === null) return null;
+    if (typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("subagent_models 必须是对象：{ [agent]: provider/model[#variant] }");
     }
-    if (result && result.updated.length > 0) {
-      for (const u of result.updated) {
-        lines.push(
-          `已为已有 watch 规则补齐默认事件：${u.target}（新增 ${u.addedEvents.join(", ")}；现 events=[${u.events.join(", ")}]；保留既有周期/其他事件）。`,
+    const entries = [];
+    for (const [rawAgent, rawModel] of Object.entries(input)) {
+      const agentKey = typeof rawAgent === "string" ? rawAgent.trim() : "";
+      if (!agentKey) throw new Error("subagent_models 的 key（agent）不能为空");
+      if (typeof rawModel !== "string" || !rawModel.trim()) {
+        throw new Error(
+          `subagent_models["${agentKey}"] 必须是非空模型字符串（provider/model 或 provider/model#variant）`,
         );
       }
+      let ref;
+      try {
+        ref = parseModel(rawModel);
+      } catch (err) {
+        throw new Error(
+          `subagent_models["${agentKey}"] 模型无效：${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      entries.push({ agent: agentKey, model: ref });
     }
-    if (result && result.existing.length > 0) {
-      lines.push(`已有 watch 规则（保留，无需补齐）：${result.existing.join(", ")}。`);
-    }
-    if (result && result.failed.length > 0) {
-      lines.push(
-        `自动开启 watch 失败（不影响主操作）：${result.failed
-          .map((f) => `${f.target}: ${f.error}`)
-          .join("；")}`,
-      );
-    }
-    if (
-      result &&
-      result.added.length === 0 &&
-      result.updated.length === 0 &&
-      result.existing.length === 0 &&
-      result.failed.length === 0
-    ) {
-      lines.push("未添加新的 watch 规则。");
-    }
-    lines.push("可用 supervisor_list_watches 查看当前监听；需要自定义事件/周期或关闭时用 supervisor_watch。");
-    return lines;
+    return entries;
   }
 
-  /* 1. supervisor_list_sessions */
+  /* 1. supervisor_session_list */
   async function listSessions(input) {
     const directory = optionalString(input.directory, "directory");
     const project = optionalString(input.project, "project");
@@ -402,7 +352,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     });
   }
 
-  /* 2. supervisor_get_session_status */
+  /* 2. supervisor_session_status */
   async function getSessionStatus(input) {
     const ids = collectSessionIds(input.session_id, input.session_ids);
     if (ids.length === 0) throw new Error("需要提供 session_id 或 session_ids（至少一个）");
@@ -429,20 +379,20 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     if (errors.length > 0) parts.push(`以下会话读取失败：\n${errors.join("\n")}`);
     if (anyRunning) {
       parts.push(
-        "如仍需等待结果：通过 send_message/create_session 派发的目标默认已自动 watch（settled/failed/permission-waiting），可结束回合等通知；用 supervisor_list_watches 查看监听；需要自定义/周期时再用 supervisor_watch；不必反复查询。",
+        "如仍需等待结果：通过 supervisor_session_send / supervisor_session_create 派发的目标会自动纳入后台通知（settled/failed/interrupted/permission-waiting/form-waiting），可结束回合等待通知；收到通知先核实再汇报；不必反复查询。",
       );
     }
     return parts.join("\n\n");
   }
 
-  /* 3. supervisor_get_session_details */
+  /* 3. supervisor_session_details */
   async function getSessionDetails(input) {
     const id = requiredString(input.session_id, "session_id");
     const details = await state.getSessionDetails(id);
     return formatSessionDetails(details);
   }
 
-  /* 4. supervisor_read_messages */
+  /* 4. supervisor_session_messages */
   async function readMessages(input) {
     const id = requiredString(input.session_id, "session_id");
     const includeTitle = await state.getSessionInfo(id, { refresh: true }).catch(() => null);
@@ -480,7 +430,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     return formatRecentMessages({ sessionID: id, title, messages, limit });
   }
 
-  /* 4. supervisor_send_message */
+  /* 4. supervisor_session_send */
   async function sendMessage(input, context) {
     const targets = collectSessionIds(input.session_id, input.session_ids);
     if (targets.length === 0) throw new Error("需要提供 session_id 或 session_ids（至少一个目标）");
@@ -502,11 +452,6 @@ function makeHandlers(ctx, { config, store, state, watch }) {
       }
       delivery = trimmed;
     }
-
-    if (input.auto_watch !== undefined && typeof input.auto_watch !== "boolean") {
-      throw new Error("auto_watch 必须是布尔值 true 或 false");
-    }
-    const autoWatch = input.auto_watch !== false;
 
     const envelope = buildSupervisorEnvelope(message);
     const results = [];
@@ -579,17 +524,15 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     if (successCount === 0) {
       throw new Error(`所有目标均发送失败（不等待目标执行）：\n${lines.join("\n")}`);
     }
-    const autoWatchResult = autoWatch
-      ? await ensureAutoWatch(context.sessionID, successTargets)
-      : null;
+    const trackResult = await trackTargets(context.sessionID, successTargets);
     return [
       `已向 ${successCount}/${targets.length} 个会话发送消息（不等待执行完成，delivery=${delivery}）：`,
       lines.join("\n"),
-      ...formatAutoWatchLines(autoWatch, autoWatchResult),
+      ...formatTrackResult(trackResult),
     ].join("\n");
   }
 
-  /* 5. supervisor_create_session */
+  /* 5. supervisor_session_create */
   async function createSession(input, context) {
     const title = optionalString(input.title, "title");
     if (title && title.length > 200) {
@@ -599,12 +542,10 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     if (input.prompt !== undefined && input.prompt !== null && typeof input.prompt !== "string") {
       throw new Error("prompt 必须是字符串");
     }
-    if (input.auto_watch !== undefined && typeof input.auto_watch !== "boolean") {
-      throw new Error("auto_watch 必须是布尔值 true 或 false");
-    }
-    const autoWatch = input.auto_watch !== false;
     const prompt =
       typeof input.prompt === "string" && input.prompt.trim() !== "" ? input.prompt : null;
+    // 在创建会话前校验子代理模型策略，避免无效参数产生孤儿会话
+    const subagentModels = normalizeSubagentModels(input.subagent_models);
 
     let agentName = config.default_agent;
     if (input.agent !== undefined && input.agent !== null && input.agent !== "") {
@@ -614,7 +555,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     }
     if (String(agentName).trim().toLowerCase() === "supervisor") {
       throw new Error(
-        "不能通过 supervisor_create_session 创建 agent=supervisor 的会话；supervisor 自身会话由插件自动创建/管理，请使用其他 agent",
+        "不能通过 supervisor_session_create 创建 agent=supervisor 的会话；supervisor 自身会话由插件自动创建/管理，请使用其他 agent",
       );
     }
 
@@ -748,6 +689,36 @@ function makeHandlers(ctx, { config, store, state, watch }) {
       location: created.location ?? { directory: targetDirectory },
     });
 
+    // 子代理模型策略：在标题确认后、发送初始 prompt 前批量写入；失败则不发送 prompt / 不注册追踪
+    const appliedSubagentModels = [];
+    if (subagentModels && subagentModels.length > 0) {
+      let agentList = null;
+      try {
+        agentList = await ctx.agent.list();
+      } catch (err) {
+        logError(ctx, "读取 agent 列表失败（策略键回退到小写原值）:", err);
+      }
+      for (const entry of subagentModels) {
+        const resolved = resolveAgentKeyFromList(agentList, entry.agent);
+        const canonicalKey = resolved.key || entry.agent.trim().toLowerCase();
+        if (!canonicalKey) {
+          throw new Error(
+            `创建会话已创建（id=${created.id}）但子代理模型策略写入失败：subagent "${entry.agent}" 无效。未发送初始消息；可重试或清理该会话。`,
+          );
+        }
+        try {
+          await store.setPolicy(created.id, canonicalKey, entry.model, context.sessionID);
+        } catch (err) {
+          throw new Error(
+            `创建会话已创建（id=${created.id}）但子代理模型策略写入失败（${entry.agent}: ${formatModel(entry.model)}）：${
+              err instanceof Error ? err.message : String(err)
+            }。未发送初始消息；可重试或清理该会话。`,
+          );
+        }
+        appliedSubagentModels.push({ agent: entry.agent, key: canonicalKey, model: entry.model });
+      }
+    }
+
     let promptStatus = "未提供初始消息";
     if (prompt) {
       const envelope = buildSupervisorEnvelope(prompt);
@@ -777,12 +748,10 @@ function makeHandlers(ctx, { config, store, state, watch }) {
         meta.length > 0 ? `（${meta.join("，")}）` : ""
       }`;
     } else {
-      modelLine = "- 模型 ID: 未知（无法解析默认模型；可用 supervisor_get_capabilities 查询可用模型 ID 后指定 model）";
+      modelLine = "- 模型 ID: 未知（无法解析默认模型；可用 supervisor_capabilities_get 查询可用模型 ID 后指定 model）";
     }
-    const autoWatchResult = autoWatch
-      ? await ensureAutoWatch(context.sessionID, [created.id])
-      : null;
-    return [
+    const trackResult = await trackTargets(context.sessionID, [created.id]);
+    const resultLines = [
       "已创建会话：",
       `- id: ${created.id}`,
       `- title: ${confirmedTitle ?? created.title ?? "(将由宿主自动命名)"}`,
@@ -790,11 +759,18 @@ function makeHandlers(ctx, { config, store, state, watch }) {
       modelLine,
       `- directory: ${created.location?.directory ?? targetDirectory}`,
       `- 初始消息: ${promptStatus}`,
-      ...formatAutoWatchLines(autoWatch, autoWatchResult),
-    ].join("\n");
+    ];
+    if (appliedSubagentModels.length > 0) {
+      resultLines.push("- 子代理模型策略:");
+      for (const applied of appliedSubagentModels) {
+        resultLines.push(`  - ${applied.agent}: ${formatModel(applied.model)}`);
+      }
+    }
+    resultLines.push(...formatTrackResult(trackResult));
+    return resultLines.join("\n");
   }
 
-  /* 6. supervisor_interrupt_session */
+  /* 6. supervisor_session_interrupt */
   async function interruptSession(input, context) {
     const id = requiredString(input.session_id, "session_id");
     if (id === context.sessionID) {
@@ -823,7 +799,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     ].join("\n");
   }
 
-  /* supervisor_delete_session */
+  /* supervisor_session_delete */
   async function deleteSession(input, context) {
     const id = requiredString(input.session_id, "session_id");
     if (id === context.sessionID) {
@@ -929,14 +905,13 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     } catch (err) {
       logError(ctx, "清理本地会话缓存失败:", err);
     }
-    // 尽力清理本 supervisor 的相关 watch 规则（失败不影响删除结果）
+    // 尽力清理本 supervisor 的自动通知归属（失败不影响删除结果）
     try {
       if (store && typeof store.removeWatchRules === "function") {
         await store.removeWatchRules(context.sessionID, allIds);
-        if (watch && typeof watch.syncTimers === "function") watch.syncTimers(ctx);
       }
     } catch (err) {
-      logError(ctx, "清理 watch 规则失败（不影响删除结果）:", err);
+      logError(ctx, "清理自动通知归属失败（不影响删除结果）:", err);
     }
     // 尽力清理 watch 内部去重/确认标记（含被删目标及其子会话；失败不影响删除结果）
     try {
@@ -986,7 +961,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     return resultLines.join("\n");
   }
 
-  /* 7. supervisor_set_subagent_model */
+  /* 7. supervisor_subagent_set_model */
   async function setSubagentModel(input, context) {
     const sessionID = requiredString(input.session_id, "session_id");
     const subagentInput = requiredString(input.subagent, "subagent");
@@ -994,15 +969,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
       throw new Error("必须提供 model：字符串（provider/model 或 provider/model#variant）或 null（清除策略）");
     }
 
-    let agentList = null;
-    try {
-      agentList = await ctx.agent.list();
-    } catch (err) {
-      logError(ctx, "读取 agent 列表失败（策略键回退到小写原值）:", err);
-    }
-    const resolved = resolveAgentKeyFromList(agentList, subagentInput);
-    const canonicalKey = resolved.key || subagentInput.trim().toLowerCase();
-    if (!canonicalKey) throw new Error("subagent 不能为空");
+    const { canonicalKey, resolved } = await resolveSubagentPolicyKey(subagentInput);
 
     let action;
     if (input.model === null) {
@@ -1031,94 +998,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     return lines.join("\n");
   }
 
-  /* 8. supervisor_watch */
-  async function watchTool(input, context) {
-    const targets = collectSessionIds(undefined, input.session_ids);
-    if (targets.length === 0) throw new Error("session_ids 不能为空（至少指定一个目标会话）");
-    if (typeof input.enabled !== "boolean") {
-      throw new Error("enabled 必须是布尔值 true 或 false");
-    }
-    if (targets.includes(context.sessionID)) {
-      throw new Error("不能对 supervisor 自身会话开启或关闭 watch");
-    }
-
-    let events;
-    if (input.events !== undefined && input.events !== null) {
-      if (!Array.isArray(input.events)) {
-        throw new Error(`events 必须是数组，可选值：${ALLOWED_WATCH_EVENTS.join(", ")}`);
-      }
-      const normalized = [];
-      for (const ev of input.events) {
-        if (typeof ev !== "string") {
-          throw new Error(`events 中存在非字符串项：${String(ev)}`);
-        }
-        const trimmed = ev.trim();
-        if (!ALLOWED_WATCH_EVENTS.includes(trimmed)) {
-          throw new Error(`不支持的 watch 事件 "${ev}"；仅允许：${ALLOWED_WATCH_EVENTS.join(", ")}`);
-        }
-        if (!normalized.includes(trimmed)) normalized.push(trimmed);
-      }
-      events = normalized;
-    }
-
-    let interval;
-    if (input.interval_minutes !== undefined && input.interval_minutes !== null) {
-      const n =
-        typeof input.interval_minutes === "number"
-          ? input.interval_minutes
-          : Number(String(input.interval_minutes).trim());
-      if (!Number.isFinite(n) || n <= 0) {
-        throw new Error("interval_minutes 必须是大于 0 的数字（单位：分钟）");
-      }
-      interval = n;
-    }
-
-    const operationLines = [];
-    let watchEnabledWithRules = false;
-    if (input.enabled === true) {
-      if (!(events && events.length > 0) && interval === undefined) {
-        throw new Error(
-          "enabled=true 时必须提供非空的 events 或 interval_minutes（>0），否则 watch 不会产生任何通知",
-        );
-      }
-      // 存储已按 location 分 key，规则不再记录 supervisor_directory
-      const patch = {};
-      if (events !== undefined) patch.events = events;
-      if (interval !== undefined) patch.interval_minutes = interval;
-      const updated = await store.setWatchRules(context.sessionID, targets, patch);
-      watch.syncTimers(ctx);
-      watchEnabledWithRules = updated.length > 0;
-      operationLines.push(
-        `已更新观察规则（目标 ${targets.length} 个）：events=[${(events || updated[0]?.events || []).join(", ") || "（保留/无）"}]，interval=${
-          interval !== undefined ? `${interval} 分钟` : updated[0]?.interval_minutes != null ? `${updated[0].interval_minutes} 分钟（保留）` : "（无）"
-        }`,
-      );
-      for (const rule of updated) {
-        operationLines.push(formatWatchRuleSummary(rule, (id) => state.peekSession(id)?.title || ""));
-      }
-    } else {
-      const removed = await store.removeWatchRules(context.sessionID, targets);
-      watch.syncTimers(ctx);
-      watch.clearFlagsForSupervisor(context.sessionID, targets);
-      operationLines.push(
-        `已关闭观察规则：移除 ${removed.length}/${targets.length} 条目标规则（保留其他 supervisor 与其他规则）`,
-      );
-    }
-
-    const currentRules = store.listWatchesForSupervisor(context.sessionID);
-    const titleOf = (id) => state.peekSession(id)?.title || "";
-    const lines = [
-      ...operationLines,
-      `当前本 supervisor 会话 (${context.sessionID}) 的规则（共 ${currentRules.length} 条）：`,
-      formatWatchRuleList(currentRules, titleOf),
-    ];
-    if (watchEnabledWithRules) {
-      lines.push("已开启；可以结束回合等待通知。");
-    }
-    return lines.join("\n");
-  }
-
-  /* 9. supervisor_get_capabilities */
+  /* 9. supervisor_capabilities_get */
   async function fetchGlobalDefaultModel(directory) {
     if (!ctx.model || typeof ctx.model.default !== "function") {
       return { available: false, model: null, error: "宿主未提供 ctx.model.default" };
@@ -1148,7 +1028,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     const includeVariants = input.include_variants !== false;
     const includeDisabled = input.include_disabled === true;
 
-    const lines = ["能力信息（supervisor_get_capabilities）：", `- 当前目录: ${directory ?? "未知"}`];
+    const lines = ["能力信息（supervisor_capabilities_get）：", `- 当前目录: ${directory ?? "未知"}`];
     lines.push(`- 配置 default_agent: ${config.default_agent ?? "未知"}`);
     const defaultModel = await fetchGlobalDefaultModel(directory);
     if (!defaultModel.available) {
@@ -1214,7 +1094,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     return lines.join("\n");
   }
 
-  /* 10. supervisor_rename_session */
+  /* 10. supervisor_session_rename */
   async function renameSession(input, context) {
     const id = requiredString(input.session_id, "session_id");
     const rawTitle = requiredString(input.title, "title");
@@ -1298,60 +1178,190 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     return lines.join("\n");
   }
 
-  /* 11. supervisor_list_watches */
-  async function listWatches(input, context) {
-    if (input.include_status !== undefined && typeof input.include_status !== "boolean") {
-      throw new Error("include_status 必须是布尔值 true 或 false");
+  // 校验表单 answer（按 form.fields）：未知 key / external / 必填 / 类型 / options / multiselect min/max
+  function validateFormAnswer(form, answer) {
+    const fields = Array.isArray(form?.fields) ? form.fields : [];
+    const fieldMap = new Map();
+    for (const field of fields) {
+      if (!field || typeof field !== "object") continue;
+      const key = field.key ?? field.name;
+      if (typeof key === "string" && key.trim()) fieldMap.set(key, field);
     }
-    const includeStatus = input.include_status !== false;
-    const targetFilter = optionalString(input.target_session_id, "target_session_id");
-    if (!store || typeof store.listWatchesForSupervisor !== "function") {
-      throw new Error("store.listWatchesForSupervisor 不可用，无法列出 watch 规则");
-    }
-    let rules = store.listWatchesForSupervisor(context.sessionID);
-    rules = Array.isArray(rules) ? rules.filter((r) => r && typeof r === "object") : [];
-    if (targetFilter) rules = rules.filter((r) => r.target_session_id === targetFilter);
-
-    const lines = [
-      `当前本 supervisor 会话 (${context.sessionID}) 的 watch 规则（共 ${rules.length} 条${
-        targetFilter ? `，仅目标 ${targetFilter}` : ""
-      }）：`,
-    ];
-    if (rules.length === 0) {
-      lines.push("（当前没有 watch 规则）");
-      return lines.join("\n");
-    }
-    for (const rule of rules) {
-      const target = rule.target_session_id;
-      const cachedTitle = state.peekSession?.(target)?.title || "";
-      const events =
-        Array.isArray(rule.events) && rule.events.length > 0 ? rule.events.join(", ") : "（无）";
-      const interval = rule.interval_minutes != null ? `${rule.interval_minutes} 分钟` : "（无）";
-      lines.push(
-        `- 目标 ${cachedTitle ? `${cachedTitle} (${target})` : target}: events=[${events}] | interval=${interval} | updated_at=${rule.updated_at ?? "-"}`,
-      );
-      if (!includeStatus) continue;
-      try {
-        const details = await state.getStatusDetails(target, {
-          includeOutput: false,
-          includeDescendants: false,
-        });
-        const pendingCount =
-          details.pendingPermissionCount ??
-          (Array.isArray(details.pendingPermissions) ? details.pendingPermissions.length : 0);
-        const settledText =
-          details.settled === true ? "true" : details.settled === false ? "false" : "unknown";
-        lines.push(
-          `  状态: state=${details.state ?? "unknown"} | outcome=${details.outcome ?? "-"} | settled=${settledText} | 权限等待=${pendingCount} | 最近活动=${formatTime(details.updatedAt)}`,
-        );
-      } catch (err) {
-        lines.push(`  状态读取失败：${err instanceof Error ? err.message : String(err)}`);
+    for (const key of Object.keys(answer)) {
+      if (!fieldMap.has(key)) {
+        throw new Error(`answer 包含未知字段 "${key}"（表单字段：${Array.from(fieldMap.keys()).join(", ") || "无"}）`);
       }
+    }
+    for (const [key, field] of fieldMap.entries()) {
+      const external = field.external === true || field.type === "external";
+      if (external) {
+        if (Object.prototype.hasOwnProperty.call(answer, key)) {
+          throw new Error(`字段 "${key}" 为 external 字段，不允许提交值`);
+        }
+        continue;
+      }
+      const hasValue =
+        Object.prototype.hasOwnProperty.call(answer, key) &&
+        answer[key] !== null &&
+        answer[key] !== undefined;
+      const conditional = field.hidden === true || (field.when !== undefined && field.when !== null);
+      if (!hasValue) {
+        if (field.required === true && !conditional) {
+          throw new Error(`缺少必填字段 "${key}"`);
+        }
+        continue;
+      }
+      const value = answer[key];
+      const type = typeof field.type === "string" ? field.type.trim().toLowerCase() : "";
+      if (type === "string") {
+        if (typeof value !== "string") {
+          throw new Error(`字段 "${key}" 必须是字符串`);
+        }
+        const options = Array.isArray(field.options) ? field.options : [];
+        if (options.length > 0 && field.custom !== true) {
+          const allowed = options.map((opt) =>
+            opt && typeof opt === "object" ? opt.value ?? opt.id ?? opt : opt,
+          );
+          if (!allowed.includes(value)) {
+            throw new Error(`字段 "${key}" 的值不在可选项中（可选：${allowed.join(", ")}）`);
+          }
+        }
+      } else if (type === "number") {
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+          throw new Error(`字段 "${key}" 必须是有限数字`);
+        }
+      } else if (type === "integer") {
+        if (typeof value !== "number" || !Number.isInteger(value)) {
+          throw new Error(`字段 "${key}" 必须是整数`);
+        }
+      } else if (type === "boolean") {
+        if (typeof value !== "boolean") {
+          throw new Error(`字段 "${key}" 必须是布尔值`);
+        }
+      } else if (type === "multiselect") {
+        if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) {
+          throw new Error(`字段 "${key}" 必须是字符串数组`);
+        }
+        const options = Array.isArray(field.options) ? field.options : [];
+        if (options.length > 0 && field.custom !== true) {
+          const allowed = options.map((opt) =>
+            opt && typeof opt === "object" ? opt.value ?? opt.id ?? opt : opt,
+          );
+          for (const item of value) {
+            if (!allowed.includes(item)) {
+              throw new Error(`字段 "${key}" 包含不在可选项中的值 "${item}"（可选：${allowed.join(", ")}）`);
+            }
+          }
+        }
+        const minItems = Number.isFinite(Number(field.minItems)) ? Number(field.minItems) : null;
+        const maxItems = Number.isFinite(Number(field.maxItems)) ? Number(field.maxItems) : null;
+        if (minItems != null && value.length < minItems) {
+          throw new Error(`字段 "${key}" 至少需要选择 ${minItems} 项`);
+        }
+        if (maxItems != null && value.length > maxItems) {
+          throw new Error(`字段 "${key}" 最多只能选择 ${maxItems} 项`);
+        }
+      }
+    }
+  }
+
+  /* 12b. supervisor_form_reply */
+  async function formReply(input) {
+    const sessionId = requiredString(input.session_id, "session_id");
+    const formId = requiredString(input.form_id, "form_id");
+    if (input.cancel !== undefined && typeof input.cancel !== "boolean") {
+      throw new Error("cancel 必须是布尔值 true 或 false");
+    }
+    const cancel = input.cancel === true;
+    let message;
+    if (input.message !== undefined && input.message !== null) {
+      if (typeof input.message !== "string") throw new Error("message 必须是字符串");
+      const trimmed = input.message.trim();
+      if (trimmed.length > 1000) throw new Error(`message 过长（${trimmed.length} 字符），最大 1000 字符`);
+      if (trimmed) message = trimmed;
+    }
+    if (!cancel && message) {
+      throw new Error("message 仅在 cancel=true 时允许");
+    }
+    const hasAnswer = input.answer !== undefined && input.answer !== null;
+    if (cancel && hasAnswer) {
+      throw new Error("cancel=true 与 answer 只能二选一，不能同时提供");
+    }
+    if (!cancel && !hasAnswer) {
+      throw new Error("必须提供 answer（表单回答对象）或 cancel=true");
+    }
+    let answer = null;
+    if (!cancel) {
+      if (typeof input.answer !== "object" || Array.isArray(input.answer)) {
+        throw new Error("answer 必须是对象：{ [fieldKey]: 值 }");
+      }
+      answer = input.answer;
+    }
+
+    if (typeof state.refreshPendingForms === "function") {
+      try {
+        await state.refreshPendingForms(sessionId);
+      } catch (err) {
+        logError(ctx, `刷新待回答表单失败 ${sessionId}:`, err);
+      }
+    }
+    const form =
+      typeof state.getPendingForm === "function" ? state.getPendingForm(formId, sessionId) : null;
+    if (!form) {
+      throw new Error(`表单不存在、不属于该会话或已处理：session_id=${sessionId}, form_id=${formId}`);
+    }
+    const formApi = ctx.session?.form;
+    if (!formApi) {
+      throw new Error("宿主未提供 ctx.session.form，无法回复或取消表单");
+    }
+    if (cancel) {
+      if (typeof formApi.cancel !== "function") {
+        throw new Error("宿主不支持 ctx.session.form.cancel，无法取消表单");
+      }
+      const payload = { sessionID: sessionId, formID: formId };
+      if (message) payload.message = message;
+      try {
+        await formApi.cancel(payload);
+      } catch (err) {
+        throw new Error(`取消表单失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      if (typeof formApi.reply !== "function") {
+        throw new Error("宿主不支持 ctx.session.form.reply，无法回复表单");
+      }
+      validateFormAnswer(form, answer);
+      try {
+        await formApi.reply({ sessionID: sessionId, formID: formId, answer });
+      } catch (err) {
+        throw new Error(`回复表单失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (typeof state.clearPendingForm === "function") {
+      try {
+        state.clearPendingForm(formId);
+      } catch (err) {
+        logError(ctx, `清理待回答表单记录失败 ${formId}:`, err);
+      }
+    }
+    const title = state.peekSession?.(sessionId)?.title || null;
+    const lines = [
+      cancel ? "已取消表单请求：" : "已回复表单请求：",
+      `- 会话: ${title ? `${title} (${sessionId})` : sessionId}`,
+      `- form_id: ${formId}`,
+      `- 标题: ${form.title || "(无标题)"}`,
+    ];
+    if (cancel) {
+      if (message) lines.push(`- message: ${message}`);
+      lines.push("- 结果: 已取消（表单已处理）");
+    } else {
+      lines.push(`- 回答: ${shorten(safeJson(answer), 500)}`);
+      lines.push("- 结果: 已回答（表单已处理）");
     }
     return lines.join("\n");
   }
 
-  /* 12. supervisor_reply_permission */
+  /* 12. supervisor_permission_reply */
+
   async function replyPermission(input) {
     const sessionId = requiredString(input.session_id, "session_id");
     const requestId = requiredString(input.request_id, "request_id");
@@ -1626,7 +1636,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     if (targetText) lines.push(`- target: ${targetText}`);
     lines.push(
       `- nextDueAt: ${created.nextDueAt != null ? formatTime(created.nextDueAt) : "-"}`,
-      "提示：automation 为 experimental 能力（仅用户明确要求时创建）；如需管理/清理请在宿主 OpenCode 设置中处理。",
+      "提示：automation 为 experimental 能力（仅用户明确要求时创建）；可用 supervisor_automation_list 查看，仅用户明确要求或清理自己创建的过期任务时可用 supervisor_automation_delete 删除（不可恢复）。",
     );
     return lines.join("\n");
   }
@@ -1694,6 +1704,82 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     return lines.join("\n");
   }
 
+  async function automationDelete(input, context) {
+    const automationId = requiredString(input.automation_id, "automation_id");
+    if (input.dry_run !== undefined && typeof input.dry_run !== "boolean") {
+      throw new Error("dry_run 必须是布尔值 true 或 false");
+    }
+    const dryRun = input.dry_run === true;
+    const api = ctx.experimental?.automation;
+    if (!api || typeof api.list !== "function") {
+      throw new Error(
+        "宿主未提供 ctx.experimental.automation.list，无法读取定时任务（需要支持 experimental automation 的 OpenCode 版本）",
+      );
+    }
+    const listOwn = async () => {
+      const res = await api.list({ sessionID: context.sessionID });
+      return normalizeAutomationList(res);
+    };
+    let ownItems;
+    try {
+      ownItems = await listOwn();
+    } catch (err) {
+      throw new Error(
+        `读取当前 supervisor 定时任务失败，无法确认归属：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const item = ownItems.find((it) => it && it.id === automationId);
+    if (!item) {
+      throw new Error(
+        `未找到定时任务：${automationId}（仅能删除当前 supervisor 会话创建的任务；可先用 supervisor_automation_list 查看）`,
+      );
+    }
+    if (item.sessionID != null && String(item.sessionID) !== String(context.sessionID)) {
+      throw new Error(
+        `拒绝删除定时任务 ${automationId}：该任务属于会话 ${item.sessionID}，不属于当前 supervisor 会话 ${context.sessionID}`,
+      );
+    }
+    if (dryRun) {
+      return [
+        "【dry_run 预览】将删除定时任务（未执行删除）：",
+        ...formatAutomationDetail(item).split("\n").map((line) => `  ${line}`),
+        "如需执行删除，请设置 dry_run=false 重新调用；删除不可恢复。",
+      ].join("\n");
+    }
+    if (typeof api.delete !== "function") {
+      throw new Error(
+        "宿主未提供 ctx.experimental.automation.delete，无法删除定时任务（需要支持 experimental automation 的 OpenCode 版本）",
+      );
+    }
+    try {
+      await api.delete({ automationID: automationId });
+    } catch (err) {
+      throw new Error(
+        `删除定时任务失败 ${automationId}：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    let remaining = null;
+    let stillExists = null;
+    try {
+      const after = await listOwn();
+      remaining = after.length;
+      stillExists = after.some((it) => it && it.id === automationId);
+    } catch (err) {
+      logError(ctx, `删除定时任务后核对列表失败 ${automationId}:`, err);
+    }
+    const lines = [
+      "已删除定时任务：",
+      `- id: ${automationId}`,
+      `- name: ${item.name ?? "(未命名)"}`,
+      `- 核对: ${
+        stillExists === null ? "读取失败（需检查）" : stillExists ? "仍可读取（需检查）" : "已不存在"
+      }`,
+    ];
+    if (remaining !== null) lines.push(`- 当前自有定时任务剩余：${remaining} 个`);
+    lines.push("提示：删除不可恢复。");
+    return lines.join("\n");
+  }
+
   function formatAutomationDetail(item) {
     const targetText = describeAutomationTarget(item.action, item.sessionID);
     const lines = [
@@ -1718,22 +1804,22 @@ function makeHandlers(ctx, { config, store, state, watch }) {
   }
 
   return {
-    supervisor_list_sessions: listSessions,
-    supervisor_get_session_status: getSessionStatus,
-    supervisor_get_session_details: getSessionDetails,
-    supervisor_read_messages: readMessages,
-    supervisor_send_message: sendMessage,
-    supervisor_create_session: createSession,
-    supervisor_interrupt_session: interruptSession,
-    supervisor_set_subagent_model: setSubagentModel,
-    supervisor_delete_session: deleteSession,
-    supervisor_watch: watchTool,
-    supervisor_get_capabilities: getCapabilities,
-    supervisor_rename_session: renameSession,
-    supervisor_list_watches: listWatches,
-    supervisor_reply_permission: replyPermission,
+    supervisor_session_list: listSessions,
+    supervisor_session_status: getSessionStatus,
+    supervisor_session_details: getSessionDetails,
+    supervisor_session_messages: readMessages,
+    supervisor_session_send: sendMessage,
+    supervisor_session_create: createSession,
+    supervisor_session_interrupt: interruptSession,
+    supervisor_subagent_set_model: setSubagentModel,
+    supervisor_session_delete: deleteSession,
+    supervisor_capabilities_get: getCapabilities,
+    supervisor_session_rename: renameSession,
+    supervisor_permission_reply: replyPermission,
+    supervisor_form_reply: formReply,
     supervisor_automation_create: automationCreate,
     supervisor_automation_list: automationList,
+    supervisor_automation_delete: automationDelete,
   };
 }
 
@@ -1744,9 +1830,9 @@ function makeHandlers(ctx, { config, store, state, watch }) {
 function buildToolDefinitions() {
   return [
     {
-      name: "supervisor_list_sessions",
+      name: "supervisor_session_list",
       description:
-        "列出会话（默认当前项目目录下的顶层会话）。会自动忽略所有 agent 为 supervisor 的会话（不列出其他 supervisor，也不列出你自己），并在输出中注明忽略数量。可按 directory/project 跨项目查询；filter 对 id/title/agent/directory/projectName/projectID 做不区分大小写的子串过滤；include_children=true 时包含子会话；limit 默认 20、最大 100。每个会话简洁显示状态/outcome/标题/ID/agent/模型（缺省时用 agent 或全局默认兜底并标注默认，不显示未指定）/项目名称 (projectID)/目录/更新时间（不替代 supervisor_get_session_details）。如无必要不要反复全量列举。",
+        "列出会话（默认当前项目目录下的顶层会话）。会自动忽略所有 agent 为 supervisor 的会话（不列出其他 supervisor，也不列出你自己），并在输出中注明忽略数量。可按 directory/project 跨项目查询；filter 对 id/title/agent/directory/projectName/projectID 做不区分大小写的子串过滤；include_children=true 时包含子会话；limit 默认 20、最大 100。每个会话简洁显示状态/outcome/标题/ID/agent/模型（缺省时用 agent 或全局默认兜底并标注默认，不显示未指定）/项目名称 (projectID)/目录/更新时间（不替代 supervisor_session_details）。如无必要不要反复全量列举。",
       input: {
         type: "object",
         properties: {
@@ -1759,9 +1845,9 @@ function buildToolDefinitions() {
       },
     },
     {
-      name: "supervisor_get_session_status",
+      name: "supervisor_session_status",
       description:
-        "查询一个或多个会话的当前状态快照：状态（running/idle/interrupted/failed/permission-waiting/unknown）、outcome、settled（输出就绪候选信号）、权限等待、活跃子会话、最近活动时间，以及默认返回最后 assistant 输出摘要（约 500 字符，全文用 supervisor_read_messages）。若目标仍在运行且需要等待结果：通过 supervisor_send_message/create_session 派发的目标已默认自动 watch（settled/failed/permission-waiting），可直接告知用户并结束回合等待通知；需要自定义事件/周期时再用 supervisor_watch；不必反复查询。",
+        "查询一个或多个会话的当前状态快照：状态（running/idle/interrupted/failed/permission-waiting/unknown）、outcome、settled（输出就绪候选信号）、权限等待、活跃子会话、最近活动时间，以及默认返回最后 assistant 输出摘要（约 500 字符，全文用 supervisor_session_messages）。若目标仍在运行且需要等待结果：通过 supervisor_session_send / supervisor_session_create 派发的目标会自动纳入后台通知（settled/failed/interrupted/permission-waiting/form-waiting），可直接告知用户并结束回合等待通知；收到通知先核实再处理；不必反复查询。",
       input: {
         type: "object",
         properties: {
@@ -1777,9 +1863,9 @@ function buildToolDefinitions() {
       },
     },
     {
-      name: "supervisor_get_session_details",
+      name: "supervisor_session_details",
       description:
-        "返回单个会话的详细信息：标题/ID、状态/outcome/settled、所属项目（projectName 与 projectID）、所属工作区/会话路径/项目目录、父会话、agent、模型 ID 与来源及上下文限制（模型名仅附加信息；缺省模型显示解析后的默认模型并标注来源，解析不到才显示未知）、失败/中断原因（对应状态时）、待处理权限请求摘要、会话累计 tokens（input/output/reasoning/cache_read/cache_write/total）与 cost、缓存命中率、最近一次模型调用 tokens/cost、基于最近一次调用的上下文占用估算、子会话数量等；数据不可用时标注未知。需要查看元数据/项目归属/用量分析（而非只查状态）时使用；聊天内容仍用 supervisor_read_messages。",
+        "返回单个会话的详细信息：标题/ID、状态/outcome/settled、所属项目（projectName 与 projectID）、所属工作区/会话路径/项目目录、父会话、agent、模型 ID 与来源及上下文限制（模型名仅附加信息；缺省模型显示解析后的默认模型并标注来源，解析不到才显示未知）、失败/中断原因（对应状态时）、待处理权限请求摘要、会话累计 tokens（input/output/reasoning/cache_read/cache_write/total）与 cost、缓存命中率、最近一次模型调用 tokens/cost、基于最近一次调用的上下文占用估算、子会话数量等；数据不可用时标注未知。需要查看元数据/项目归属/用量分析（而非只查状态）时使用；聊天内容仍用 supervisor_session_messages。",
       input: {
         type: "object",
         properties: {
@@ -1788,9 +1874,9 @@ function buildToolDefinitions() {
       },
     },
     {
-      name: "supervisor_read_messages",
+      name: "supervisor_session_messages",
       description:
-        "读取指定会话的当前消息快照。last_assistant_only=true 时只返回最后一条 assistant 文本输出全文（最长 12000 字符）；否则返回最后 limit 条消息（默认 10，最大 50），按角色标注 user/synthetic/assistant/idle，assistant 只取文本并简要显示 [tool: name]。等待运行中的会话完成时：派发/新建已默认自动 watch，可结束回合等待通知；需要自定义事件/周期时用 supervisor_watch；不要循环读取。",
+        "读取指定会话的当前消息快照。last_assistant_only=true 时只返回最后一条 assistant 文本输出全文（最长 12000 字符）；否则返回最后 limit 条消息（默认 10，最大 50），按角色标注 user/synthetic/assistant/idle，assistant 只取文本并简要显示 [tool: name]。等待运行中的会话完成时：派发/新建的目标会自动纳入后台通知，可结束回合等待通知；不要循环读取。",
       input: {
         type: "object",
         properties: {
@@ -1801,9 +1887,9 @@ function buildToolDefinitions() {
       },
     },
     {
-      name: "supervisor_send_message",
+      name: "supervisor_session_send",
       description:
-        "向一个或多个托管会话发送消息作为分派/追问/催办。插件会自动添加 `[SUPERVISOR MESSAGE]` 信封；`message` 只传正文，不要自行包含 `[SUPERVISOR MESSAGE]`、`From:` 或 `---` 信封头。delivery 控制投递时机：queue（默认）等目标当前工作完成后按序处理，适用于常规分派/追问；steer 在目标下一次模型调用前插入（即使正在工作），适用于紧急引导/纠偏。立即返回，不等待目标执行完成。auto_watch 默认 true：成功发送后自动为目标添加 watch 规则（events=[settled, failed, permission-waiting]）；目标已有规则时补齐缺失的默认事件（保留其他事件与既有周期），收到通知再核实汇报；auto_watch=false 时不添加（需要时手动用 supervisor_watch / 用 supervisor_list_watches 查看）。interrupt=true 时先中断目标会话再发送。不能发送给 supervisor 自身会话。",
+        "向一个或多个托管会话发送消息作为分派/追问/催办。插件会自动添加 `[SUPERVISOR MESSAGE]` 信封；`message` 只传正文，不要自行包含 `[SUPERVISOR MESSAGE]`、`From:` 或 `---` 信封头。delivery 控制投递时机：queue（默认）等目标当前工作完成后按序处理，适用于常规分派/追问；steer 在目标下一次模型调用前插入（即使正在工作），适用于紧急引导/纠偏。立即返回，不等待目标执行完成；成功发送的目标会自动纳入后台通知追踪（无需手动订阅），收到通知后先核实再处理。interrupt=true 时先中断目标会话再发送。不能发送给 supervisor 自身会话。",
       input: {
         type: "object",
         properties: {
@@ -1820,17 +1906,13 @@ function buildToolDefinitions() {
             enum: ALLOWED_DELIVERY,
             description: "投递时机：queue（默认，等目标当前工作完成后按序处理）或 steer（在目标下一次模型调用前插入，即使正在工作）",
           },
-          auto_watch: {
-            type: "boolean",
-            description: "是否在成功发送后自动添加/补齐 watch 规则（默认 true；已有规则补齐缺失默认事件，保留其他事件与周期；false 不添加）",
-          },
         },
       },
     },
     {
-      name: "supervisor_create_session",
+      name: "supervisor_session_create",
       description:
-        "在指定目录新建一个顶层托管会话（默认 agent 来自配置，初始为 orchestrator；不指定 model 时继承该 agent 的默认模型，可能解析为 agent 默认或全局默认模型）。指定 model 前可先用 supervisor_get_capabilities 查准确的 provider/model#variant。title 可选（trim 非空，≤200 字符）：传入时创建即带标题并回读确认（不符则 update 修正，失败会报错且不发送初始消息），并注册固定标题避免宿主自动命名模型调用；不传 title 时保持 OpenCode 默认自动取名。可同时提供 prompt，标题确认后用来源信封发送初始消息（delivery=queue）。auto_watch 默认 true：创建成功后自动为新会话添加 watch 规则（events=[settled, failed, permission-waiting]；已有规则则补齐缺失默认事件，保留其他事件与周期）；auto_watch=false 时不添加。返回新会话的 id/title/agent/模型 ID（含来源）/directory 与自动 watch 状态；收到通知核实后再汇总。",
+        "在指定目录新建一个顶层托管会话（默认 agent 来自配置，初始为 orchestrator；不指定 model 时继承该 agent 的默认模型，可能解析为 agent 默认或全局默认模型）。指定 model 前可先用 supervisor_capabilities_get 查准确的 provider/model#variant。title 可选（trim 非空，≤200 字符）：传入时创建即带标题并回读确认（不符则 update 修正，失败会报错且不发送初始消息），并注册固定标题避免宿主自动命名模型调用；不传 title 时保持 OpenCode 默认自动取名。subagent_models 可选对象 { [agent]: \"provider/model[#variant]\" }：在会话创建/标题确认后、发送初始消息前批量写入该会话的子代理模型策略；任一无效或写入失败会报错且不发送初始消息（已创建 session id 见错误信息）。可同时提供 prompt，标题确认后用来源信封发送初始消息（delivery=queue）。创建成功后自动纳入后台通知追踪（无需手动订阅）；返回新会话的 id/title/agent/模型 ID（含来源）/子代理模型策略/directory。不能创建 agent=supervisor 的会话。",
       input: {
         type: "object",
         properties: {
@@ -1839,17 +1921,18 @@ function buildToolDefinitions() {
           agent: { type: "string", description: "会话使用的 agent（默认配置的 default_agent）" },
           model: { type: "string", description: "模型覆盖：provider/model 或 provider/model#variant" },
           directory: { type: "string", description: "会话所在目录（默认当前 ctx.location.directory）" },
-          auto_watch: {
-            type: "boolean",
-            description: "创建成功后是否自动添加 watch 规则（默认 true；false 不添加）",
+          subagent_models: {
+            type: "object",
+            additionalProperties: { type: "string" },
+            description: "可选：为新会话批量设置子代理模型策略，{ [agent]: \"provider/model[#variant]\" }；在发送初始消息前写入",
           },
         },
       },
     },
     {
-      name: "supervisor_interrupt_session",
+      name: "supervisor_session_interrupt",
       description:
-        "中断指定会话（含其当前执行/后台任务）。仅在确需停止当前执行时使用；不能中断 supervisor 自身会话。返回是否请求中断及当前状态。中断后如需等后续结果，可用 supervisor_watch 观察，无需立即轮询。",
+        "中断指定会话（含其当前执行/后台任务）。仅在确需停止当前执行时使用；不能中断 supervisor 自身会话。返回是否请求中断及当前状态。中断后如需等后续结果，可依赖后台自动通知，无需立即轮询。",
       input: {
         type: "object",
         properties: {
@@ -1858,7 +1941,7 @@ function buildToolDefinitions() {
       },
     },
     {
-      name: "supervisor_set_subagent_model",
+      name: "supervisor_subagent_set_model",
       description:
         "为某个托管会话的某个子代理（如 oracle）设置模型策略（provider/model 或 provider/model#variant），或传 model=null 清除。只影响该会话后续对该子代理的调用：新建子代理注入该模型；复用模型不一致的旧子代理会被拒绝并返回原因与正确做法（省略 sessionID 重新调用 subagent 新建）。返回操作结果与该会话当前全部策略。",
       input: {
@@ -1871,7 +1954,7 @@ function buildToolDefinitions() {
       },
     },
     {
-      name: "supervisor_delete_session",
+      name: "supervisor_session_delete",
       description:
         "删除一个会话。仅当用户明确要求删除某个具体会话时才可调用；不得自行清理/删除会话，不得以整理或节省空间等理由删除。会级联删除该会话的所有子会话且不可恢复；不能删除 supervisor 自身会话。可先用 dry_run=true 预览目标与将被级联删除的子会话；执行后会核对目标与子会话是否已不存在，并提示删除不可恢复。",
       input: {
@@ -1883,29 +1966,7 @@ function buildToolDefinitions() {
       },
     },
     {
-      name: "supervisor_watch",
-      description:
-        "按需开启或关闭对指定托管会话的观察：events 可选 settled/failed/interrupted/permission-waiting；interval_minutes（>0）开启周期反馈。supervisor_send_message 与 supervisor_create_session 默认已自动添加 watch（settled/failed/permission-waiting），一般无需再手动开启；本工具用于自定义事件/周期、覆盖默认事件或关闭。可用 supervisor_list_watches 查看当前规则与目标状态。需要等已派发任务时可确认 events=[\"settled\",\"failed\"]，开启后简短告知用户，完成或不再需要时关闭。开启后插件会向当前 supervisor 会话注入内部通知消息；enabled=false 时移除这些目标在当前 supervisor 名下的规则。",
-      input: {
-        type: "object",
-        properties: {
-          session_ids: {
-            type: "array",
-            items: { type: "string" },
-            description: "目标会话 ID 列表（必填）",
-          },
-          enabled: { type: "boolean", description: "true 开启/更新；false 关闭并移除规则（必填）" },
-          events: {
-            type: "array",
-            items: { type: "string", enum: ALLOWED_WATCH_EVENTS },
-            description: "订阅事件：settled / failed / interrupted / permission-waiting",
-          },
-          interval_minutes: { type: "number", description: "周期反馈间隔（分钟，>0）" },
-        },
-      },
-    },
-    {
-      name: "supervisor_get_capabilities",
+      name: "supervisor_capabilities_get",
       description:
         "统一查询当前环境能力：当前目录、配置 default_agent、全局默认模型（失败标注未知）、Agents 列表（id/name/mode/默认模型/description/hidden）与可用模型列表（模型 ID/变体/名称/状态）。支持 directory（默认当前目录）、provider（按 providerID 精确过滤）、filter（provider/model 与名称子串）、include_variants（默认 true）、include_disabled（默认 false）。需要模型/变体/agent 列表或写任务简报前确认可用子代理时用本工具；模型过滤（provider/filter/include_variants/include_disabled）也由本工具提供。",
       input: {
@@ -1920,7 +1981,7 @@ function buildToolDefinitions() {
       },
     },
     {
-      name: "supervisor_rename_session",
+      name: "supervisor_session_rename",
       description:
         "重命名指定托管会话的标题。title 必须非空（去掉首尾空白后 1-200 字符）。不能重命名 supervisor 自身会话（标题由插件固定）；调用后会回读新标题并如实报告（若回读与目标不一致会注明）。",
       input: {
@@ -1932,19 +1993,7 @@ function buildToolDefinitions() {
       },
     },
     {
-      name: "supervisor_list_watches",
-      description:
-        "列出当前 supervisor 会话名下的所有 watch 规则（目标标题/ID、events、interval、updated_at）；include_status=true（默认）时附带每个目标的当前状态（state/outcome/settled/权限等待数/最近活动，单个失败则显示读取失败原因）。可用 target_session_id 只查看某个目标。",
-      input: {
-        type: "object",
-        properties: {
-          include_status: { type: "boolean", description: "是否附带目标当前状态，默认 true" },
-          target_session_id: { type: "string", description: "只查看指定目标会话的规则" },
-        },
-      },
-    },
-    {
-      name: "supervisor_reply_permission",
+      name: "supervisor_permission_reply",
       description:
         "回复指定会话的待处理权限请求（decision: once 仅本次允许 / always 总是允许 / reject 拒绝；message 可选≤1000 字符用于说明/替代方案）。会先校验请求仍为 pending；不自动批准：仅在用户明确授权或低风险必要操作时允许，不确定或高风险时先向用户报告请求详情等待决定（不要擅自扩大权限或保存 always）；拒绝时可在 message 写原因/替代方案。",
       input: {
@@ -1958,6 +2007,32 @@ function buildToolDefinitions() {
             description: "once（仅本次允许）/ always（总是允许）/ reject（拒绝）",
           },
           message: { type: "string", description: "可选说明（≤1000 字符），拒绝时可写原因或替代方案" },
+        },
+      },
+    },
+    {
+      name: "supervisor_form_reply",
+      description:
+        "回复或取消指定会话的待处理表单/问题（OpenCode question/表单）。先刷新并校验 form 属于该会话且仍 pending；answer 按 form.fields 校验（未知 key、external 字段、必填字段、string/number/integer/boolean/multiselect 类型、options 可选值、multiselect minItems/maxItems），校验失败不会调用宿主。cancel=true 与 answer 二选一；message 仅 cancel=true 时允许（≤1000 字符）。表单问题可能需要用户决策：只有用户明确授权或规则明确时才可代填，否则把表单字段与选项转述给用户等待决定。",
+      input: {
+        type: "object",
+        properties: {
+          session_id: { type: "string", description: "目标会话 ID（必填）" },
+          form_id: { type: "string", description: "表单/问题 ID（必填，来自通知或状态/详情的 form_id）" },
+          answer: {
+            type: "object",
+            additionalProperties: {
+              anyOf: [
+                { type: "string" },
+                { type: "number" },
+                { type: "boolean" },
+                { type: "array", items: { type: "string" } },
+              ],
+            },
+            description: "表单回答：{ [fieldKey]: string|number|boolean|string[] }；与 cancel=true 二选一",
+          },
+          cancel: { type: "boolean", description: "true 时取消表单请求（与 answer 二选一）" },
+          message: { type: "string", description: "可选：取消说明（≤1000 字符，仅 cancel=true 时允许）" },
         },
       },
     },
@@ -1987,6 +2062,18 @@ function buildToolDefinitions() {
         properties: {
           automation_id: { type: "string", description: "要查看详情的定时任务 ID" },
           all: { type: "boolean", description: "true 时列出当前项目全部定时任务；默认 false 仅自己的" },
+        },
+      },
+    },
+    {
+      name: "supervisor_automation_delete",
+      description:
+        "删除定时任务（宿主 experimental automation.delete，不可恢复）。仅允许删除当前 supervisor 会话创建的任务；先按当前会话列表确认归属，找不到或不属于当前 supervisor 均拒绝（可先用 supervisor_automation_list 查看）。dry_run=true 仅预览任务信息与将删除提示，不执行删除；执行后重新列表核对是否已不存在并报告剩余自有任务数量。仅在用户明确要求或清理自己创建的过期任务时使用。",
+      input: {
+        type: "object",
+        properties: {
+          automation_id: { type: "string", description: "要删除的定时任务 ID（必填）" },
+          dry_run: { type: "boolean", description: "true 时只预览不删除，默认 false" },
         },
       },
     },

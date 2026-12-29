@@ -1165,7 +1165,7 @@ test("session.synthetic 后等待新一轮执行（阻止 settled），execution
   assert.equal((await state.isSettledDetailed("ses_parent")).settled, true);
 });
 
-test("待回答表单阻止 settled；空表单/异常时放行", async () => {
+test("待回答表单阻止 settled；list 异常回退本地记录，回复后放行", async () => {
   const ctx = createFakeCtx({
     sessions: { ses_parent: baseParent() },
     contexts: { ses_parent: ASSISTANT_TEXT },
@@ -1190,7 +1190,7 @@ test("待回答表单阻止 settled；空表单/异常时放行", async () => {
   assert.equal(check.settled, true);
 
   // 数组直接返回
-  formList = [{ id: "form_2" }];
+  formList = [{ id: "form_2", sessionID: "ses_parent", title: "表单2", fields: [] }];
   ctx.session.form.list = async () => {
     if (formError) throw formError;
     return formList;
@@ -1198,12 +1198,23 @@ test("待回答表单阻止 settled；空表单/异常时放行", async () => {
   check = await state.isSettledDetailed("ses_parent");
   assert.equal(check.settled, false);
 
-  // 异常忽略，不阻止
+  // list 异常：回退本地记录（form.created/list 已记录 form_2），仍阻止 settled
   formError = new Error("form unavailable");
   check = await state.isSettledDetailed("ses_parent");
-  assert.equal(check.settled, true);
+  assert.equal(check.settled, false);
+  assert.ok(check.reason.includes("表单"), check.reason);
   const details = await state.getStatusDetails("ses_parent", { includeOutput: false });
-  assert.equal(typeof details.pendingFormsCount, "number");
+  assert.equal(details.pendingFormsCount, 1);
+  assert.equal(details.pendingForms[0].id, "form_2");
+
+  // 回复后清除并放行
+  await state.handleEvent({
+    type: "form.replied",
+    data: { id: "form_2", sessionID: "ses_parent", answer: { ok: true } },
+  });
+  assert.equal(state.getPendingForms("ses_parent").length, 0);
+  check = await state.isSettledDetailed("ses_parent");
+  assert.equal(check.settled, true);
 });
 
 test("job 的 childSessionID 归属也会阻止 settled", async () => {
@@ -1907,4 +1918,267 @@ test("fetchGlobalDefaultModel 解包 {data: {model}} 形状", async () => {
     model: { providerID: "g", id: "wrapped-model" },
     source: "global_default",
   });
+});
+
+test("form.created 存储/合并字段与 pendingForms API（data.form 与顶层两种形态）", async () => {
+  const ctx = createFakeCtx();
+  const state = createStateTracker(ctx);
+  assert.equal(ctx.session.form, undefined);
+
+  // data.form 形态
+  await state.handleEvent({
+    type: "form.created",
+    data: {
+      form: {
+        id: "form_1",
+        sessionID: "ses_p",
+        title: "配置表单",
+        metadata: { k: 1 },
+        fields: [
+          { key: "env", type: "string", required: true, options: [{ value: "dev", label: "开发" }] },
+        ],
+      },
+    },
+  });
+  let rec = state.getPendingForm("form_1");
+  assert.ok(rec);
+  assert.equal(rec.id, "form_1");
+  assert.equal(rec.sessionID, "ses_p");
+  assert.equal(rec.title, "配置表单");
+  assert.deepEqual(rec.metadata, { k: 1 });
+  assert.equal(rec.fields.length, 1);
+  assert.equal(state.getPendingForm("form_1", "ses_p").id, "form_1");
+  assert.equal(state.getPendingForm("form_1", "other_session"), null);
+  assert.equal(state.getPendingForms("ses_p").length, 1);
+  assert.equal(state.getPendingForms().length, 1);
+  assert.equal(state.getPendingForms("other").length, 0);
+
+  // 返回值为副本：修改不影响内部记录
+  rec.fields[0].key = "mutated";
+  assert.equal(state.getPendingForm("form_1").fields[0].key, "env");
+
+  // 部分字段缺失的更新应保留已有丰富字段
+  await state.handleEvent({
+    type: "form.created",
+    data: { form: { id: "form_1", sessionID: "ses_p" } },
+  });
+  rec = state.getPendingForm("form_1");
+  assert.equal(rec.title, "配置表单");
+  assert.equal(rec.fields[0].key, "env");
+  assert.deepEqual(rec.metadata, { k: 1 });
+
+  // 顶层形态
+  await state.handleEvent({
+    type: "form.created",
+    data: { id: "form_2", sessionID: "ses_p", title: "顶层表单", fields: [] },
+  });
+  assert.equal(state.getPendingForm("form_2").title, "顶层表单");
+  assert.equal(state.getPendingForms("ses_p").length, 2);
+  assert.equal(await state.getPendingFormsCount("ses_p"), 2);
+
+  assert.equal(state.clearPendingForm("form_2"), true);
+  assert.equal(state.clearPendingForm("form_2"), false);
+  assert.equal(state.getPendingForm("form_2"), null);
+  assert.equal(state.getPendingForm("form_2", "ses_p"), null);
+
+  // 缺失 id 的事件忽略
+  await state.handleEvent({ type: "form.created", data: { sessionID: "ses_p" } });
+  assert.equal(state.getPendingForms("ses_p").length, 1);
+});
+
+test("refreshPendingForms 对账：新增/保留已有字段/移除已消失项且不误删其他会话", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_p: baseParent({ id: "ses_p" }) },
+    contexts: { ses_p: ASSISTANT_TEXT },
+  });
+  let listResult = { data: [] };
+  let listError = null;
+  const listCalls = [];
+  ctx.session.form = {
+    async list(input) {
+      listCalls.push(input);
+      if (listError) throw listError;
+      return listResult;
+    },
+  };
+  const state = createStateTracker(ctx);
+  state.cacheSession(baseParent({ id: "ses_p" }));
+
+  // 预置本地记录（含其他会话）
+  await state.handleEvent({
+    type: "form.created",
+    data: {
+      form: {
+        id: "form_keep",
+        sessionID: "ses_p",
+        title: "保留标题",
+        metadata: { rich: true },
+        fields: [{ key: "a", type: "string", required: true }],
+      },
+    },
+  });
+  await state.handleEvent({
+    type: "form.created",
+    data: { id: "form_remove", sessionID: "ses_p", title: "待移除", fields: [] },
+  });
+  await state.handleEvent({
+    type: "form.created",
+    data: { id: "form_other", sessionID: "ses_other", title: "其他会话", fields: [] },
+  });
+
+  // list 只给 id/sessionID（缺 title/fields）-> 保留已有丰富字段；新增 form_new；移除 form_remove
+  listResult = {
+    data: [
+      { id: "form_keep", sessionID: "ses_p" },
+      {
+        id: "form_new",
+        sessionID: "ses_p",
+        title: "新表单",
+        fields: [{ key: "b", type: "boolean" }],
+      },
+    ],
+  };
+  const refreshed = await state.refreshPendingForms("ses_p");
+  assert.equal(listCalls.at(-1).sessionID, "ses_p");
+  assert.deepEqual(refreshed.map((f) => f.id).sort(), ["form_keep", "form_new"]);
+  const kept = state.getPendingForm("form_keep");
+  assert.equal(kept.title, "保留标题");
+  assert.deepEqual(kept.metadata, { rich: true });
+  assert.equal(kept.fields[0].key, "a");
+  assert.equal(state.getPendingForm("form_remove"), null);
+  // 其他会话不受影响
+  assert.ok(state.getPendingForm("form_other"));
+  assert.equal(state.getPendingForms("ses_other").length, 1);
+
+  // 数组返回形态
+  listResult = ["form_new"].map((id) => ({ id, sessionID: "ses_p", title: "数组形态", fields: [] }));
+  await state.refreshPendingForms("ses_p");
+  assert.deepEqual(state.getPendingForms("ses_p").map((f) => f.id), ["form_new"]);
+  assert.equal(state.getPendingForm("form_new").title, "数组形态");
+
+  // {data:{forms:[...]}} 形态
+  listResult = {
+    data: { forms: [{ id: "form_nested", sessionID: "ses_p", title: "嵌套", fields: [] }] },
+  };
+  await state.refreshPendingForms("ses_p");
+  assert.deepEqual(state.getPendingForms("ses_p").map((f) => f.id), ["form_nested"]);
+
+  // list 失败：保留本地已有记录
+  listError = new Error("form unavailable");
+  const originalError = console.error;
+  const errors = [];
+  console.error = (...args) => errors.push(args);
+  let onError;
+  try {
+    onError = await state.refreshPendingForms("ses_p");
+  } finally {
+    console.error = originalError;
+  }
+  assert.deepEqual(onError.map((f) => f.id), ["form_nested"]);
+  assert.ok(state.getPendingForm("form_nested"));
+});
+
+test("form.replied / form.cancelled 清理并触发 settled 检查；无 formID 时清整会话", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_p: baseParent({ id: "ses_p" }) },
+    contexts: { ses_p: ASSISTANT_TEXT },
+  });
+  const state = createStateTracker(ctx);
+  state.cacheSession(baseParent({ id: "ses_p" }));
+  const checks = [];
+  state.setWatchManager({
+    async handleSessionEvent() {},
+    async handleSettledCheck(_ctx, id) {
+      checks.push(id);
+    },
+  });
+
+  await state.handleEvent({
+    type: "form.created",
+    data: { form: { id: "f1", sessionID: "ses_p", title: "F1", fields: [] } },
+  });
+  assert.equal((await state.isSettledDetailed("ses_p")).settled, false);
+
+  await state.handleEvent({
+    type: "form.replied",
+    data: { id: "f1", sessionID: "ses_p", answer: { x: 1 } },
+  });
+  assert.equal(state.getPendingForm("f1"), null);
+  assert.equal(checks.length, 1);
+  assert.equal(checks[0], "ses_p");
+  assert.equal((await state.isSettledDetailed("ses_p")).settled, true);
+
+  // cancelled
+  await state.handleEvent({
+    type: "form.created",
+    data: { form: { id: "f2", sessionID: "ses_p", title: "F2", fields: [] } },
+  });
+  await state.handleEvent({
+    type: "form.cancelled",
+    data: { id: "f2", sessionID: "ses_p" },
+  });
+  assert.equal(state.getPendingForm("f2"), null);
+  assert.equal(checks.length, 2);
+
+  // 无 formID：按会话清理全部
+  await state.handleEvent({
+    type: "form.created",
+    data: { id: "f3", sessionID: "ses_p", title: "F3", fields: [] },
+  });
+  await state.handleEvent({
+    type: "form.created",
+    data: { id: "f4", sessionID: "ses_p", title: "F4", fields: [] },
+  });
+  assert.equal(state.getPendingForms("ses_p").length, 2);
+  await state.handleEvent({
+    type: "form.cancelled",
+    data: { sessionID: "ses_p" },
+  });
+  assert.equal(state.getPendingForms("ses_p").length, 0);
+  assert.equal(checks.length, 3);
+});
+
+test("getStatusDetails / getSessionDetails 返回 pendingForms 摘要；forgetSession 与 session.deleted 清理", async () => {
+  const ctx = createFakeCtx({
+    sessions: { ses_p: baseParent({ id: "ses_p" }) },
+    contexts: { ses_p: ASSISTANT_TEXT },
+  });
+  const state = createStateTracker(ctx);
+  state.cacheSession(baseParent({ id: "ses_p" }));
+  await state.handleEvent({
+    type: "form.created",
+    data: {
+      form: {
+        id: "form_sum",
+        sessionID: "ses_p",
+        title: "摘要表单",
+        fields: [{ key: "k", type: "string", required: true }],
+      },
+    },
+  });
+  const details = await state.getStatusDetails("ses_p", { includeOutput: false });
+  assert.equal(details.pendingFormsCount, 1);
+  assert.equal(details.pendingForms.length, 1);
+  assert.equal(details.pendingForms[0].id, "form_sum");
+  assert.equal(details.pendingForms[0].title, "摘要表单");
+  assert.ok(Array.isArray(details.pendingForms[0].fields));
+  const full = await state.getSessionDetails("ses_p");
+  assert.equal(full.pendingFormsCount, 1);
+  assert.equal(full.pendingForms[0].id, "form_sum");
+
+  // forgetSession 清理 pendingForms
+  state.forgetSession("ses_p");
+  assert.equal(state.getPendingForms("ses_p").length, 0);
+  assert.equal(state.getInternals().pendingForms.size, 0);
+
+  // session.deleted 触发 forgetSession 清理
+  state.cacheSession(baseParent({ id: "ses_p" }));
+  await state.handleEvent({
+    type: "form.created",
+    data: { id: "form_del", sessionID: "ses_p", title: "待删", fields: [] },
+  });
+  assert.equal(state.getPendingForms("ses_p").length, 1);
+  await state.handleEvent({ type: "session.deleted", data: { sessionID: "ses_p" } });
+  assert.equal(state.getPendingForms("ses_p").length, 0);
+  assert.equal(state.getPendingForms().length, 0);
 });

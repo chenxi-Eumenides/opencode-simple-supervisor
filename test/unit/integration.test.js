@@ -26,11 +26,12 @@ async function createIntegrationHarness({
     remove: [],
     permissionReply: [],
     permissionList: [],
+    formReply: [],
+    formCancel: [],
     order: [],
   };
-  const storeCalls = { watchRules: [], removed: [] };
+  const storeCalls = { tracked: [], removed: [], policies: [] };
   const watchCalls = {
-    syncTimers: 0,
     clearFlags: [],
     cleanup: [],
     events: [],
@@ -40,9 +41,6 @@ async function createIntegrationHarness({
   let state = null;
 
   const watch = {
-    syncTimers() {
-      watchCalls.syncTimers += 1;
-    },
     clearFlagsForSupervisor(supervisorID, targets) {
       watchCalls.clearFlags.push({
         supervisorID,
@@ -61,19 +59,30 @@ async function createIntegrationHarness({
     dispose() {},
   };
 
+  const trackedTargets = new Map();
+  const policyMap = new Map();
   const store = {
-    async setWatchRules(supervisorID, targets, patch = {}) {
-      storeCalls.watchRules.push({
-        supervisorID,
-        targets: [...targets],
-        patch: { ...patch },
-      });
-      return targets.map((t) => ({
-        supervisor_session_id: supervisorID,
-        target_session_id: t,
-        events: Array.isArray(patch.events) ? [...patch.events] : [],
-        interval_minutes: patch.interval_minutes ?? null,
-      }));
+    async trackTargets(supervisorID, targets) {
+      storeCalls.tracked.push({ supervisorID, targets: [...targets] });
+      const added = [];
+      const existing = [];
+      for (const t of targets) {
+        if (!t || t === supervisorID) continue;
+        const key = `${supervisorID}|${t}`;
+        if (trackedTargets.has(key)) existing.push(t);
+        else {
+          trackedTargets.set(key, {
+            supervisor_session_id: supervisorID,
+            target_session_id: t,
+            updated_at: new Date().toISOString(),
+          });
+          added.push(t);
+        }
+      }
+      const rules = Array.from(trackedTargets.values()).filter(
+        (r) => r.supervisor_session_id === supervisorID,
+      );
+      return { added, existing, rules };
     },
     getWatch() {
       return null;
@@ -93,6 +102,23 @@ async function createIntegrationHarness({
         supervisor_session_id: supervisorID,
         target_session_id: t,
       }));
+    },
+    async setPolicy(sessionID, subagentKey, modelRef, setBy) {
+      storeCalls.policies.push({ sessionID, subagentKey, modelRef, setBy });
+      const entry = {
+        providerID: modelRef.providerID,
+        id: modelRef.id,
+        ...(modelRef.variant ? { variant: modelRef.variant } : {}),
+        set_by: setBy ?? null,
+        updated_at: new Date().toISOString(),
+      };
+      policyMap.set(`${sessionID}|${subagentKey}`, entry);
+      return entry;
+    },
+    listPolicies(sessionID) {
+      return Array.from(policyMap.entries())
+        .filter(([k]) => k.startsWith(`${sessionID}|`))
+        .map(([k, v]) => ({ subagent: k.slice(k.indexOf("|") + 1), ...v }));
     },
   };
 
@@ -199,6 +225,7 @@ async function createIntegrationHarness({
         return undefined;
       },
     },
+    sessionFormPlaceholder: null,
     permission: {
       async reply(input) {
         calls.permissionReply.push(input);
@@ -214,6 +241,17 @@ async function createIntegrationHarness({
       async list() {
         return { data: [] };
       },
+    },
+  };
+
+  ctx.session.form = {
+    async reply(input) {
+      calls.formReply.push(input);
+      return {};
+    },
+    async cancel(input) {
+      calls.formCancel.push(input);
+      return {};
     },
   };
 
@@ -254,8 +292,8 @@ async function quietErrors(fn) {
 test("集成：create_session(title) 固定标题 + 真实 state 防自动命名写回 + 执行结束后释放", async () => {
   const h = await createIntegrationHarness({ createTitleMode: "empty" });
 
-  const res = await h.tools.supervisor_create_session.execute(
-    { title: "固定标题", auto_watch: false },
+  const res = await h.tools.supervisor_session_create.execute(
+    { title: "固定标题" },
     SUP_CTX,
   );
   assert.ok(res.content.includes("已创建会话"), res.content);
@@ -311,8 +349,8 @@ test("集成：create_session(title) 固定标题 + 真实 state 防自动命名
 test("集成：rename_session 联动固定标题（更新固定标题、失败恢复旧固定标题）", async () => {
   // 1) 成功：新建固定标题会话未执行，再重命名 -> 更新固定标题，不被旧固定标题写回
   const h = await createIntegrationHarness({ createTitleMode: "different" });
-  const created = await h.tools.supervisor_create_session.execute(
-    { title: "固定标题", auto_watch: false },
+  const created = await h.tools.supervisor_session_create.execute(
+    { title: "固定标题" },
     SUP_CTX,
   );
   assert.ok(created.content.includes("固定标题"), created.content);
@@ -321,7 +359,7 @@ test("集成：rename_session 联动固定标题（更新固定标题、失败�
   assert.equal(h.state.getFixedTitle(id), "固定标题");
 
   const updatesBeforeRename = h.calls.update.length;
-  const renameRes = await h.tools.supervisor_rename_session.execute(
+  const renameRes = await h.tools.supervisor_session_rename.execute(
     { session_id: id, title: "新标题" },
     SUP_CTX,
   );
@@ -340,8 +378,8 @@ test("集成：rename_session 联动固定标题（更新固定标题、失败�
 
   // 2) update 抛错：旧固定标题恢复
   const h2 = await createIntegrationHarness({ createTitleMode: "empty" });
-  await h2.tools.supervisor_create_session.execute(
-    { title: "固定标题", auto_watch: false },
+  await h2.tools.supervisor_session_create.execute(
+    { title: "固定标题" },
     SUP_CTX,
   );
   const id2 = h2.createdIds[0];
@@ -349,7 +387,7 @@ test("集成：rename_session 联动固定标题（更新固定标题、失败�
   const logs = await quietErrors(async () => {
     await assert.rejects(
       () =>
-        h2.tools.supervisor_rename_session.execute(
+        h2.tools.supervisor_session_rename.execute(
           { session_id: id2, title: "新标题" },
           SUP_CTX,
         ),
@@ -389,7 +427,7 @@ test("集成：权限回复与真实 state 并发清理（reply p1 后宿主事�
   });
   assert.equal(h.state.getPendingPermissions("ses_perm").length, 2);
 
-  const reply1 = await h.tools.supervisor_reply_permission.execute(
+  const reply1 = await h.tools.supervisor_permission_reply.execute(
     { session_id: "ses_perm", request_id: "p1", decision: "once" },
     SUP_CTX,
   );
@@ -413,7 +451,7 @@ test("集成：权限回复与真实 state 并发清理（reply p1 后宿主事�
   assert.equal(h.state.getPendingPermissions("ses_perm").length, 1);
 
   // reply p2 后清空
-  const reply2 = await h.tools.supervisor_reply_permission.execute(
+  const reply2 = await h.tools.supervisor_permission_reply.execute(
     { session_id: "ses_perm", request_id: "p2", decision: "reject", message: "不允许" },
     SUP_CTX,
   );
@@ -447,8 +485,8 @@ test("集成：supervisor 限制（create/rename 拒绝 supervisor 目标且不�
   await quietErrors(async () => {
     await assert.rejects(
       () =>
-        h.tools.supervisor_create_session.execute(
-          { agent: "supervisor", title: "x", auto_watch: false },
+        h.tools.supervisor_session_create.execute(
+          { agent: "supervisor", title: "x" },
           SUP_CTX,
         ),
       /不能.*supervisor/,
@@ -460,7 +498,7 @@ test("集成：supervisor 限制（create/rename 拒绝 supervisor 目标且不�
   await quietErrors(async () => {
     await assert.rejects(
       () =>
-        h.tools.supervisor_rename_session.execute(
+        h.tools.supervisor_session_rename.execute(
           { session_id: "ses_sup_host", title: "新标题" },
           SUP_CTX,
         ),
@@ -483,7 +521,7 @@ test("集成：supervisor 限制（create/rename 拒绝 supervisor 目标且不�
   await quietErrors(async () => {
     await assert.rejects(
       () =>
-        h.tools.supervisor_rename_session.execute(
+        h.tools.supervisor_session_rename.execute(
           { session_id: "ses_sup_marked", title: "新标题" },
           SUP_CTX,
         ),
@@ -525,7 +563,7 @@ test("集成：delete_session 清理真实 state 缓存并调用 watch/store 清
     title: "子会话",
   });
 
-  const res = await h.tools.supervisor_delete_session.execute(
+  const res = await h.tools.supervisor_session_delete.execute(
     { session_id: "ses_del", dry_run: false },
     SUP_CTX,
   );
@@ -543,10 +581,111 @@ test("集成：delete_session 清理真实 state 缓存并调用 watch/store 清
   assert.equal(clearCall.supervisorID, "ses_sup");
   assert.ok(clearCall.targets.includes("ses_del"));
   assert.ok(clearCall.targets.includes("ses_del_child"));
-  assert.ok(h.watchCalls.syncTimers >= 1);
   const removed = h.storeCalls.removed.at(-1);
   assert.ok(removed);
   assert.ok(removed.targets.includes("ses_del"));
   // state.forgetSession 联动 watch.cleanupSession
   assert.ok(h.watchCalls.cleanup.includes("ses_del"));
+});
+
+test("集成：form.created -> 真实 state pendingForms -> form_reply 校验/回答/取消", async () => {
+  const h = await createIntegrationHarness();
+  const fields = [
+    { key: "name", type: "string", required: true },
+    { key: "role", type: "string", required: true, options: [{ value: "dev" }, { value: "ops" }] },
+    { key: "count", type: "integer", required: true },
+    { key: "confirm", type: "boolean", required: true },
+    { key: "tags", type: "multiselect", options: [{ value: "a" }, { value: "b" }], minItems: 1, maxItems: 2 },
+    { key: "secret", type: "string", external: true },
+  ];
+  await h.state.handleEvent({
+    type: "form.created",
+    data: {
+      sessionID: "ses_form",
+      form: { id: "form_1", title: "配置确认", fields },
+    },
+  });
+  assert.equal(h.state.getPendingForms("ses_form").length, 1);
+  assert.ok(h.state.getPendingForm("form_1", "ses_form"));
+
+  // 校验失败不调用宿主，表单仍 pending
+  await quietErrors(async () => {
+    await assert.rejects(
+      () =>
+        h.tools.supervisor_form_reply.execute(
+          { session_id: "ses_form", form_id: "form_1", answer: { name: "n" } },
+          SUP_CTX,
+        ),
+      /缺少必填字段/,
+    );
+    await assert.rejects(
+      () =>
+        h.tools.supervisor_form_reply.execute(
+          { session_id: "ses_form", form_id: "form_1", answer: { name: "n", role: "bad", count: 1, confirm: true } },
+          SUP_CTX,
+        ),
+      /不在可选项中/,
+    );
+  });
+  assert.equal(h.calls.formReply.length, 0);
+  assert.ok(h.state.getPendingForm("form_1", "ses_form"));
+
+  const answer = { name: "n", role: "dev", count: 2, confirm: true, tags: ["a"] };
+  const res = await h.tools.supervisor_form_reply.execute(
+    { session_id: "ses_form", form_id: "form_1", answer },
+    SUP_CTX,
+  );
+  assert.ok(res.content.includes("已回复表单请求"), res.content);
+  assert.deepEqual(h.calls.formReply, [{ sessionID: "ses_form", formID: "form_1", answer }]);
+  assert.equal(h.state.getPendingForm("form_1", "ses_form"), null);
+
+  // 取消另一个表单
+  await h.state.handleEvent({
+    type: "form.created",
+    data: {
+      sessionID: "ses_form",
+      form: { id: "form_2", title: "第二条", fields: [{ key: "q", type: "string", required: true }] },
+    },
+  });
+  const cancelRes = await h.tools.supervisor_form_reply.execute(
+    { session_id: "ses_form", form_id: "form_2", cancel: true, message: "不需要" },
+    SUP_CTX,
+  );
+  assert.ok(cancelRes.content.includes("已取消表单请求"), cancelRes.content);
+  assert.deepEqual(h.calls.formCancel, [
+    { sessionID: "ses_form", formID: "form_2", message: "不需要" },
+  ]);
+  assert.equal(h.state.getPendingForm("form_2", "ses_form"), null);
+});
+
+test("集成：create_session(subagent_models) 写入 store 策略且自动 track；send 自动 track", async () => {
+  const h = await createIntegrationHarness({ createTitleMode: "same" });
+  const res = await h.tools.supervisor_session_create.execute(
+    {
+      title: "带策略会话",
+      prompt: "开始",
+      subagent_models: { oracle: "prov/m#high" },
+    },
+    SUP_CTX,
+  );
+  assert.ok(res.content.includes("- oracle: prov/m#high"), res.content);
+  const id = h.createdIds[0];
+  assert.deepEqual(h.storeCalls.policies, [
+    {
+      sessionID: id,
+      subagentKey: "oracle",
+      modelRef: { providerID: "prov", id: "m", variant: "high" },
+      setBy: "ses_sup",
+    },
+  ]);
+  assert.equal(h.calls.prompt.length, 1);
+  assert.deepEqual(h.storeCalls.tracked.at(-1), { supervisorID: "ses_sup", targets: [id] });
+
+  const sendRes = await h.tools.supervisor_session_send.execute(
+    { session_id: id, message: "继续" },
+    SUP_CTX,
+  );
+  assert.ok(sendRes.content.includes("已发送"), sendRes.content);
+  assert.ok(!/watch/i.test(sendRes.content), sendRes.content);
+  assert.deepEqual(h.storeCalls.tracked.at(-1), { supervisorID: "ses_sup", targets: [id] });
 });

@@ -1,6 +1,6 @@
 {
   "name": "opencode-simple-supervisor",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Lightweight supervisor plugin for OpenCode V2: coordinate multiple sessions with scoped tools, opt-in watch, and subagent model policies.",
   "type": "module",
   "license": "MIT",

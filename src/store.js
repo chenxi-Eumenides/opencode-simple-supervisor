@@ -1,5 +1,6 @@
-// ctx.storage 封装：持久化子代理模型策略（policies）与 watch 规则（watches）
+// ctx.storage 封装：持久化子代理模型策略（policies）与内部自动通知归属表（watches）
 // - 多 location 隔离：只读写本 location 的 scoped key（policies:<locationKey> / watches:<locationKey>）。
+// - watches 仅记录“哪些 supervisor 自动追踪哪些目标会话”，通知事件固定由 watch.js 处理。
 // - 并发变更通过 Promise 队列串行化；每次变更先写 storage 成功后再替换内存快照，避免半写入状态。
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -61,6 +62,42 @@ function watchKey(supervisorSessionID, targetSessionID) {
   return `${supervisorSessionID}|${targetSessionID}`;
 }
 
+function normalizeTargetList(targetSessionIDs) {
+  const list = Array.isArray(targetSessionIDs) ? targetSessionIDs : [targetSessionIDs];
+  const out = [];
+  for (const value of list) {
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (!trimmed || out.includes(trimmed)) continue;
+    out.push(trimmed);
+  }
+  return out;
+}
+
+// 将持久化/内存中的 watch 条目规范为内部追踪记录（去掉旧 events/interval/supervisor_directory 等字段）
+function normalizeWatchRecord(value, key = "") {
+  if (!isPlainObject(value)) return null;
+  const [keySup, keyTarget] = key.split("|");
+  const sup =
+    typeof value.supervisor_session_id === "string" && value.supervisor_session_id.trim()
+      ? value.supervisor_session_id.trim()
+      : typeof keySup === "string" && keySup.trim()
+        ? keySup.trim()
+        : "";
+  const target =
+    typeof value.target_session_id === "string" && value.target_session_id.trim()
+      ? value.target_session_id.trim()
+      : typeof keyTarget === "string" && keyTarget.trim()
+        ? keyTarget.trim()
+        : "";
+  if (!sup || !target || sup === target) return null;
+  return {
+    supervisor_session_id: sup,
+    target_session_id: target,
+    updated_at: typeof value.updated_at === "string" ? value.updated_at : null,
+  };
+}
+
 export function createStore(ctx) {
   const storage = ctx?.storage;
   const ctxDirectory = ctx?.location?.directory ?? null;
@@ -101,9 +138,15 @@ export function createStore(ctx) {
     }
     try {
       const rawWatches = await storage?.get?.(watchStorageKey);
-      watches = parseEntries(rawWatches, watchStorageKey);
+      const parsedWatches = parseEntries(rawWatches, watchStorageKey);
+      const normalized = new Map();
+      for (const [key, value] of parsedWatches) {
+        const rec = normalizeWatchRecord(value, key);
+        if (rec) normalized.set(watchKey(rec.supervisor_session_id, rec.target_session_id), rec);
+      }
+      watches = normalized;
     } catch (err) {
-      logError(ctx, `读取 storage "${watchStorageKey}" 失败，使用空 watch 规则:`, err);
+      logError(ctx, `读取 storage "${watchStorageKey}" 失败，使用空通知归属表:`, err);
       watches = new Map();
     }
     loaded = true;
@@ -169,10 +212,10 @@ export function createStore(ctx) {
     });
   }
 
-  /* ------------------------------- watches ------------------------------ */
+  /* --------------------- watches：内部自动通知归属表 --------------------- */
 
   function listWatches() {
-    return Array.from(watches.values()).map((v) => ({ ...v, events: [...(v.events || [])] }));
+    return Array.from(watches.values()).map((v) => ({ ...v }));
   }
 
   function listWatchesForSupervisor(supervisorSessionID) {
@@ -185,55 +228,61 @@ export function createStore(ctx) {
 
   function getWatch(supervisorSessionID, targetSessionID) {
     const entry = watches.get(watchKey(supervisorSessionID, targetSessionID));
-    return entry ? { ...entry, events: [...(entry.events || [])] } : null;
+    return entry ? { ...entry } : null;
   }
 
   /**
-   * 更新规则（未提供的字段保留已有值；新规则保持空/无周期）。
-   * patch: { events?: string[], interval_minutes?: number|null }
+   * 幂等追加本 supervisor 对目标会话的自动追踪（不覆盖、不重复）。
+   * 返回 { added: string[], existing: string[], rules: Rule[] }；
+   * rules 为该 supervisor 当前全部追踪条目（{ supervisor_session_id, target_session_id, updated_at }）。
    */
-  function setWatchRules(supervisorSessionID, targetSessionIDs, patch = {}) {
+  function trackTargets(supervisorSessionID, targetSessionIDs) {
+    const sup =
+      typeof supervisorSessionID === "string" ? supervisorSessionID.trim() : "";
     return enqueue(async () => {
+      const added = [];
+      const existing = [];
+      if (!sup) return { added, existing, rules: [] };
       const next = new Map(watches);
       const now = new Date().toISOString();
-      const updated = [];
-      for (const targetSessionID of targetSessionIDs) {
-        if (!targetSessionID || targetSessionID === supervisorSessionID) continue;
-        const key = watchKey(supervisorSessionID, targetSessionID);
-        const prev = watches.get(key) || null;
-        const events =
-          patch.events !== undefined ? [...patch.events] : [...(prev?.events || [])];
-        const interval =
-          patch.interval_minutes !== undefined
-            ? patch.interval_minutes
-            : prev?.interval_minutes ?? null;
-        const entry = {
-          supervisor_session_id: supervisorSessionID,
-          target_session_id: targetSessionID,
-          events,
-          interval_minutes: interval,
+      for (const target of normalizeTargetList(targetSessionIDs)) {
+        if (target === sup) continue;
+        const key = watchKey(sup, target);
+        if (next.has(key)) {
+          existing.push(target);
+          continue;
+        }
+        next.set(key, {
+          supervisor_session_id: sup,
+          target_session_id: target,
           updated_at: now,
-        };
-        next.set(key, entry);
-        updated.push({ ...entry, events: [...entry.events] });
+        });
+        added.push(target);
       }
-      await persist(watchStorageKey, next);
-      watches = next;
-      return updated;
+      if (added.length > 0) {
+        await persist(watchStorageKey, next);
+        watches = next;
+      }
+      const rules = Array.from(watches.values())
+        .filter((r) => r.supervisor_session_id === sup)
+        .map((r) => ({ ...r }));
+      return { added, existing, rules };
     });
   }
 
-  // 只删除指定 supervisor 名下的目标规则；其他 supervisor 的规则保留
+  // 只删除指定 supervisor 名下的目标追踪；其他 supervisor 的规则保留
   function removeWatchRules(supervisorSessionID, targetSessionIDs) {
+    const sup = typeof supervisorSessionID === "string" ? supervisorSessionID.trim() : "";
     return enqueue(async () => {
-      const next = new Map(watches);
       const removed = [];
-      for (const targetSessionID of targetSessionIDs) {
-        const key = watchKey(supervisorSessionID, targetSessionID);
+      if (!sup) return removed;
+      const next = new Map(watches);
+      for (const target of normalizeTargetList(targetSessionIDs)) {
+        const key = watchKey(sup, target);
         if (next.delete(key)) {
           removed.push({
-            supervisor_session_id: supervisorSessionID,
-            target_session_id: targetSessionID,
+            supervisor_session_id: sup,
+            target_session_id: target,
           });
         }
       }
@@ -259,12 +308,12 @@ export function createStore(ctx) {
     listPolicies,
     setPolicy,
     deletePolicy,
-    // watches
+    // watches（内部自动通知归属表）
     listWatches,
     listWatchesForSupervisor,
     listWatchesForTarget,
     getWatch,
-    setWatchRules,
+    trackTargets,
     removeWatchRules,
   };
 }

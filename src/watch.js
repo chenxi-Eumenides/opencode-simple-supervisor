@@ -1,9 +1,10 @@
-// opt-in watch：事件通知与周期反馈（默认无任何规则 → 无 timer）
+// 内部事件通知（不向 agent 暴露 watch 概念）：
+// 对 store 中记录的“自动追踪归属表”目标统一发送固定事件通知：
+// settled / failed / interrupted / permission-waiting / form-waiting。
 import {
   log,
   logError,
   formatWatchEventMessage,
-  formatPeriodicWatchMessage,
   getPermissionRequestId,
 } from "./format.js";
 
@@ -15,12 +16,20 @@ function permissionRuleKey(supervisorSessionID, targetSessionID, requestID) {
   return `${supervisorSessionID}|${targetSessionID}|${requestID}`;
 }
 
+function formRuleKey(supervisorSessionID, targetSessionID, formID) {
+  return `${supervisorSessionID}|${targetSessionID}|${formID}`;
+}
+
 function scheduledPermissionKey(targetSessionID, requestID) {
   return `${targetSessionID}|${requestID}`;
 }
 
+function scheduledFormKey(targetSessionID, formID) {
+  return `${targetSessionID}|${formID}`;
+}
+
 function keyMatchesTarget(key, targetSessionID) {
-  // settled key: sup|target；permission key: sup|target|requestID
+  // settled: sup|target；permission/form: sup|target|id
   return key.split("|")[1] === targetSessionID;
 }
 
@@ -32,34 +41,45 @@ function extractPermissionRequestId(ev, data, sessionID) {
   return getPermissionRequestId(ev, data, sessionID);
 }
 
+function extractFormID(data) {
+  const form = data?.form && typeof data.form === "object" ? data.form : null;
+  const raw =
+    data?.formID ??
+    data?.formId ??
+    form?.id ??
+    form?.formID ??
+    data?.id ??
+    null;
+  return raw != null && String(raw).trim() !== "" ? raw : null;
+}
+
+function extractEventSessionID(data) {
+  const form = data?.form && typeof data.form === "object" ? data.form : null;
+  return data?.sessionID || data?.sessionId || form?.sessionID || form?.sessionId || null;
+}
+
 // 延迟参数（毫秒）；默认值用于线上，测试可传入较小值加速
 const DEFAULT_TIMINGS = {
   settledGraceMs: 2000, // settled 稳定确认窗口：必须持续无活动事件才发送
   permissionDelayMs: 1500, // permission-waiting 延迟确认，过滤瞬时已回复请求
+  formDelayMs: 1000, // form-waiting 延迟确认，过滤瞬时已回复/取消表单
 };
+
+const MAX_REPLIED_PERMISSION_ENTRIES = 200;
+const MAX_CLOSED_FORM_ENTRIES = 200;
 
 export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
   const timing = { ...DEFAULT_TIMINGS, ...(timings || {}) };
   let disposed = false;
-  const timers = new Map(); // 周期规则 key -> { supervisorID, targetID, timer, intervalMinutes }
   const notifiedSettled = new Set(); // `${sup}|${target}`：本轮 settled 已通知
-  const notifiedPermission = new Set(); // `${sup}|${target}|${requestID}`：该权限请求已通知
+  const notifiedPermission = new Set(); // `${sup}|${target}|${requestID}`：权限请求已通知
+  const notifiedForm = new Set(); // `${sup}|${target}|${formID}`：表单请求已通知
   const settledConfirmTimers = new Map(); // targetID -> { timer, epoch }
   const settledEpochs = new Map(); // targetID -> number（活动事件递增，使异步复核失效）
   const scheduledPermissionChecks = new Map(); // `${target}|${requestID}` -> { timer }
-  const repliedPermissions = new Set(); // `${target}|${requestID}`：已回复（用于竞态兜底）
-
-  function clearTimer(key) {
-    const entry = timers.get(key);
-    if (entry?.timer != null) {
-      try {
-        clearTimeout(entry.timer);
-      } catch {
-        // ignore
-      }
-    }
-    timers.delete(key);
-  }
+  const repliedPermissions = new Set(); // `${target}|${requestID}`：已回复（竞态兜底，限量清理）
+  const scheduledFormChecks = new Map(); // `${target}|${formID}` -> { timer }
+  const closedForms = new Set(); // `${target}|${formID}`：已回复/取消（竞态兜底，限量清理）
 
   async function sendToSupervisor(supervisorSessionID, text, metadata = {}) {
     await ctx.session.synthetic({
@@ -70,84 +90,13 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     });
   }
 
-  function getTargetRules(targetSessionID, eventName) {
+  // store 已是本 location scoped，返回该目标所有追踪归属（不按事件过滤，统一接收固定事件）
+  function getTargetRules(targetSessionID) {
     return store
       .listWatchesForTarget(targetSessionID)
       .filter(
-        (r) =>
-          r.supervisor_session_id !== targetSessionID &&
-          Array.isArray(r.events) &&
-          r.events.includes(eventName),
+        (r) => r && r.supervisor_session_id && r.supervisor_session_id !== targetSessionID,
       );
-  }
-
-  /* ----------------------------- 周期反馈 ------------------------------ */
-
-  function scheduleRule(rule) {
-    if (disposed) return;
-    if (!rule || rule.supervisor_session_id === rule.target_session_id) return;
-    const key = ruleKey(rule.supervisor_session_id, rule.target_session_id);
-    clearTimer(key);
-    const supervisorID = rule.supervisor_session_id;
-    const targetID = rule.target_session_id;
-    const intervalMinutes = Number(rule.interval_minutes);
-    if (!Number.isFinite(intervalMinutes) || intervalMinutes <= 0) return;
-
-    const delayMs = Math.max(1, Math.round(intervalMinutes * 60000));
-    const entry = { supervisorID, targetID, timer: null, intervalMinutes };
-    timers.set(key, entry);
-
-    const run = async () => {
-      if (disposed) return;
-      const current = timers.get(key);
-      if (!current) return;
-      current.timer = null;
-      try {
-        const liveRule = store.getWatch(supervisorID, targetID);
-        if (!liveRule || !(Number(liveRule.interval_minutes) > 0)) {
-          timers.delete(key);
-          return;
-        }
-        const details = await stateApi.getStatusDetails(targetID, {
-          includeOutput: true,
-          includeDescendants: false,
-        });
-        const text = formatPeriodicWatchMessage({ targetDetails: details });
-        await sendToSupervisor(supervisorID, text, {
-          kind: "watch-periodic",
-          targetSessionID: targetID,
-        });
-      } catch (err) {
-        logError(ctx, `watch 周期检查失败 supervisor=${supervisorID} target=${targetID}:`, err);
-      }
-
-      if (disposed) return;
-      const still = timers.get(key);
-      if (!still) return;
-      const liveRule = store.getWatch(supervisorID, targetID);
-      if (!liveRule || !(Number(liveRule.interval_minutes) > 0)) {
-        timers.delete(key);
-        return;
-      }
-      const nextDelay = Math.max(1, Math.round(Number(liveRule.interval_minutes) * 60000));
-      const nextTimer = setTimeout(run, nextDelay);
-      if (nextTimer && typeof nextTimer.unref === "function") nextTimer.unref();
-      still.timer = nextTimer;
-    };
-
-    const timer = setTimeout(run, delayMs);
-    if (timer && typeof timer.unref === "function") timer.unref();
-    entry.timer = timer;
-  }
-
-  function syncTimers() {
-    const existingKeys = Array.from(timers.keys());
-    for (const key of existingKeys) clearTimer(key);
-    if (disposed) return;
-    const rules = store.listWatches();
-    for (const rule of rules) {
-      if (Number(rule.interval_minutes) > 0) scheduleRule(rule);
-    }
   }
 
   /* ----------------------------- settled 通知 ------------------------------ */
@@ -188,21 +137,19 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
 
   async function confirmAndNotifySettled(target, epoch) {
     if (disposed) return;
-    // 确认窗口到期后再次复核：仍 settled 且窗口内没有新活动才发送
     if ((settledEpochs.get(target) || 0) !== epoch) return;
-    const rulesNow = getTargetRules(target, "settled");
-    if (rulesNow.length === 0) return;
+    if (getTargetRules(target).length === 0) return;
 
     let check = null;
     try {
       check = await stateApi.isSettledDetailed(target);
     } catch (err) {
-      logError(ctx, `watch settled 确认复核异常 ${target}:`, err);
+      logError(ctx, `通知 settled 确认复核异常 ${target}:`, err);
       return;
     }
     if (disposed || (settledEpochs.get(target) || 0) !== epoch) return;
     if (!check?.settled) {
-      log(ctx, `watch settled 确认复核未通过 ${target}: ${check?.reason || "unknown"}`);
+      log(ctx, `settled 确认复核未通过 ${target}: ${check?.reason || "unknown"}`);
       return;
     }
 
@@ -213,7 +160,7 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         includeDescendants: false,
       });
     } catch (err) {
-      logError(ctx, `watch 读取已就绪会话详情失败 ${target}:`, err);
+      logError(ctx, `读取已就绪会话详情失败 ${target}:`, err);
       details = null;
     }
     if (disposed || (settledEpochs.get(target) || 0) !== epoch) return;
@@ -228,15 +175,14 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     if (!currentlySettled) {
       log(
         ctx,
-        `watch settled 发送前复核未通过 ${target}: state=${details?.state ?? "unknown"} outcome=${
+        `settled 发送前复核未通过 ${target}: state=${details?.state ?? "unknown"} outcome=${
           details?.outcome ?? "unknown"
         } settled=${details?.settled} pendingInbox=${details?.pendingInboxCount ?? "?"}`,
       );
       return;
     }
 
-    // 等待期间规则可能被关闭/修改，发送前再取最新规则
-    const latestRules = getTargetRules(target, "settled");
+    const latestRules = getTargetRules(target);
     for (const rule of latestRules) {
       if (disposed) return;
       const key = ruleKey(rule.supervisor_session_id, target);
@@ -255,7 +201,7 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       } catch (err) {
         logError(
           ctx,
-          `watch settled 通知发送失败 supervisor=${rule.supervisor_session_id} target=${target}:`,
+          `settled 通知发送失败 supervisor=${rule.supervisor_session_id} target=${target}:`,
           err,
         );
         notifiedSettled.delete(key);
@@ -276,7 +222,7 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       try {
         await confirmAndNotifySettled(target, epoch);
       } catch (err) {
-        logError(ctx, `watch settled 确认失败 ${target}:`, err);
+        logError(ctx, `settled 确认失败 ${target}:`, err);
       }
     }, delay);
     if (timer && typeof timer.unref === "function") timer.unref();
@@ -286,29 +232,24 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
   async function handleSettledCheck(_ctxArg, sessionID, _stateApiArg, _meta = {}) {
     if (disposed || !sessionID) return;
     const target = sessionID;
-    const rules = getTargetRules(target, "settled");
-    if (rules.length === 0) {
+    if (getTargetRules(target).length === 0) {
       clearSettledConfirmTimer(target);
       return;
     }
-    // 记录检查开始时的 epoch：await 期间若有活动事件/删除则放弃本次调度
     const epoch = settledEpochs.get(target) || 0;
-
     let check;
     try {
       check = await stateApi.isSettledDetailed(target);
     } catch (err) {
-      logError(ctx, `watch settled 检查异常 ${target}:`, err);
+      logError(ctx, `settled 检查异常 ${target}:`, err);
       return;
     }
     if (disposed || (settledEpochs.get(target) || 0) !== epoch) return;
     if (!check?.settled) {
       log(ctx, `settled 未满足 ${target}: ${check?.reason || "unknown"}`);
-      // 之前曾判定 settled 的待确认定时器此时失效；不立即发送，也不做“重试”避免假阳性
       clearSettledConfirmTimer(target);
       return;
     }
-    // 已判定 settled：启动稳定窗口确认定时器（已有则去重）
     scheduleSettledConfirm(target);
   }
 
@@ -362,7 +303,7 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         const rec = stateApi.getPendingPermission(requestID);
         if (rec) return true;
       } catch (err) {
-        logError(ctx, `watch 查询 pending 权限失败 ${targetSessionID}:`, err);
+        logError(ctx, `查询 pending 权限失败 ${targetSessionID}:`, err);
       }
     }
     if (typeof stateApi.getPendingPermissionIds === "function") {
@@ -370,18 +311,17 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         const ids = stateApi.getPendingPermissionIds(targetSessionID);
         if (Array.isArray(ids)) return ids.includes(requestID);
       } catch (err) {
-        logError(ctx, `watch 查询 pending 权限失败 ${targetSessionID}:`, err);
+        logError(ctx, `查询 pending 权限失败 ${targetSessionID}:`, err);
       }
     }
     if (typeof stateApi.hasPendingPermissions === "function") {
       try {
         return Boolean(stateApi.hasPendingPermissions(targetSessionID));
       } catch (err) {
-        logError(ctx, `watch 查询 pending 权限失败 ${targetSessionID}:`, err);
+        logError(ctx, `查询 pending 权限失败 ${targetSessionID}:`, err);
         return false;
       }
     }
-    // 无法确认是否仍待处理时不通知，避免打扰
     return false;
   }
 
@@ -392,7 +332,7 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         record = stateApi.getPendingPermission(requestID);
       }
     } catch (err) {
-      log(ctx, `watch 读取 pending 权限详情失败 ${targetSessionID}:`, err?.message || err);
+      log(ctx, `读取 pending 权限详情失败 ${targetSessionID}:`, err?.message || err);
     }
     if (!record && typeof stateApi.getPendingPermissions === "function") {
       try {
@@ -401,15 +341,14 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
           record = list.find((r) => r && (r.id === requestID || r.requestID === requestID)) || null;
         }
       } catch (err) {
-        log(ctx, `watch 读取 pending 权限列表失败 ${targetSessionID}:`, err?.message || err);
+        log(ctx, `读取 pending 权限列表失败 ${targetSessionID}:`, err?.message || err);
       }
     }
     const base = record || payload || {};
     return {
       id: base.id || requestID,
       sessionID: base.sessionID || targetSessionID,
-      action:
-        base.action ?? payload?.action ?? null,
+      action: base.action ?? payload?.action ?? null,
       resources: Array.isArray(base.resources)
         ? base.resources
         : Array.isArray(payload?.resources)
@@ -426,7 +365,7 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
   async function checkAndNotifyPermission(targetSessionID, requestID, payload = {}) {
     if (disposed) return;
     if (!isRequestPending(targetSessionID, requestID)) return;
-    if (getTargetRules(targetSessionID, "permission-waiting").length === 0) return;
+    if (getTargetRules(targetSessionID).length === 0) return;
 
     let details = null;
     try {
@@ -435,13 +374,12 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         includeDescendants: false,
       });
     } catch (err) {
-      logError(ctx, `watch 读取权限等待会话状态失败 ${targetSessionID}:`, err);
+      logError(ctx, `读取权限等待会话状态失败 ${targetSessionID}:`, err);
       details = null;
     }
 
-    // 异步等待期间权限可能已被回复/规则可能已关闭，发送前再次确认
     if (disposed || !isRequestPending(targetSessionID, requestID)) return;
-    const latestRules = getTargetRules(targetSessionID, "permission-waiting");
+    const latestRules = getTargetRules(targetSessionID);
     if (latestRules.length === 0) return;
 
     const baseDetails = details || {};
@@ -470,6 +408,7 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     };
 
     for (const rule of latestRules) {
+      if (disposed) return;
       const key = permissionRuleKey(rule.supervisor_session_id, targetSessionID, requestID);
       if (notifiedPermission.has(key)) continue;
       notifiedPermission.add(key);
@@ -488,15 +427,13 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       } catch (err) {
         logError(
           ctx,
-          `watch 权限等待通知发送失败 supervisor=${rule.supervisor_session_id} target=${targetSessionID}:`,
+          `权限等待通知发送失败 supervisor=${rule.supervisor_session_id} target=${targetSessionID}:`,
           err,
         );
         notifiedPermission.delete(key);
       }
     }
   }
-
-  const MAX_REPLIED_PERMISSION_ENTRIES = 200;
 
   // 记录已回复权限（用于竞态兜底）；超过上限时删除最旧项，避免长期增长
   function rememberRepliedPermission(key) {
@@ -513,8 +450,7 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     const sKey = scheduledPermissionKey(targetSessionID, requestID);
     if (scheduledPermissionChecks.has(sKey)) return;
     if (hasNotifiedPermissionForRequest(targetSessionID, requestID)) return;
-    if (getTargetRules(targetSessionID, "permission-waiting").length === 0) return;
-    // 同一请求 id 重新 asked 视为新请求
+    if (getTargetRules(targetSessionID).length === 0) return;
     repliedPermissions.delete(sKey);
     const timer = setTimeout(async () => {
       if (disposed) return;
@@ -523,18 +459,249 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       try {
         await checkAndNotifyPermission(targetSessionID, requestID, payload);
       } catch (err) {
-        logError(ctx, `watch 权限等待通知处理失败 target=${targetSessionID}:`, err);
+        logError(ctx, `权限等待通知处理失败 target=${targetSessionID}:`, err);
       }
     }, timing.permissionDelayMs);
     if (timer && typeof timer.unref === "function") timer.unref();
     scheduledPermissionChecks.set(sKey, { timer });
   }
 
+  /* ----------------------------- form-waiting 通知 ----------------------------- */
+
+  function cancelScheduledFormCheck(scheduleKey) {
+    const entry = scheduledFormChecks.get(scheduleKey);
+    if (!entry) return false;
+    if (entry.timer != null) {
+      try {
+        clearTimeout(entry.timer);
+      } catch {
+        // ignore
+      }
+    }
+    scheduledFormChecks.delete(scheduleKey);
+    return true;
+  }
+
+  function cancelAllScheduledFormsForTarget(targetSessionID) {
+    for (const key of Array.from(scheduledFormChecks.keys())) {
+      if (key.split("|")[0] === targetSessionID) cancelScheduledFormCheck(key);
+    }
+  }
+
+  function removeNotifiedFormFor(targetSessionID, formID) {
+    const suffix = `|${targetSessionID}|${formID}`;
+    for (const key of Array.from(notifiedForm)) {
+      if (key.endsWith(suffix)) notifiedForm.delete(key);
+    }
+  }
+
+  function clearFormFlagsForTarget(targetSessionID) {
+    for (const key of Array.from(notifiedForm)) {
+      if (keyMatchesTarget(key, targetSessionID)) notifiedForm.delete(key);
+    }
+  }
+
+  function hasNotifiedFormFor(targetSessionID, formID) {
+    const suffix = `|${targetSessionID}|${formID}`;
+    for (const key of notifiedForm) {
+      if (key.endsWith(suffix)) return true;
+    }
+    return false;
+  }
+
+  function rememberClosedForm(key) {
+    closedForms.add(key);
+    while (closedForms.size > MAX_CLOSED_FORM_ENTRIES) {
+      const oldest = closedForms.values().next().value;
+      if (oldest === undefined) break;
+      closedForms.delete(oldest);
+    }
+  }
+
+  function pickFormFromList(list, formID) {
+    if (!Array.isArray(list)) return null;
+    return (
+      list.find(
+        (f) =>
+          f &&
+          (String(f.id ?? f.formID ?? "") === String(formID) ||
+            String(f.formID ?? "") === String(formID)),
+      ) || null
+    );
+  }
+
+  // 复核表单仍待回答：优先本地/状态查询，其次刷新 host list
+  async function findPendingForm(targetSessionID, formID) {
+    if (closedForms.has(scheduledFormKey(targetSessionID, formID))) return null;
+    if (typeof stateApi.getPendingForm === "function") {
+      try {
+        const direct = await stateApi.getPendingForm(formID, targetSessionID);
+        if (direct) return direct;
+      } catch (err) {
+        log(ctx, `读取待回答表单失败 ${targetSessionID}/${formID}:`, err?.message || err);
+      }
+    }
+    if (typeof stateApi.refreshPendingForms === "function") {
+      try {
+        const refreshed = await stateApi.refreshPendingForms(targetSessionID);
+        const found = pickFormFromList(refreshed, formID);
+        if (found) return found;
+      } catch (err) {
+        log(ctx, `刷新待回答表单失败 ${targetSessionID}:`, err?.message || err);
+      }
+    }
+    if (typeof stateApi.getPendingForms === "function") {
+      try {
+        const found = pickFormFromList(stateApi.getPendingForms(targetSessionID), formID);
+        if (found) return found;
+      } catch (err) {
+        log(ctx, `读取待回答表单列表失败 ${targetSessionID}:`, err?.message || err);
+      }
+    }
+    return null;
+  }
+
+  async function checkAndNotifyForm(targetSessionID, formID, payload = {}) {
+    if (disposed) return;
+    if (getTargetRules(targetSessionID).length === 0) return;
+    if (closedForms.has(scheduledFormKey(targetSessionID, formID))) return;
+    let form = await findPendingForm(targetSessionID, formID);
+    if (!form && payload?.form && typeof payload.form === "object") {
+      // 状态层未暴露查询 API 时的兜底（例如仅本地事件记录）
+      form = payload.form;
+    }
+    if (!form) return;
+
+    let details = null;
+    try {
+      details = await stateApi.getStatusDetails(targetSessionID, {
+        includeOutput: false,
+        includeDescendants: false,
+      });
+    } catch (err) {
+      logError(ctx, `读取表单等待会话状态失败 ${targetSessionID}:`, err);
+      details = null;
+    }
+    if (disposed) return;
+    if (closedForms.has(scheduledFormKey(targetSessionID, formID))) return;
+    const latestRules = getTargetRules(targetSessionID);
+    if (latestRules.length === 0) return;
+
+    // 发送前再次确认仍 pending
+    if (typeof stateApi.getPendingForm === "function") {
+      let current = null;
+      try {
+        current = await stateApi.getPendingForm(formID, targetSessionID);
+      } catch (err) {
+        log(ctx, `复核待回答表单失败 ${targetSessionID}/${formID}:`, err?.message || err);
+      }
+      if (!current) return;
+      form = current;
+    } else if (typeof stateApi.refreshPendingForms === "function") {
+      let current = null;
+      try {
+        const refreshed = await stateApi.refreshPendingForms(targetSessionID);
+        current = pickFormFromList(refreshed, formID);
+      } catch (err) {
+        log(ctx, `复核待回答表单失败 ${targetSessionID}/${formID}:`, err?.message || err);
+      }
+      if (!current) return;
+      form = current;
+    }
+
+    const baseDetails = details || {};
+    const targetDetails = {
+      ...baseDetails,
+      sessionID: targetSessionID,
+      title:
+        baseDetails.title ||
+        stateApi.peekSession?.(targetSessionID)?.title ||
+        "(无标题)",
+      state: "form-waiting",
+    };
+    const extra = {
+      sessionID: targetSessionID,
+      state: "form-waiting",
+      formID,
+      form,
+      title: form?.title ?? "",
+      fields: Array.isArray(form?.fields) ? form.fields : [],
+      metadata: form?.metadata ?? null,
+    };
+
+    for (const rule of latestRules) {
+      if (disposed) return;
+      const key = formRuleKey(rule.supervisor_session_id, targetSessionID, formID);
+      if (notifiedForm.has(key)) continue;
+      notifiedForm.add(key);
+      const text = formatWatchEventMessage({
+        event: "form-waiting",
+        targetDetails,
+        extra,
+      });
+      try {
+        await sendToSupervisor(rule.supervisor_session_id, text, {
+          kind: "watch-event",
+          event: "form-waiting",
+          targetSessionID,
+          formID,
+        });
+      } catch (err) {
+        logError(
+          ctx,
+          `表单等待通知发送失败 supervisor=${rule.supervisor_session_id} target=${targetSessionID}:`,
+          err,
+        );
+        notifiedForm.delete(key);
+      }
+    }
+  }
+
+  function scheduleFormCheck(targetSessionID, formID, payload = {}) {
+    if (disposed) return;
+    const sKey = scheduledFormKey(targetSessionID, formID);
+    closedForms.delete(sKey);
+    if (scheduledFormChecks.has(sKey)) return;
+    if (hasNotifiedFormFor(targetSessionID, formID)) return;
+    if (getTargetRules(targetSessionID).length === 0) return;
+    const timer = setTimeout(async () => {
+      if (disposed) return;
+      if (!scheduledFormChecks.has(sKey)) return;
+      scheduledFormChecks.delete(sKey);
+      try {
+        await checkAndNotifyForm(targetSessionID, formID, payload);
+      } catch (err) {
+        logError(ctx, `表单等待通知处理失败 target=${targetSessionID}:`, err);
+      }
+    }, timing.formDelayMs);
+    if (timer && typeof timer.unref === "function") timer.unref();
+    scheduledFormChecks.set(sKey, { timer });
+  }
+
+  function closeForm(targetSessionID, formID) {
+    if (targetSessionID && formID) {
+      const sKey = scheduledFormKey(targetSessionID, formID);
+      cancelScheduledFormCheck(sKey);
+      rememberClosedForm(sKey);
+      removeNotifiedFormFor(targetSessionID, formID);
+    } else if (targetSessionID) {
+      cancelAllScheduledFormsForTarget(targetSessionID);
+      clearFormFlagsForTarget(targetSessionID);
+    } else if (formID) {
+      for (const key of Array.from(scheduledFormChecks.keys())) {
+        if (key.endsWith(`|${formID}`)) cancelScheduledFormCheck(key);
+      }
+      for (const key of Array.from(notifiedForm)) {
+        if (key.endsWith(`|${formID}`)) notifiedForm.delete(key);
+      }
+    }
+  }
+
   /* ----------------------------- 事件入口 ------------------------------ */
 
   async function notifyEvent(eventName, targetSessionID, extra = {}) {
     if (disposed || !targetSessionID) return;
-    let rules = getTargetRules(targetSessionID, eventName);
+    let rules = getTargetRules(targetSessionID);
     if (rules.length === 0) return;
 
     let details = null;
@@ -544,12 +711,11 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         includeDescendants: false,
       });
     } catch (err) {
-      logError(ctx, `watch 读取目标会话状态失败 ${targetSessionID}:`, err);
+      logError(ctx, `读取目标会话状态失败 ${targetSessionID}:`, err);
       details = null;
     }
-    // await 期间可能已 dispose 或规则被关闭：重新读取确认规则仍存在
     if (disposed) return;
-    rules = getTargetRules(targetSessionID, eventName);
+    rules = getTargetRules(targetSessionID);
     if (rules.length === 0) return;
     const targetDetails =
       details ||
@@ -562,7 +728,7 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
 
     for (const rule of rules) {
       if (disposed) return;
-      const stillExists = getTargetRules(targetSessionID, eventName).some(
+      const stillExists = getTargetRules(targetSessionID).some(
         (r) => r.supervisor_session_id === rule.supervisor_session_id,
       );
       if (!stillExists) continue;
@@ -580,11 +746,15 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       } catch (err) {
         logError(
           ctx,
-          `watch 通知发送失败 supervisor=${rule.supervisor_session_id} target=${targetSessionID} event=${eventName}:`,
+          `通知发送失败 supervisor=${rule.supervisor_session_id} target=${targetSessionID} event=${eventName}:`,
           err,
         );
       }
     }
+  }
+
+  function clearScheduledChecksForTarget(target) {
+    cancelAllScheduledFormsForTarget(target);
   }
 
   function clearFlagsForSupervisor(supervisorSessionID, targetSessionIDs) {
@@ -599,68 +769,75 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         notifiedPermission.delete(key);
       }
     }
-    // 确认定时器按 target 共享：仅当该 target 已没有任何 settled 规则时才清理
+    for (const key of Array.from(notifiedForm)) {
+      if (keyMatchesSupervisor(key, supervisorSessionID) && targets.has(key.split("|")[1])) {
+        notifiedForm.delete(key);
+      }
+    }
+    // 定时器按 target 共享：仅当该 target 已无任何归属规则时才清理相关挂起检查
     for (const target of targets) {
-      if (getTargetRules(target, "settled").length === 0) clearSettledConfirmTimer(target);
+      if (getTargetRules(target).length === 0) {
+        clearSettledConfirmTimer(target);
+        cancelAllScheduledPermissionsForTarget(target);
+        clearScheduledChecksForTarget(target);
+      }
     }
   }
 
-  // 清理某个会话（作为 supervisor 或 target）相关的所有 watch 运行态；可幂等重复调用
+  // 清理某个会话（作为 supervisor 或 target）相关的所有内部通知运行态；可幂等重复调用
   function cleanupSession(sessionID) {
     if (!sessionID) return;
-    // 周期定时器：sessionID 作为 supervisor 或 target
-    for (const [key, entry] of Array.from(timers.entries())) {
-      if (
-        entry?.supervisorID === sessionID ||
-        entry?.targetID === sessionID ||
-        keyMatchesTarget(key, sessionID) ||
-        keyMatchesSupervisor(key, sessionID)
-      ) {
-        clearTimer(key);
-      }
-    }
-    // settled 确认定时器（target 维度）
+    // 作为 target 的清理
     clearSettledConfirmTimer(sessionID);
     settledEpochs.delete(sessionID);
+    cancelAllScheduledPermissionsForTarget(sessionID);
+    cancelAllScheduledFormsForTarget(sessionID);
+    for (const key of Array.from(repliedPermissions)) {
+      if (key.split("|")[0] === sessionID) repliedPermissions.delete(key);
+    }
+    for (const key of Array.from(closedForms)) {
+      if (key.split("|")[0] === sessionID) closedForms.delete(key);
+    }
     // 已通知去重标记：sessionID 作为 target 或 supervisor
-    const targetsNotifiedBySession = new Set();
+    const relatedTargets = new Set();
     for (const key of Array.from(notifiedSettled)) {
       if (keyMatchesSupervisor(key, sessionID)) {
-        targetsNotifiedBySession.add(key.split("|")[1]);
+        relatedTargets.add(key.split("|")[1]);
         notifiedSettled.delete(key);
       } else if (keyMatchesTarget(key, sessionID)) {
         notifiedSettled.delete(key);
       }
-    }
-    // 该会话作为 supervisor 名下的其他 target（即便尚未通知过）也检查确认定时器
-    try {
-      if (typeof store.listWatchesForSupervisor === "function") {
-        for (const r of store.listWatchesForSupervisor(sessionID) || []) {
-          if (r?.target_session_id) targetsNotifiedBySession.add(r.target_session_id);
-        }
-      }
-    } catch {
-      // ignore store errors during cleanup
     }
     for (const key of Array.from(notifiedPermission)) {
       if (keyMatchesSupervisor(key, sessionID) || keyMatchesTarget(key, sessionID)) {
         notifiedPermission.delete(key);
       }
     }
-    // 被删除 supervisor 名下的 target：排除该 supervisor 后若已无其他 settled 规则，取消共享确认定时器
-    for (const target of targetsNotifiedBySession) {
+    for (const key of Array.from(notifiedForm)) {
+      if (keyMatchesSupervisor(key, sessionID) || keyMatchesTarget(key, sessionID)) {
+        notifiedForm.delete(key);
+      }
+    }
+    // 该会话作为 supervisor 名下的其他 target 也一并检查（即便尚未通知过）
+    try {
+      if (typeof store.listWatchesForSupervisor === "function") {
+        for (const r of store.listWatchesForSupervisor(sessionID) || []) {
+          if (r?.target_session_id) relatedTargets.add(r.target_session_id);
+        }
+      }
+    } catch {
+      // ignore store errors during cleanup
+    }
+    for (const target of relatedTargets) {
       if (!target || target === sessionID) continue;
-      const remaining = getTargetRules(target, "settled").filter(
+      const remaining = getTargetRules(target).filter(
         (r) => r.supervisor_session_id !== sessionID,
       );
-      if (remaining.length === 0) clearSettledConfirmTimer(target);
-    }
-    // 延迟 permission 检查与已回复去重：key 前缀为 target
-    for (const key of Array.from(scheduledPermissionChecks.keys())) {
-      if (key.split("|")[0] === sessionID) cancelScheduledPermissionCheck(key);
-    }
-    for (const key of Array.from(repliedPermissions)) {
-      if (key.split("|")[0] === sessionID) repliedPermissions.delete(key);
+      if (remaining.length === 0) {
+        clearSettledConfirmTimer(target);
+        cancelAllScheduledPermissionsForTarget(target);
+        cancelAllScheduledFormsForTarget(target);
+      }
     }
   }
 
@@ -697,7 +874,6 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     if (type === "experimental.job.updated") {
       const info = data.info && typeof data.info === "object" ? data.info : data;
       const status = typeof info.status === "string" ? info.status : "";
-      // 仅 running 视为活动事件；非 running（completed/error/cancelled）不动已发送 settled 标记
       if (status !== "running") return;
       const jobSession = info.sessionID || info.sessionId || data.sessionID || target;
       if (jobSession) clearSettledActivityForTarget(jobSession);
@@ -725,7 +901,7 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     }
     if (type === "permission.asked") {
       if (!target) return;
-      if (target) clearSettledActivityForTarget(target);
+      clearSettledActivityForTarget(target);
       const reqData =
         data.request && typeof data.request === "object"
           ? { ...data, ...data.request }
@@ -763,12 +939,27 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       }
       return;
     }
+    if (type === "form.created") {
+      const formTarget = extractEventSessionID(data);
+      const formID = extractFormID(data);
+      if (!formTarget || formID == null) return;
+      clearSettledActivityForTarget(formTarget);
+      scheduleFormCheck(formTarget, formID, {
+        form: data.form && typeof data.form === "object" ? data.form : null,
+      });
+      return;
+    }
+    if (type === "form.replied" || type === "form.cancelled") {
+      const formTarget = extractEventSessionID(data);
+      const formID = extractFormID(data);
+      if (formTarget) clearSettledActivityForTarget(formTarget);
+      closeForm(formTarget, formID);
+      return;
+    }
   }
 
   function dispose() {
     disposed = true;
-    for (const key of Array.from(timers.keys())) clearTimer(key);
-    timers.clear();
     for (const target of Array.from(settledConfirmTimers.keys())) clearSettledConfirmTimer(target);
     settledConfirmTimers.clear();
     settledEpochs.clear();
@@ -776,13 +967,18 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       cancelScheduledPermissionCheck(key);
     }
     scheduledPermissionChecks.clear();
+    for (const key of Array.from(scheduledFormChecks.keys())) {
+      cancelScheduledFormCheck(key);
+    }
+    scheduledFormChecks.clear();
+    closedForms.clear();
     notifiedSettled.clear();
     notifiedPermission.clear();
+    notifiedForm.clear();
     repliedPermissions.clear();
   }
 
   return {
-    syncTimers,
     handleSessionEvent,
     handleSettledCheck,
     clearFlagsForSupervisor,
@@ -791,11 +987,12 @@ export function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     cleanupSession,
     dispose,
     // 测试/调试
-    _getTimerCount: () => timers.size,
-    _getPendingRetryCount: () => settledConfirmTimers.size + scheduledPermissionChecks.size,
+    _getPendingRetryCount: () =>
+      settledConfirmTimers.size + scheduledPermissionChecks.size + scheduledFormChecks.size,
     _getNotifiedState: () => ({
       settled: new Set(notifiedSettled),
       permission: new Set(notifiedPermission),
+      form: new Set(notifiedForm),
     }),
   };
 }

@@ -59,7 +59,7 @@ test("非 subagent 工具不干预", async () => {
   const ctx = fakeCtx();
   const store = fakeStore({ ses_parent: [ORACLE_POLICY] });
   const handler = createSubagentBeforeHook(ctx, { store });
-  for (const tool of ["bash", "read", "supervisor_send_message"]) {
+  for (const tool of ["bash", "read", "supervisor_session_send"]) {
     const event = { tool, sessionID: "ses_parent", input: { agent: "oracle" } };
     await handler(event);
     assert.equal(event.input.model, undefined);
@@ -169,7 +169,7 @@ test("复用不同模型旧子会话：阻止并给出原因与正确做法", as
     assert.ok(msg.includes(`当前策略模型 ${POLICY_MODEL_STR}`), msg);
     assert.ok(msg.includes("旧子会话模型 other/old-model#low"), msg);
     assert.ok(msg.includes("请省略 sessionID 重新调用 subagent"), msg);
-    assert.ok(msg.includes("supervisor_set_subagent_model"), msg);
+    assert.ok(msg.includes("supervisor_subagent_set_model"), msg);
     return true;
   });
   // 被阻止时不能污染 input.model

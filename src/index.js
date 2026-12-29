@@ -1,6 +1,6 @@
 // OpenCode V2 插件入口：opencode-simple-supervisor
 // 提供 supervisor primary agent、16 个 supervisor_* 工具、会话状态聚合、
-// 子代理模型策略、自动/按需 watch、权限回复、定时任务与持久化。
+// 子代理模型策略、自动后台通知（含表单/权限等待）、权限/表单回复、定时任务与持久化。
 import { loadConfig } from "./config.js";
 import { createStore } from "./store.js";
 import { registerSupervisorAgent, registerSupervisorPromptRefreshHook } from "./agent.js";
@@ -31,7 +31,7 @@ export default {
       // 2. 会话状态聚合器
       const state = createStateTracker(ctx);
 
-      // 3. watch 管理器（事件通知 + 周期 timer；默认无规则 → 无 timer）
+      // 3. 内部自动通知管理器（settled/failed/interrupted/permission-waiting/form-waiting）
       const watch = createWatchManager(ctx, { store, stateApi: state });
       state.setWatchManager(watch);
 
@@ -55,13 +55,8 @@ export default {
       const policyReg = toDisposer(await registerPolicyHook(ctx, { store }));
       if (policyReg) disposers.push(policyReg);
 
-      // 8. 启动事件循环并恢复 watch timer
+      // 8. 启动状态事件循环（自动通知管理器由事件流驱动）
       state.start();
-      try {
-        watch.syncTimers(ctx);
-      } catch (err) {
-        logError(ctx, "恢复 watch 定时器失败:", err);
-      }
 
       // 9. 异步扫描当前项目已有 supervisor 会话并固定标题（失败只记录日志，不影响启动）
       state.scanSupervisorSessions().catch((err) => {

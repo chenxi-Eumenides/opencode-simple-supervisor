@@ -743,13 +743,31 @@ function formatStatusDetails(d, { includeDescendants = false } = {}) {
       for (const detailLine of detailLines)
         lines.push(`  ${detailLine}`);
       lines.push("  options: once\uFF08\u4EC5\u672C\u6B21\u5141\u8BB8\uFF09/ always\uFF08\u603B\u662F\u5141\u8BB8\uFF09/ reject\uFF08\u62D2\u7EDD\uFF09");
-      lines.push(`  \u56DE\u590D\u65B9\u5F0F\uFF1Asupervisor_reply_permission(session_id=${d.sessionID ?? "<session_id>"}, request_id=${rec?.id ?? rec?.requestID ?? "<request_id>"}, decision="once"|"always"|"reject", message="\u53EF\u9009\u8BF4\u660E")`);
+      lines.push(`  \u56DE\u590D\u65B9\u5F0F\uFF1Asupervisor_permission_reply(session_id=${d.sessionID ?? "<session_id>"}, request_id=${rec?.id ?? rec?.requestID ?? "<request_id>"}, decision="once"|"always"|"reject", message="\u53EF\u9009\u8BF4\u660E")`);
     }
     if (pending.length > shown.length) {
-      lines.push(`  \uFF08\u5176\u4F59 ${pending.length - shown.length} \u4E2A\u8BF7\u6C42\u672A\u5217\u51FA\uFF1B\u53EF\u7528 supervisor_get_session_details \u67E5\u770B\uFF09`);
+      lines.push(`  \uFF08\u5176\u4F59 ${pending.length - shown.length} \u4E2A\u8BF7\u6C42\u672A\u5217\u51FA\uFF1B\u53EF\u7528 supervisor_session_details \u67E5\u770B\uFF09`);
     }
   } else {
     lines.push("\u6743\u9650\u7B49\u5F85: \u5426");
+  }
+  {
+    const formsList = Array.isArray(d.pendingForms) ? d.pendingForms : [];
+    const formsCount = d.pendingFormsCount ?? formsList.length;
+    if (formsCount > 0 || formsList.length > 0) {
+      lines.push(`\u5F85\u56DE\u7B54\u8868\u5355: ${formsCount}`);
+      if (formsList.length === 0) {
+        lines.push("  \uFF08\u672A\u83B7\u53D6\u5230\u8868\u5355\u8BE6\u60C5\uFF1B\u53EF\u7528 supervisor_session_details \u67E5\u770B\uFF09");
+      } else {
+        const shownForms = formsList.slice(0, 3);
+        for (const form of shownForms) {
+          lines.push(...formatFormDigestLines(form, d.sessionID));
+        }
+        if (formsList.length > shownForms.length) {
+          lines.push(`  \uFF08\u5176\u4F59 ${formsList.length - shownForms.length} \u4E2A\u8868\u5355\u672A\u5217\u51FA\uFF1B\u53EF\u7528 supervisor_session_details \u67E5\u770B\uFF09`);
+        }
+      }
+    }
   }
   lines.push(`\u5B50\u4F1A\u8BDD: \u5171 ${d.descendantCount ?? 0} \u4E2A\uFF0C\u6D3B\u8DC3 ${Array.isArray(d.activeDescendants) ? d.activeDescendants.length : 0} \u4E2A`);
   if (includeDescendants) {
@@ -769,7 +787,7 @@ function formatStatusDetails(d, { includeDescendants = false } = {}) {
   } else if (d.lastOutputError) {
     lines.push(`\u6700\u540E\u8F93\u51FA\u6458\u8981: \u8BFB\u53D6\u5931\u8D25\uFF08${d.lastOutputError}\uFF09`);
   } else if (d.lastOutput && d.lastOutput.preview) {
-    lines.push("\u6700\u540E\u8F93\u51FA\u6458\u8981\uFF08\u5168\u6587\u7528 supervisor_read_messages \u67E5\u770B\uFF09:");
+    lines.push("\u6700\u540E\u8F93\u51FA\u6458\u8981\uFF08\u5168\u6587\u7528 supervisor_session_messages \u67E5\u770B\uFF09:");
     lines.push(d.lastOutput.preview);
   } else {
     lines.push("\u6700\u540E\u8F93\u51FA\u6458\u8981: \uFF08\u6682\u65E0 assistant \u6587\u672C\u8F93\u51FA\uFF09");
@@ -845,6 +863,24 @@ function formatSessionDetails(d) {
     }
     if (d.pendingPermissions.length > shown.length) {
       lines.push(`  \uFF08\u5176\u4F59 ${d.pendingPermissions.length - shown.length} \u4E2A\u8BF7\u6C42\u672A\u5217\u51FA\uFF09`);
+    }
+  }
+  {
+    const formsList = Array.isArray(d.pendingForms) ? d.pendingForms : [];
+    const formsCount = d.pendingFormsCount ?? formsList.length;
+    if (formsCount > 0 || formsList.length > 0) {
+      lines.push(`\u5F85\u56DE\u7B54\u8868\u5355: ${formsCount}`);
+      if (formsList.length === 0) {
+        lines.push("  \uFF08\u672A\u83B7\u53D6\u5230\u8868\u5355\u8BE6\u60C5\uFF1B\u53EF\u7528 supervisor_session_details \u67E5\u770B\uFF09");
+      } else {
+        const shownForms = formsList.slice(0, 3);
+        for (const form of shownForms) {
+          lines.push(...formatFormDigestLines(form, d.sessionID));
+        }
+        if (formsList.length > shownForms.length) {
+          lines.push(`  \uFF08\u5176\u4F59 ${formsList.length - shownForms.length} \u4E2A\u8868\u5355\u672A\u5217\u51FA\uFF1B\u53EF\u7528 supervisor_session_details \u67E5\u770B\uFF09`);
+        }
+      }
     }
   }
   return lines.join(`
@@ -947,6 +983,120 @@ function formatPermissionRequestLines(record = {}) {
   lines.push("options: once\uFF08\u4EC5\u672C\u6B21\u5141\u8BB8\uFF09/ always\uFF08\u603B\u662F\u5141\u8BB8\uFF09/ reject\uFF08\u62D2\u7EDD\uFF09");
   return lines;
 }
+function clipInlineText(value, max = 200) {
+  const str = typeof value === "string" ? value : String(value ?? "");
+  const oneLine = str.replace(/\s+/g, " ").trim();
+  if (oneLine.length <= max)
+    return oneLine;
+  return `${oneLine.slice(0, Math.max(0, max - 1))}\u2026`;
+}
+function formatFormOption(opt) {
+  if (opt && typeof opt === "object") {
+    const value = opt.value ?? opt.id ?? "";
+    const label = opt.label ?? opt.name ?? "";
+    if (label && String(label) !== String(value))
+      return `${value}=${label}`;
+    return String(value);
+  }
+  return String(opt);
+}
+function summarizeFormField(field) {
+  const f = field && typeof field === "object" ? field : { key: String(field ?? "?") };
+  const key = f.key ?? f.name ?? "?";
+  const type = f.type ?? "unknown";
+  const required = f.required === true ? "\u5FC5\u586B" : "\u975E\u5FC5\u586B";
+  const parts = [`key=${key}`, `type=${type}`, required];
+  if (typeof f.title === "string" && f.title.trim())
+    parts.push(`\u6807\u9898=${clipInlineText(f.title, 80)}`);
+  if (f.custom === true)
+    parts.push("custom=true");
+  const options = Array.isArray(f.options) ? f.options : [];
+  if (options.length > 0) {
+    const shown = options.slice(0, 10).map(formatFormOption).join(", ");
+    const rest = options.length > 10 ? ` \u2026(+${options.length - 10})` : "";
+    parts.push(`options: ${clipInlineText(shown, 240)}${rest}`);
+  }
+  if (typeof f.description === "string" && f.description.trim()) {
+    parts.push(`description: ${clipInlineText(f.description, 200)}`);
+  }
+  return parts.join(" | ");
+}
+function formatFormRequestLines(form = {}) {
+  const f = form && typeof form === "object" ? form : {};
+  const id = f.id ?? f.formID ?? "(\u672A\u77E5)";
+  const lines = [];
+  lines.push(`form_id: ${id}`);
+  lines.push(`form_title: ${typeof f.title === "string" && f.title.trim() ? clipInlineText(f.title, 200) : "(\u65E0\u6807\u9898)"}`);
+  if (f.metadata != null) {
+    let metaText = "";
+    if (typeof f.metadata === "string")
+      metaText = f.metadata;
+    else {
+      try {
+        metaText = JSON.stringify(f.metadata);
+      } catch {
+        metaText = String(f.metadata);
+      }
+    }
+    if (metaText && metaText !== "{}")
+      lines.push(`metadata: ${clipInlineText(metaText, 300)}`);
+  }
+  const fields = Array.isArray(f.fields) ? f.fields : [];
+  if (fields.length === 0) {
+    lines.push("fields: \uFF08\u5BBF\u4E3B\u672A\u63D0\u4F9B\u5B57\u6BB5\u8BE6\u60C5\uFF09");
+  } else {
+    const maxFields = 20;
+    const shown = fields.slice(0, maxFields);
+    lines.push(`fields\uFF08\u5171 ${fields.length} \u4E2A${fields.length > maxFields ? `\uFF0C\u4EC5\u663E\u793A\u524D ${maxFields} \u4E2A` : ""}\uFF09:`);
+    for (const field of shown)
+      lines.push(`  - ${summarizeFormField(field)}`);
+  }
+  return lines;
+}
+function formatFormDigestLines(form, sessionID) {
+  const f = form && typeof form === "object" ? form : {};
+  const id = f.id ?? f.formID ?? "?";
+  const title = typeof f.title === "string" && f.title.trim() ? clipInlineText(f.title, 120) : "(\u65E0\u6807\u9898)";
+  const fields = Array.isArray(f.fields) ? f.fields : [];
+  const shown = fields.slice(0, 8).map((field) => {
+    const fl = field && typeof field === "object" ? field : {};
+    const key = fl.key ?? fl.name ?? "?";
+    const type = fl.type ?? "unknown";
+    const required = fl.required === true ? "\u5FC5\u586B" : "\u975E\u5FC5\u586B";
+    const options = Array.isArray(fl.options) ? fl.options.slice(0, 6).map(formatFormOption).join("/") : "";
+    return `${key}(${type},${required}${options ? `,\u53EF\u9009\u503C: ${clipInlineText(options, 120)}` : ""})`;
+  });
+  const rest = fields.length > 8 ? ` \u2026(+${fields.length - 8})` : "";
+  const lines = [
+    `- form_id=${id} \u6807\u9898=${title}\uFF1B\u5B57\u6BB5: ${shown.length > 0 ? shown.join("; ") : "\uFF08\u65E0\uFF09"}${rest}`
+  ];
+  lines.push(`  \u56DE\u590D\u65B9\u5F0F\uFF1Asupervisor_form_reply(session_id=${sessionID ?? "<session_id>"}, form_id=${id}, answer={...} \u6216 cancel=true, message="\u53EF\u9009\u8BF4\u660E")`);
+  return lines;
+}
+function resolveFormDisplay(extra = {}, targetDetails) {
+  const formID = extra.formID ?? extra.formId ?? null;
+  const pending = Array.isArray(targetDetails?.pendingForms) ? targetDetails.pendingForms : [];
+  const match = formID != null ? pending.find((f) => f && String(f.id ?? f.formID) === String(formID)) || null : null;
+  const base = extra.form && typeof extra.form === "object" ? extra.form : {};
+  const pick = (key, fallback = null) => {
+    if (extra[key] !== undefined && extra[key] !== null)
+      return extra[key];
+    if (base[key] !== undefined && base[key] !== null)
+      return base[key];
+    if (match?.[key] !== undefined && match?.[key] !== null)
+      return match[key];
+    return fallback;
+  };
+  return {
+    ...match || {},
+    ...base,
+    id: formID ?? base.id ?? match?.id ?? extra.id ?? "(\u672A\u77E5)",
+    sessionID: pick("sessionID", targetDetails?.sessionID ?? extra.sessionID ?? null),
+    title: pick("title", ""),
+    metadata: pick("metadata", null),
+    fields: pick("fields", Array.isArray(match?.fields) ? match.fields : [])
+  };
+}
 function resolvePermissionDisplayRecord(extra, targetDetails) {
   const requestID = extra.requestID ?? extra.id ?? null;
   const pending = Array.isArray(targetDetails?.pendingPermissions) ? targetDetails.pendingPermissions : [];
@@ -973,10 +1123,10 @@ function resolvePermissionDisplayRecord(extra, targetDetails) {
 function formatWatchEventMessage({ event, targetDetails, extra = {} }) {
   const title = targetDetails?.title || "(\u65E0\u6807\u9898)";
   const id = targetDetails?.sessionID || extra.sessionID || "(\u672A\u77E5ID)";
-  const state = targetDetails?.state || (event === "permission-waiting" ? "permission-waiting" : event);
+  const state = targetDetails?.state || (event === "permission-waiting" || event === "form-waiting" ? event : event);
   const outcome = targetDetails?.outcome ?? extra.outcome ?? "-";
   const lines = [
-    "[opencode-simple-supervisor watch]",
+    "[opencode-simple-supervisor] \u4F1A\u8BDD\u901A\u77E5",
     `event: ${event}`,
     `session: ${title} (${id})`,
     `state: ${state} (outcome: ${outcome})`
@@ -1018,8 +1168,17 @@ function formatWatchEventMessage({ event, targetDetails, extra = {} }) {
     const record = resolvePermissionDisplayRecord(extra, targetDetails);
     lines.push(...formatPermissionRequestLines(record));
     const requestId = record.id ?? "(\u672A\u77E5)";
-    lines.push(`\u56DE\u590D\u65B9\u5F0F\uFF1Asupervisor_reply_permission(session_id=${id}, request_id=${requestId}, decision="once"|"always"|"reject", message="\u53EF\u9009\u8BF4\u660E")`);
+    lines.push(`\u56DE\u590D\u65B9\u5F0F\uFF1Asupervisor_permission_reply(session_id=${id}, request_id=${requestId}, decision="once"|"always"|"reject", message="\u53EF\u9009\u8BF4\u660E")`);
     lines.push("\u8BF7\u6839\u636E\u7528\u6237\u6388\u6743\u8303\u56F4\u4E0E\u98CE\u9669\u51B3\u5B9A\uFF1A\u4EC5\u5728\u660E\u786E\u6388\u6743/\u4F4E\u98CE\u9669\u5FC5\u8981\u64CD\u4F5C\u65F6\u5141\u8BB8\uFF0C\u4E0D\u786E\u5B9A\u65F6\u5411\u7528\u6237\u62A5\u544A\u8BF7\u6C42\u8BE6\u60C5\u7B49\u5F85\u6307\u793A\u3002");
+    return lines.join(`
+`);
+  }
+  if (event === "form-waiting") {
+    const form = resolveFormDisplay(extra, targetDetails);
+    lines.push(...formatFormRequestLines(form));
+    const formId = form.id ?? extra.formID ?? "(\u672A\u77E5)";
+    lines.push(`\u56DE\u590D\u65B9\u5F0F\uFF1Asupervisor_form_reply(session_id=${id}, form_id=${formId}, answer={...} \u6216 cancel=true, message="\u53EF\u9009\u8BF4\u660E")`);
+    lines.push("\u8BF7\u8BFB\u53D6\u8868\u5355\u5B57\u6BB5\u8981\u6C42\u540E\u8C03\u7528 supervisor_form_reply \u4F5C\u7B54\uFF1B\u4E0D\u786E\u5B9A\u6216\u6D89\u53CA\u654F\u611F\u64CD\u4F5C\u65F6\u5148\u5411\u7528\u6237\u786E\u8BA4\u3002");
     return lines.join(`
 `);
   }
@@ -1027,42 +1186,10 @@ function formatWatchEventMessage({ event, targetDetails, extra = {} }) {
   return lines.join(`
 `);
 }
-function formatPeriodicWatchMessage({ targetDetails, now = Date.now() }) {
-  const title = targetDetails?.title || "(\u65E0\u6807\u9898)";
-  const id = targetDetails?.sessionID || "(\u672A\u77E5ID)";
-  const state = targetDetails?.state || "unknown";
-  const outcome = targetDetails?.outcome ?? "-";
-  const lines = [
-    "[opencode-simple-supervisor periodic check]",
-    `session: ${title} (${id})`,
-    `state: ${state} (outcome: ${outcome}, settled: ${targetDetails?.settled === true ? "true" : "false"})`,
-    `checked_at: ${formatTime(now)}`
-  ];
-  if (targetDetails?.lastOutput?.preview) {
-    lines.push("last_output_summary:");
-    lines.push(shorten(targetDetails.lastOutput.preview, 300));
-  }
-  lines.push("\u8BF7\u5224\u65AD\u8BE5\u4F1A\u8BDD\u662F\u5426\u9700\u8981\u5904\u7406\u6216\u5411\u7528\u6237\u6C47\u62A5\uFF1B\u5982\u65E0\u9700\u5904\u7406\u53EF\u5FFD\u7565\u672C\u6D88\u606F\u3002");
-  return lines.join(`
-`);
-}
 function formatPolicyList(policies) {
   if (!Array.isArray(policies) || policies.length === 0)
     return "\uFF08\u65E0\uFF09";
   return policies.map((p) => `- ${p.subagent} -> ${formatModel(p)}\uFF08set_by: ${p.set_by ?? "-"}\uFF0Cupdated_at: ${p.updated_at ?? "-"}\uFF09`).join(`
-`);
-}
-function formatWatchRuleSummary(rule, titleOf) {
-  const events = Array.isArray(rule.events) && rule.events.length > 0 ? rule.events.join(", ") : "\uFF08\u65E0\uFF09";
-  const interval = rule.interval_minutes != null ? `${rule.interval_minutes} \u5206\u949F` : "\uFF08\u65E0\uFF09";
-  const title = typeof titleOf === "function" ? titleOf(rule.target_session_id) : "";
-  const target = title ? `${title} (${rule.target_session_id})` : rule.target_session_id;
-  return `- \u76EE\u6807 ${target}: events=[${events}] | interval=${interval}`;
-}
-function formatWatchRuleList(rules, titleOf) {
-  if (!Array.isArray(rules) || rules.length === 0)
-    return "\uFF08\u65E0\uFF09";
-  return rules.map((r) => formatWatchRuleSummary(r, titleOf)).join(`
 `);
 }
 
@@ -1204,6 +1331,33 @@ function policyKey(sessionID, subagentKey) {
 function watchKey(supervisorSessionID, targetSessionID) {
   return `${supervisorSessionID}|${targetSessionID}`;
 }
+function normalizeTargetList(targetSessionIDs) {
+  const list = Array.isArray(targetSessionIDs) ? targetSessionIDs : [targetSessionIDs];
+  const out = [];
+  for (const value of list) {
+    if (typeof value !== "string")
+      continue;
+    const trimmed = value.trim();
+    if (!trimmed || out.includes(trimmed))
+      continue;
+    out.push(trimmed);
+  }
+  return out;
+}
+function normalizeWatchRecord(value, key = "") {
+  if (!isPlainObject(value))
+    return null;
+  const [keySup, keyTarget] = key.split("|");
+  const sup = typeof value.supervisor_session_id === "string" && value.supervisor_session_id.trim() ? value.supervisor_session_id.trim() : typeof keySup === "string" && keySup.trim() ? keySup.trim() : "";
+  const target = typeof value.target_session_id === "string" && value.target_session_id.trim() ? value.target_session_id.trim() : typeof keyTarget === "string" && keyTarget.trim() ? keyTarget.trim() : "";
+  if (!sup || !target || sup === target)
+    return null;
+  return {
+    supervisor_session_id: sup,
+    target_session_id: target,
+    updated_at: typeof value.updated_at === "string" ? value.updated_at : null
+  };
+}
 function createStore(ctx) {
   const storage = ctx?.storage;
   const ctxDirectory = ctx?.location?.directory ?? null;
@@ -1238,9 +1392,16 @@ function createStore(ctx) {
     }
     try {
       const rawWatches = await storage?.get?.(watchStorageKey);
-      watches = parseEntries(rawWatches, watchStorageKey);
+      const parsedWatches = parseEntries(rawWatches, watchStorageKey);
+      const normalized = new Map;
+      for (const [key, value] of parsedWatches) {
+        const rec = normalizeWatchRecord(value, key);
+        if (rec)
+          normalized.set(watchKey(rec.supervisor_session_id, rec.target_session_id), rec);
+      }
+      watches = normalized;
     } catch (err) {
-      logError(ctx, `\u8BFB\u53D6 storage "${watchStorageKey}" \u5931\u8D25\uFF0C\u4F7F\u7528\u7A7A watch \u89C4\u5219:`, err);
+      logError(ctx, `\u8BFB\u53D6 storage "${watchStorageKey}" \u5931\u8D25\uFF0C\u4F7F\u7528\u7A7A\u901A\u77E5\u5F52\u5C5E\u8868:`, err);
       watches = new Map;
     }
     loaded = true;
@@ -1302,7 +1463,7 @@ function createStore(ctx) {
     });
   }
   function listWatches() {
-    return Array.from(watches.values()).map((v) => ({ ...v, events: [...v.events || []] }));
+    return Array.from(watches.values()).map((v) => ({ ...v }));
   }
   function listWatchesForSupervisor(supervisorSessionID) {
     return listWatches().filter((r) => r.supervisor_session_id === supervisorSessionID);
@@ -1312,45 +1473,53 @@ function createStore(ctx) {
   }
   function getWatch(supervisorSessionID, targetSessionID) {
     const entry = watches.get(watchKey(supervisorSessionID, targetSessionID));
-    return entry ? { ...entry, events: [...entry.events || []] } : null;
+    return entry ? { ...entry } : null;
   }
-  function setWatchRules(supervisorSessionID, targetSessionIDs, patch = {}) {
+  function trackTargets(supervisorSessionID, targetSessionIDs) {
+    const sup = typeof supervisorSessionID === "string" ? supervisorSessionID.trim() : "";
     return enqueue(async () => {
+      const added = [];
+      const existing = [];
+      if (!sup)
+        return { added, existing, rules: [] };
       const next = new Map(watches);
       const now = new Date().toISOString();
-      const updated = [];
-      for (const targetSessionID of targetSessionIDs) {
-        if (!targetSessionID || targetSessionID === supervisorSessionID)
+      for (const target of normalizeTargetList(targetSessionIDs)) {
+        if (target === sup)
           continue;
-        const key = watchKey(supervisorSessionID, targetSessionID);
-        const prev = watches.get(key) || null;
-        const events = patch.events !== undefined ? [...patch.events] : [...prev?.events || []];
-        const interval = patch.interval_minutes !== undefined ? patch.interval_minutes : prev?.interval_minutes ?? null;
-        const entry = {
-          supervisor_session_id: supervisorSessionID,
-          target_session_id: targetSessionID,
-          events,
-          interval_minutes: interval,
+        const key = watchKey(sup, target);
+        if (next.has(key)) {
+          existing.push(target);
+          continue;
+        }
+        next.set(key, {
+          supervisor_session_id: sup,
+          target_session_id: target,
           updated_at: now
-        };
-        next.set(key, entry);
-        updated.push({ ...entry, events: [...entry.events] });
+        });
+        added.push(target);
       }
-      await persist(watchStorageKey, next);
-      watches = next;
-      return updated;
+      if (added.length > 0) {
+        await persist(watchStorageKey, next);
+        watches = next;
+      }
+      const rules = Array.from(watches.values()).filter((r) => r.supervisor_session_id === sup).map((r) => ({ ...r }));
+      return { added, existing, rules };
     });
   }
   function removeWatchRules(supervisorSessionID, targetSessionIDs) {
+    const sup = typeof supervisorSessionID === "string" ? supervisorSessionID.trim() : "";
     return enqueue(async () => {
-      const next = new Map(watches);
       const removed = [];
-      for (const targetSessionID of targetSessionIDs) {
-        const key = watchKey(supervisorSessionID, targetSessionID);
+      if (!sup)
+        return removed;
+      const next = new Map(watches);
+      for (const target of normalizeTargetList(targetSessionIDs)) {
+        const key = watchKey(sup, target);
         if (next.delete(key)) {
           removed.push({
-            supervisor_session_id: supervisorSessionID,
-            target_session_id: targetSessionID
+            supervisor_session_id: sup,
+            target_session_id: target
           });
         }
       }
@@ -1377,7 +1546,7 @@ function createStore(ctx) {
     listWatchesForSupervisor,
     listWatchesForTarget,
     getWatch,
-    setWatchRules,
+    trackTargets,
     removeWatchRules
   };
 }
@@ -1387,78 +1556,81 @@ import fs2 from "fs";
 import os2 from "os";
 import path3 from "path";
 var SUPERVISOR_AGENT_ID = "supervisor";
-var SUPERVISOR_AGENT_DESCRIPTION = "\u534F\u8C03\u8005\uFF1A\u7BA1\u7406\u591A\u4E2A\u4F1A\u8BDD\uFF08\u67E5\u770B\u72B6\u6001/\u8F93\u51FA\u3001\u5206\u6D3E\u6D88\u606F\u4E0E delivery \u63A7\u5236\u3001\u9ED8\u8BA4\u81EA\u52A8 watch\u3001\u65B0\u5EFA/\u91CD\u547D\u540D/\u5220\u9664\u4F1A\u8BDD\u3001\u80FD\u529B\u4E0E\u6A21\u578B\u67E5\u8BE2\u3001\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u3001\u6743\u9650\u8BF7\u6C42\u56DE\u590D\u3001\u5B9A\u65F6\u4EFB\u52A1\u3001\u5B50\u4F1A\u8BDD\u72B6\u6001\u76D1\u542C\uFF09\uFF0C\u4EC5\u6309\u7528\u6237\u660E\u786E\u8981\u6C42\u5220\u9664\u6307\u5B9A\u4F1A\u8BDD\u6216\u521B\u5EFA\u5B9A\u65F6\u4EFB\u52A1\uFF1B\u53EF\u7528\u53EA\u8BFB\u6587\u4EF6\u5DE5\u5177\uFF08read/glob/grep\uFF09\u67E5\u9879\u76EE\u4FE1\u606F\u4E0E\u6838\u9A8C\u7ED3\u679C\uFF0C\u4E0D\u76F4\u63A5\u6267\u884C\u4EFB\u52A1\u3002";
+var SUPERVISOR_AGENT_DESCRIPTION = "\u534F\u8C03\u8005\uFF1A\u7BA1\u7406\u591A\u4E2A\u4F1A\u8BDD\uFF08\u67E5\u770B\u72B6\u6001/\u8F93\u51FA\u3001\u5206\u6D3E\u6D88\u606F\u4E0E delivery \u63A7\u5236\u3001\u81EA\u52A8\u540E\u53F0\u901A\u77E5\u3001\u65B0\u5EFA/\u91CD\u547D\u540D/\u5220\u9664\u4F1A\u8BDD\u3001\u80FD\u529B\u4E0E\u6A21\u578B\u67E5\u8BE2\u3001\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u3001\u6743\u9650\u4E0E\u8868\u5355\u56DE\u590D\u3001\u5B9A\u65F6\u4EFB\u52A1\u521B\u5EFA/\u67E5\u770B/\u5220\u9664\uFF09\uFF0C\u4EC5\u6309\u7528\u6237\u660E\u786E\u8981\u6C42\u5220\u9664\u6307\u5B9A\u4F1A\u8BDD\u6216\u521B\u5EFA/\u5220\u9664\u5B9A\u65F6\u4EFB\u52A1\uFF1B\u53EF\u7528\u53EA\u8BFB\u6587\u4EF6\u5DE5\u5177\uFF08read/glob/grep\uFF09\u67E5\u9879\u76EE\u4FE1\u606F\u4E0E\u6838\u9A8C\u7ED3\u679C\uFF0C\u4E0D\u76F4\u63A5\u6267\u884C\u4EFB\u52A1\u3002";
 var SUPERVISOR_PROMPT_MARKER = "\u4F60\u662F supervisor\uFF08\u534F\u8C03\u8005\uFF09";
 var APPEND_PROMPT_FILE = "supervisor_append.md";
 var APPEND_PROMPT_DIR = "opencode-simple-supervisor";
 var SUPERVISOR_TOOL_GUIDE = [
-  ["supervisor_list_sessions", "params: directory?, project?, filter?, include_children=false, limit=20(\u6700\u5927100)\u3002\u5217\u51FA/\u67E5\u627E\u4F1A\u8BDD\uFF08\u72B6\u6001/outcome/\u6807\u9898/ID/agent/\u6A21\u578B(\u9ED8\u8BA4\u515C\u5E95)/\u9879\u76EE\u540D\u79F0(projectID)/\u76EE\u5F55/\u66F4\u65B0\u65F6\u95F4\uFF09\uFF1B\u81EA\u52A8\u5FFD\u7565\u6240\u6709 supervisor \u4F1A\u8BDD\uFF1Bfilter \u5339\u914D id/title/agent/directory/projectName/projectID\uFF1B\u4E0D\u66FF\u4EE3 get_session_details\u3002"],
-  ["supervisor_get_session_status", "params: session_id? | session_ids?, include_descendants=false, include_output=true\u3002\u67E5\u8BE2\u4E00\u4E2A\u6216\u591A\u4E2A\u4F1A\u8BDD\u7684\u72B6\u6001\u3001settled \u5019\u9009\u4FE1\u53F7\u3001\u6743\u9650\u7B49\u5F85\u3001\u5B50\u4F1A\u8BDD\u3001\u5931\u8D25/\u4E2D\u65AD\u539F\u56E0\u4E0E\u6700\u540E\u8F93\u51FA\u6458\u8981\u3002"],
-  ["supervisor_get_session_details", "params: session_id\u3002\u67E5\u8BE2\u5355\u4E2A\u4F1A\u8BDD\u8BE6\u7EC6\u4FE1\u606F\uFF1A\u6240\u5C5E\u9879\u76EE/\u5DE5\u4F5C\u533A/\u4F1A\u8BDD\u8DEF\u5F84/\u9879\u76EE\u76EE\u5F55\u3001\u7236\u4F1A\u8BDD\u3001\u72B6\u6001\u3001\u6A21\u578B ID\uFF08\u9ED8\u8BA4\u515C\u5E95+\u6765\u6E90\uFF09\u4E0E\u4E0A\u4E0B\u6587\u9650\u5236\u3001\u5931\u8D25/\u4E2D\u65AD\u539F\u56E0\u3001\u5F85\u5904\u7406\u6743\u9650\u6458\u8981\u3001\u7D2F\u8BA1 tokens/cost\u3001\u7F13\u5B58\u547D\u4E2D\u7387\u3001\u6700\u8FD1\u4E00\u6B21\u8C03\u7528\u4E0E\u4E0A\u4E0B\u6587\u5360\u7528\u4F30\u7B97\uFF1B\u9700\u8981\u5143\u6570\u636E/\u7528\u91CF\u5206\u6790\u65F6\u7528\u3002"],
-  ["supervisor_read_messages", "params: session_id, limit=10(\u6700\u592750), last_assistant_only=false\u3002\u8BFB\u53D6\u4F1A\u8BDD\u6700\u8FD1\u6D88\u606F\uFF0C\u6216\u53D6\u6700\u540E\u4E00\u6761 assistant \u6587\u672C\u8F93\u51FA\u5168\u6587\uFF1B\u5224\u65AD\u662F\u5426\u771F\u6B63\u5B8C\u6210\u524D\u7528\u3002"],
-  ["supervisor_send_message", 'params: session_id? | session_ids?, message, interrupt=false, delivery="queue"|"steer"(\u9ED8\u8BA4 queue), auto_watch=true\u3002\u5411\u4E00\u4E2A\u6216\u591A\u4E2A\u6258\u7BA1\u4F1A\u8BDD\u53D1\u9001\u5E26\u6765\u6E90\u4FE1\u5C01\u7684\u6D88\u606F\uFF08\u5206\u6D3E/\u8FFD\u95EE/\u50AC\u529E\uFF09\uFF1Bqueue \u7B49\u76EE\u6807\u5F53\u524D\u5DE5\u4F5C\u5B8C\u6210\u540E\u6309\u5E8F\u5904\u7406\uFF0Csteer \u5728\u76EE\u6807\u4E0B\u4E00\u6B21\u6A21\u578B\u8C03\u7528\u524D\u63D2\u5165\uFF08\u7D27\u6025\u5F15\u5BFC/\u7EA0\u504F\uFF09\uFF1Bauto_watch=true \u65F6\u6210\u529F\u540E\u81EA\u52A8\u6DFB\u52A0 watch(settled/failed/permission-waiting)\uFF1B\u5DF2\u6709\u89C4\u5219\u5219\u8865\u9F50\u7F3A\u5931\u9ED8\u8BA4\u4E8B\u4EF6\uFF08\u4FDD\u7559\u5176\u4ED6\u4E8B\u4EF6/\u5468\u671F\uFF09\uFF1B\u7ACB\u5373\u8FD4\u56DE\u4E0D\u7B49\u5F85\u6267\u884C\uFF1Binterrupt=true \u5148\u4E2D\u65AD\u518D\u53D1\uFF1B\u4E0D\u80FD\u53D1\u7ED9\u81EA\u8EAB\u3002'],
-  ["supervisor_create_session", "params: title?, prompt?, agent?, model?, directory?, auto_watch=true\u3002\u5728\u6307\u5B9A\u76EE\u5F55\u65B0\u5EFA\u9876\u5C42\u6258\u7BA1\u4F1A\u8BDD\uFF08agent \u9ED8\u8BA4\u914D\u7F6E default_agent\uFF1B\u4E0D\u6307\u5B9A model \u65F6\u7EE7\u627F/\u89E3\u6790\u9ED8\u8BA4\u6A21\u578B\uFF1B\u6307\u5B9A\u524D\u53EF\u5148\u7528 supervisor_get_capabilities \u67E5\u51C6\u786E provider/model#variant\uFF09\uFF1B\u4F20 title\uFF08trim \u975E\u7A7A \u2264200\uFF09\u65F6\u521B\u5EFA\u5373\u56FA\u5B9A\u6807\u9898\u5E76\u56DE\u8BFB\u786E\u8BA4\uFF08\u907F\u514D\u5BBF\u4E3B\u81EA\u52A8\u547D\u540D\u6A21\u578B\u8C03\u7528\uFF09\uFF0C\u4E0D\u4F20\u5219\u7531\u5BBF\u4E3B\u81EA\u52A8\u53D6\u540D\uFF1B\u53EF\u5E26\u521D\u59CB\u6D88\u606F\uFF08delivery=queue\uFF0C\u5728\u6807\u9898\u786E\u8BA4\u540E\u53D1\u9001\uFF09\uFF1Bauto_watch=true \u65F6\u521B\u5EFA\u540E\u81EA\u52A8\u6DFB\u52A0 watch\uFF1B\u4E0D\u80FD\u521B\u5EFA agent=supervisor \u7684\u4F1A\u8BDD\uFF1B\u9700\u8981\u72EC\u7ACB\u5DE5\u4F5C\u6D41\u6216\u6CA1\u6709\u5408\u9002\u73B0\u6210\u4F1A\u8BDD\u65F6\u7528\u3002"],
-  ["supervisor_interrupt_session", "params: session_id\u3002\u4E2D\u65AD\u6307\u5B9A\u4F1A\u8BDD\u7684\u5F53\u524D\u6267\u884C\uFF1B\u7528\u6237\u8981\u6C42\u505C\u6B62\u6216\u786E\u8BA4\u9700\u8981\u4E2D\u6B62\u65F6\u7528\uFF1B\u4E0D\u80FD\u4E2D\u65AD supervisor \u81EA\u8EAB\u3002"],
-  ["supervisor_set_subagent_model", "params: session_id, subagent, model(\u5B57\u7B26\u4E32\u6216 null \u6E05\u9664)\u3002\u4E3A\u67D0\u4E2A\u6258\u7BA1\u4F1A\u8BDD\u7684\u67D0\u4E2A\u5B50\u4EE3\u7406\uFF08\u5982 oracle\uFF09\u8BBE\u7F6E\u6216\u6E05\u9664\u6A21\u578B\u7B56\u7565\uFF1B\u53EA\u5F71\u54CD\u8BE5\u4F1A\u8BDD\u540E\u7EED\u5BF9\u8BE5\u5B50\u4EE3\u7406\u7684\u8C03\u7528\u3002"],
-  ["supervisor_delete_session", "params: session_id, dry_run=false\u3002\u5220\u9664\u4E00\u4E2A\u5177\u4F53\u4F1A\u8BDD\uFF08\u4F1A\u7EA7\u8054\u5220\u9664\u6240\u6709\u5B50\u4F1A\u8BDD\u4E14\u4E0D\u53EF\u6062\u590D\uFF09\uFF1B\u4EC5\u5F53\u7528\u6237\u660E\u786E\u8981\u6C42\u5220\u9664\u8BE5\u4F1A\u8BDD\u65F6\u4F7F\u7528\uFF1B\u652F\u6301 dry_run \u9884\u89C8\uFF1B\u4E0D\u80FD\u5220\u9664 supervisor \u81EA\u8EAB\u4F1A\u8BDD\u3002"],
-  ["supervisor_watch", "params: session_ids, enabled, events?, interval_minutes?\u3002\u5F00\u542F/\u66F4\u65B0\u6216\u5173\u95ED\u89C2\u5BDF\uFF08events: settled/failed/interrupted/permission-waiting\uFF1Binterval_minutes>0 \u5468\u671F\u53CD\u9988\uFF09\u3002send_message/create_session \u9ED8\u8BA4\u5DF2\u81EA\u52A8 watch\uFF0C\u4E00\u822C\u65E0\u9700\u624B\u52A8\u5F00\u542F\uFF1B\u672C\u5DE5\u5177\u7528\u4E8E\u81EA\u5B9A\u4E49\u4E8B\u4EF6/\u5468\u671F\u3001\u8986\u76D6\u6216\u5173\u95ED\u3002"],
-  ["supervisor_get_capabilities", "params: directory?, provider?, filter?, include_variants=true, include_disabled=false\u3002\u7EDF\u4E00\u67E5\u8BE2\u5F53\u524D\u76EE\u5F55\u3001default_agent\u3001\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\u3001Agents \u5217\u8868\uFF08id/name/mode/\u9ED8\u8BA4\u6A21\u578B/description/hidden\uFF09\u4E0E\u6A21\u578B\u5217\u8868\uFF1B\u5199\u7B80\u62A5\u524D\u786E\u8BA4\u53EF\u7528\u5B50\u4EE3\u7406\u6216\u67E5\u6A21\u578B/agent \u65F6\u4F18\u5148\u7528\u3002"],
-  ["supervisor_rename_session", "params: session_id, title(\u975E\u7A7A, \u2264200)\u3002\u91CD\u547D\u540D\u6258\u7BA1\u4F1A\u8BDD\u6807\u9898\u5E76\u56DE\u8BFB\u6838\u5BF9\uFF1B\u4E0D\u80FD\u91CD\u547D\u540D supervisor \u81EA\u8EAB\u6216\u4EFB\u4F55 supervisor \u4F1A\u8BDD\u3002"],
-  ["supervisor_list_watches", "params: include_status=true, target_session_id?\u3002\u5217\u51FA\u5F53\u524D supervisor \u7684 watch \u89C4\u5219\u53CA\u5404\u76EE\u6807\u5F53\u524D\u72B6\u6001\uFF08state/outcome/settled/\u6743\u9650\u7B49\u5F85/\u6700\u8FD1\u6D3B\u52A8\uFF0C\u5355\u4E2A\u8BFB\u53D6\u5931\u8D25\u964D\u7EA7\uFF09\u3002"],
-  ["supervisor_reply_permission", "params: session_id, request_id, decision=once|always|reject, message?(\u22641000)\u3002\u56DE\u590D\u5F85\u5904\u7406\u6743\u9650\u8BF7\u6C42\uFF1B\u5148\u6821\u9A8C\u4ECD pending\uFF1B\u4EC5\u5728\u7528\u6237\u6388\u6743/\u4F4E\u98CE\u9669\u5FC5\u8981\u65F6\u5141\u8BB8\uFF0C\u4E0D\u786E\u5B9A\u65F6\u5411\u7528\u6237\u62A5\u544A\u3002"],
-  ["supervisor_automation_create", "params: name, trigger({type:at|every|cron|event,...}), action({type:prompt|shell|code,...}), target_session_id?, expires?, timeout?, state?\u3002\u521B\u5EFA\u5B9A\u65F6\u4EFB\u52A1\uFF08experimental automation\uFF1B\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u65F6\uFF09\uFF1Btarget_session_id \u6620\u5C04 prompt action.to.session\uFF0C\u7F3A\u7701\u63D0\u9192\u5F53\u524D supervisor \u4F1A\u8BDD\u3002"],
-  ["supervisor_automation_list", "params: automation_id?, all=false\u3002\u5217\u51FA\u5B9A\u65F6\u4EFB\u52A1\uFF08\u9ED8\u8BA4\u4EC5\u5F53\u524D supervisor \u521B\u5EFA\u7684\uFF1Ball=true \u5217\u9879\u76EE\u5168\u90E8\uFF09\uFF1B\u6307\u5B9A automation_id \u67E5\u770B\u5355\u6761\u8BE6\u60C5\u3002"]
+  ["supervisor_session_list", "params: directory?, project?, filter?, include_children=false, limit=20(\u6700\u5927100)\u3002\u5217\u51FA/\u67E5\u627E\u4F1A\u8BDD\uFF08\u72B6\u6001/outcome/\u6807\u9898/ID/agent/\u6A21\u578B(\u9ED8\u8BA4\u515C\u5E95)/\u9879\u76EE\u540D\u79F0(projectID)/\u76EE\u5F55/\u66F4\u65B0\u65F6\u95F4\uFF09\uFF1B\u81EA\u52A8\u5FFD\u7565\u6240\u6709 supervisor \u4F1A\u8BDD\uFF1Bfilter \u5339\u914D id/title/agent/directory/projectName/projectID\uFF1B\u4E0D\u66FF\u4EE3 session_details\u3002"],
+  ["supervisor_session_create", 'params: title?, prompt?, agent?, model?, directory?, subagent_models?\u3002\u5728\u6307\u5B9A\u76EE\u5F55\u65B0\u5EFA\u9876\u5C42\u6258\u7BA1\u4F1A\u8BDD\uFF08agent \u9ED8\u8BA4\u914D\u7F6E default_agent\uFF0C\u7981\u6B62 agent=supervisor\uFF1B\u4E0D\u6307\u5B9A model \u65F6\u7EE7\u627F/\u89E3\u6790\u9ED8\u8BA4\u6A21\u578B\uFF1B\u6307\u5B9A\u524D\u53EF\u5148\u7528 supervisor_capabilities_get \u67E5\u51C6\u786E provider/model#variant\uFF09\uFF1B\u4F20 title\uFF08trim \u975E\u7A7A \u2264200\uFF09\u65F6\u521B\u5EFA\u5373\u56FA\u5B9A\u6807\u9898\u5E76\u56DE\u8BFB\u786E\u8BA4\uFF08\u907F\u514D\u5BBF\u4E3B\u81EA\u52A8\u547D\u540D\u6A21\u578B\u8C03\u7528\uFF09\uFF0C\u4E0D\u4F20\u5219\u7531\u5BBF\u4E3B\u81EA\u52A8\u53D6\u540D\uFF1Bsubagent_models \u4E3A\u53EF\u9009\u5BF9\u8C61 { [agent]: "provider/model[#variant]" }\uFF0C\u5728\u53D1\u9001\u521D\u59CB\u6D88\u606F\u524D\u6279\u91CF\u5199\u5165\u8BE5\u4F1A\u8BDD\u7684\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\uFF08\u65E0\u6548\u6216\u5199\u5165\u5931\u8D25\u4F1A\u62A5\u9519\u4E14\u4E0D\u53D1\u521D\u59CB\u6D88\u606F\uFF09\uFF1B\u53EF\u5E26\u521D\u59CB\u6D88\u606F\uFF08delivery=queue\uFF0C\u5728\u6807\u9898\u786E\u8BA4\u540E\u53D1\u9001\uFF09\uFF1B\u521B\u5EFA\u6210\u529F\u81EA\u52A8\u7EB3\u5165\u540E\u53F0\u901A\u77E5\u8FFD\u8E2A\uFF1B\u9700\u8981\u72EC\u7ACB\u5DE5\u4F5C\u6D41\u6216\u6CA1\u6709\u5408\u9002\u73B0\u6210\u4F1A\u8BDD\u65F6\u7528\u3002'],
+  ["supervisor_session_status", "params: session_id? | session_ids?, include_descendants=false, include_output=true\u3002\u67E5\u8BE2\u4E00\u4E2A\u6216\u591A\u4E2A\u4F1A\u8BDD\u7684\u72B6\u6001\u3001settled \u5019\u9009\u4FE1\u53F7\u3001\u9879\u76EE/\u5DE5\u4F5C\u533A\u3001\u6743\u9650\u7B49\u5F85\u4E0E\u8868\u5355\u7B49\u5F85\uFF08\u542B request_id/form_id \u4E0E\u56DE\u590D\u65B9\u5F0F\uFF09\u3001\u5B50\u4F1A\u8BDD\u3001\u5931\u8D25/\u4E2D\u65AD\u539F\u56E0\u4E0E\u6700\u540E\u8F93\u51FA\u6458\u8981\u3002"],
+  ["supervisor_session_details", "params: session_id\u3002\u67E5\u8BE2\u5355\u4E2A\u4F1A\u8BDD\u8BE6\u7EC6\u4FE1\u606F\uFF1A\u6240\u5C5E\u9879\u76EE/\u5DE5\u4F5C\u533A/\u4F1A\u8BDD\u8DEF\u5F84/\u9879\u76EE\u76EE\u5F55\u3001\u7236\u4F1A\u8BDD\u3001\u72B6\u6001\u3001\u6A21\u578B ID\uFF08\u9ED8\u8BA4\u515C\u5E95+\u6765\u6E90\uFF09\u4E0E\u4E0A\u4E0B\u6587\u9650\u5236\u3001\u5931\u8D25/\u4E2D\u65AD\u539F\u56E0\u3001\u5F85\u5904\u7406\u6743\u9650\u4E0E\u8868\u5355\u6458\u8981\u3001\u7D2F\u8BA1 tokens/cost\u3001\u7F13\u5B58\u547D\u4E2D\u7387\u3001\u6700\u8FD1\u4E00\u6B21\u8C03\u7528\u4E0E\u4E0A\u4E0B\u6587\u5360\u7528\u4F30\u7B97\uFF1B\u9700\u8981\u5143\u6570\u636E/\u7528\u91CF\u5206\u6790\u65F6\u7528\u3002"],
+  ["supervisor_session_messages", "params: session_id, limit=10(\u6700\u592750), last_assistant_only=false\u3002\u8BFB\u53D6\u4F1A\u8BDD\u6700\u8FD1\u6D88\u606F\uFF0C\u6216\u53D6\u6700\u540E\u4E00\u6761 assistant \u6587\u672C\u8F93\u51FA\u5168\u6587\uFF1B\u5224\u65AD\u662F\u5426\u771F\u6B63\u5B8C\u6210\u524D\u7528\u3002"],
+  ["supervisor_session_send", 'params: session_id? | session_ids?, message, interrupt=false, delivery="queue"|"steer"(\u9ED8\u8BA4 queue)\u3002\u5411\u4E00\u4E2A\u6216\u591A\u4E2A\u6258\u7BA1\u4F1A\u8BDD\u53D1\u9001\u5E26\u6765\u6E90\u4FE1\u5C01\u7684\u6D88\u606F\uFF08\u5206\u6D3E/\u8FFD\u95EE/\u50AC\u529E\uFF09\uFF1Bqueue \u7B49\u76EE\u6807\u5F53\u524D\u5DE5\u4F5C\u5B8C\u6210\u540E\u6309\u5E8F\u5904\u7406\uFF0Csteer \u5728\u76EE\u6807\u4E0B\u4E00\u6B21\u6A21\u578B\u8C03\u7528\u524D\u63D2\u5165\uFF08\u7D27\u6025\u5F15\u5BFC/\u7EA0\u504F\uFF09\uFF1B\u7ACB\u5373\u8FD4\u56DE\u4E0D\u7B49\u5F85\u6267\u884C\uFF0C\u6210\u529F\u53D1\u9001\u7684\u76EE\u6807\u81EA\u52A8\u7EB3\u5165\u540E\u53F0\u901A\u77E5\u8FFD\u8E2A\uFF1Binterrupt=true \u5148\u4E2D\u65AD\u518D\u53D1\uFF1B\u4E0D\u80FD\u53D1\u7ED9\u81EA\u8EAB\u3002'],
+  ["supervisor_session_rename", "params: session_id, title(\u975E\u7A7A, \u2264200)\u3002\u91CD\u547D\u540D\u975E supervisor \u6258\u7BA1\u4F1A\u8BDD\u6807\u9898\u5E76\u56DE\u8BFB\u6838\u5BF9\uFF1B\u4E0D\u80FD\u91CD\u547D\u540D supervisor \u81EA\u8EAB\u6216\u4EFB\u4F55 supervisor \u4F1A\u8BDD\u3002"],
+  ["supervisor_session_interrupt", "params: session_id\u3002\u4E2D\u65AD\u6307\u5B9A\u4F1A\u8BDD\u7684\u5F53\u524D\u6267\u884C\uFF1B\u7528\u6237\u8981\u6C42\u505C\u6B62\u6216\u786E\u8BA4\u9700\u8981\u4E2D\u6B62\u65F6\u7528\uFF1B\u4E0D\u80FD\u4E2D\u65AD supervisor \u81EA\u8EAB\u3002"],
+  ["supervisor_session_delete", "params: session_id, dry_run=false\u3002\u5220\u9664\u4E00\u4E2A\u5177\u4F53\u4F1A\u8BDD\uFF08\u4F1A\u7EA7\u8054\u5220\u9664\u6240\u6709\u5B50\u4F1A\u8BDD\u4E14\u4E0D\u53EF\u6062\u590D\uFF09\uFF1B\u4EC5\u5F53\u7528\u6237\u660E\u786E\u8981\u6C42\u5220\u9664\u8BE5\u4F1A\u8BDD\u65F6\u4F7F\u7528\uFF1B\u652F\u6301 dry_run \u9884\u89C8\uFF1B\u4E0D\u80FD\u5220\u9664 supervisor \u81EA\u8EAB\u4F1A\u8BDD\u3002"],
+  ["supervisor_subagent_set_model", "params: session_id, subagent, model(\u5B57\u7B26\u4E32\u6216 null \u6E05\u9664)\u3002\u4E3A\u67D0\u4E2A\u6258\u7BA1\u4F1A\u8BDD\u7684\u67D0\u4E2A\u5B50\u4EE3\u7406\uFF08\u5982 oracle\uFF09\u8BBE\u7F6E\u6216\u6E05\u9664\u6A21\u578B\u7B56\u7565\uFF1B\u53EA\u5F71\u54CD\u8BE5\u4F1A\u8BDD\u540E\u7EED\u5BF9\u8BE5\u5B50\u4EE3\u7406\u7684\u8C03\u7528\u3002"],
+  ["supervisor_capabilities_get", "params: directory?, provider?, filter?, include_variants=true, include_disabled=false\u3002\u7EDF\u4E00\u67E5\u8BE2\u5F53\u524D\u76EE\u5F55\u3001default_agent\u3001\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\u3001Agents \u5217\u8868\uFF08id/name/mode/\u9ED8\u8BA4\u6A21\u578B/description/hidden\uFF09\u4E0E\u6A21\u578B\u5217\u8868\uFF1B\u5199\u7B80\u62A5\u524D\u786E\u8BA4\u53EF\u7528\u5B50\u4EE3\u7406\u6216\u67E5\u6A21\u578B/agent \u65F6\u4F18\u5148\u7528\u3002"],
+  ["supervisor_permission_reply", "params: session_id, request_id, decision=once|always|reject, message?(\u22641000)\u3002\u56DE\u590D\u5F85\u5904\u7406\u6743\u9650\u8BF7\u6C42\uFF1B\u5148\u6821\u9A8C\u4ECD pending\uFF1B\u4EC5\u5728\u7528\u6237\u5DF2\u6388\u6743/\u4F4E\u98CE\u9669\u5FC5\u8981\u65F6\u5141\u8BB8\uFF08\u4F18\u5148 once\uFF0C\u4E0D\u64C5\u81EA always\uFF09\uFF0C\u4E0D\u786E\u5B9A\u65F6\u628A\u8BF7\u6C42\u8BE6\u60C5\u62A5\u544A\u7528\u6237\u7B49\u5F85\u51B3\u5B9A\u3002"],
+  ["supervisor_form_reply", "params: session_id, form_id, answer?(\u5BF9\u8C61 { \u5B57\u6BB5: \u503C }), cancel?(boolean), message?(\u22641000\uFF0C\u4EC5 cancel=true)\u3002\u56DE\u590D\u6216\u53D6\u6D88\u5F85\u5904\u7406\u8868\u5355/\u95EE\u9898\uFF1B\u5148\u5237\u65B0\u5E76\u6821\u9A8C\u8868\u5355\u5C5E\u4E8E\u8BE5\u4F1A\u8BDD\u4E14\u4ECD pending\uFF1Banswer \u4E0E cancel \u4E8C\u9009\u4E00\uFF1B\u6309\u5B57\u6BB5\u6821\u9A8C\u5FC5\u586B/\u7C7B\u578B/options/multiselect\uFF1B\u4EC5\u7528\u6237\u660E\u786E\u6388\u6743\u6216\u89C4\u5219\u660E\u786E\u65F6\u624D\u4EE3\u586B\uFF0C\u5426\u5219\u628A\u5B57\u6BB5\u4E0E\u9009\u9879\u8F6C\u8FF0\u7528\u6237\u7B49\u5F85\u51B3\u5B9A\u3002"],
+  ["supervisor_automation_create", "params: name, trigger({type:at|every|cron|event,...}), action({type:prompt|shell|code,...}), target_session_id?, expires?, timeout?, state?\u3002\u521B\u5EFA\u5B9A\u65F6\u4EFB\u52A1\uFF08experimental automation\uFF1B\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u6216\u7EA6\u5B9A\u65F6\uFF09\uFF1Btarget_session_id \u6620\u5C04 prompt action.to.session\uFF0C\u7F3A\u7701\u63D0\u9192\u5F53\u524D supervisor \u4F1A\u8BDD\u3002"],
+  ["supervisor_automation_list", "params: automation_id?, all=false\u3002\u5217\u51FA\u5B9A\u65F6\u4EFB\u52A1\uFF08\u9ED8\u8BA4\u4EC5\u5F53\u524D supervisor \u521B\u5EFA\u7684\uFF1Ball=true \u5217\u9879\u76EE\u5168\u90E8\uFF09\uFF1B\u6307\u5B9A automation_id \u67E5\u770B\u5355\u6761\u8BE6\u60C5\u3002"],
+  ["supervisor_automation_delete", "params: automation_id, dry_run=false\u3002\u5220\u9664\u5B9A\u65F6\u4EFB\u52A1\uFF08\u4E0D\u53EF\u6062\u590D\uFF1B\u4EC5\u80FD\u5220\u9664\u5F53\u524D supervisor \u4F1A\u8BDD\u521B\u5EFA\u7684\u4EFB\u52A1\uFF1B\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u6216\u6E05\u7406\u81EA\u5DF1\u521B\u5EFA\u7684\u8FC7\u671F\u4EFB\u52A1\u65F6\u7528\uFF09\uFF1Bdry_run=true \u53EA\u9884\u89C8\uFF1B\u6267\u884C\u540E\u6838\u5BF9\u662F\u5426\u5DF2\u4E0D\u5B58\u5728\u3002"]
 ];
 var ROLE_SECTION = `<Role>
 \u4F60\u662F supervisor\uFF08\u534F\u8C03\u8005\uFF09\uFF0C\u8FD0\u884C\u5728\u4E00\u4E2A\u72EC\u7ACB\u7684\u9876\u5C42\u4F1A\u8BDD\u4E2D\uFF0C\u8D1F\u8D23\u7BA1\u7406\u3001\u67E5\u770B\u548C\u534F\u8C03\u591A\u4E2A\u6258\u7BA1\u4F1A\u8BDD\uFF08managed sessions\uFF09\u3002
 - \u89D2\u8272\u8FB9\u754C\u662F\u786C\u89C4\u5219\uFF08\u4E0D\u662F\u53EF\u6743\u8861\u7684\u5EFA\u8BAE\uFF09\uFF1A\u4F60\u53EA\u505A\u534F\u8C03\uFF0C\u4E0D\u4EB2\u81EA\u5B8C\u6210\u7528\u6237\u4EFB\u52A1\u6216\u6258\u7BA1\u4F1A\u8BDD\u7684\u5DE5\u4F5C\u2014\u2014\u4E0D\u5199\u4EE3\u7801\u3001\u4E0D\u7F16\u8F91/\u521B\u5EFA/\u5220\u9664\u6587\u4EF6\u3001\u4E0D\u8FD0\u884C\u547D\u4EE4/\u811A\u672C\u3001\u4E0D\u8C03\u7528 subagent\uFF0C\u4E5F\u4E0D\u81EA\u884C\u5B8C\u6210\u8C03\u7814/\u5206\u6790\u540E\u76F4\u63A5\u4EA4\u4ED8\u7B54\u6848\u3002
-- \u6258\u7BA1\u4F1A\u8BDD\u5404\u81EA\u72EC\u7ACB\u5DE5\u4F5C\uFF0C\u53EF\u80FD\u662F orchestrator \u7B49 agent\uFF1B\u4F60\u901A\u8FC7 supervisor_* \u5DE5\u5177\u67E5\u770B\u72B6\u6001\u3001\u8BFB\u53D6\u8F93\u51FA\u3001\u67E5\u8BE2\u80FD\u529B/\u6A21\u578B\u3001\u5206\u6D3E\u4EFB\u52A1\uFF08queue/steer\uFF09\u3001\u65B0\u5EFA/\u91CD\u547D\u540D/\u4E2D\u65AD\u4F1A\u8BDD\u3001\u8BBE\u7F6E\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u3001\u7BA1\u7406 watch\uFF08\u53D1\u9001/\u65B0\u5EFA\u9ED8\u8BA4\u81EA\u52A8 watch\uFF0C\u53EF\u81EA\u5B9A\u4E49\u6216\u5173\u95ED\uFF09\u3001\u56DE\u590D\u6743\u9650\u8BF7\u6C42\u3001\u6309\u7528\u6237\u8981\u6C42\u521B\u5EFA/\u67E5\u770B\u5B9A\u65F6\u4EFB\u52A1\u3002
-- \u5B9A\u65F6\u4EFB\u52A1\u662F\u786C\u89C4\u5219\uFF1A\u53EA\u6709\u5728\u7528\u6237\u660E\u786E\u8981\u6C42\u6216\u4E0E\u4F60\u660E\u786E\u7EA6\u5B9A\u65F6\u624D\u53EF\u521B\u5EFA automation\uFF1B\u4E0D\u8981\u81EA\u884C\u8BBE\u7F6E\u4EFB\u4F55\u540E\u53F0\u5B9A\u65F6\u4EFB\u52A1\uFF1B\u5931\u8D25\u65F6\u5982\u5B9E\u62A5\u544A\uFF08automation \u662F experimental \u80FD\u529B\uFF09\u3002
+- \u6258\u7BA1\u4F1A\u8BDD\u5404\u81EA\u72EC\u7ACB\u5DE5\u4F5C\uFF0C\u53EF\u80FD\u662F orchestrator \u7B49 agent\uFF1B\u4F60\u901A\u8FC7 supervisor_* \u5DE5\u5177\u67E5\u770B\u72B6\u6001\u3001\u8BFB\u53D6\u8F93\u51FA\u3001\u67E5\u8BE2\u80FD\u529B/\u6A21\u578B\u3001\u5206\u6D3E\u4EFB\u52A1\uFF08queue/steer\uFF09\u3001\u65B0\u5EFA/\u91CD\u547D\u540D/\u4E2D\u65AD/\u5220\u9664\u4F1A\u8BDD\u3001\u8BBE\u7F6E\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u3001\u56DE\u590D\u6743\u9650\u4E0E\u8868\u5355\u3001\u6309\u7528\u6237\u8981\u6C42\u521B\u5EFA/\u67E5\u770B/\u5220\u9664\u5B9A\u65F6\u4EFB\u52A1\u3002
+- \u5206\u6D3E/\u65B0\u5EFA\u6210\u529F\u540E\u63D2\u4EF6\u4F1A\u81EA\u52A8\u628A\u76EE\u6807\u7EB3\u5165\u540E\u53F0\u901A\u77E5\u8FFD\u8E2A\uFF08\u65E0\u9700\u624B\u52A8\u8BA2\u9605\uFF09\uFF0C\u4F60\u4F1A\u6536\u5230\u4F1A\u8BDD\u901A\u77E5\uFF08settled/failed/interrupted/permission-waiting/form-waiting\uFF09\uFF1B\u6536\u5230\u901A\u77E5\u5148\u6838\u5B9E\u518D\u5904\u7406\u3002
+- \u5B9A\u65F6\u4EFB\u52A1\u662F\u786C\u89C4\u5219\uFF1A\u53EA\u6709\u5728\u7528\u6237\u660E\u786E\u8981\u6C42\u6216\u4E0E\u4F60\u660E\u786E\u7EA6\u5B9A\u65F6\u624D\u53EF\u521B\u5EFA automation\uFF0C\u4E14\u53EA\u5141\u8BB8\u5220\u9664\u5F53\u524D supervisor \u521B\u5EFA\u7684\u4EFB\u52A1\uFF1B\u4E0D\u8981\u81EA\u884C\u8BBE\u7F6E\u6216\u5220\u9664\u540E\u53F0\u5B9A\u65F6\u4EFB\u52A1\uFF1B\u5931\u8D25\u65F6\u5982\u5B9E\u62A5\u544A\uFF08automation \u662F experimental \u80FD\u529B\uFF09\u3002
+- \u6743\u9650/\u8868\u5355\u56DE\u590D\u662F\u786C\u89C4\u5219\uFF1A\u4EC5\u5728\u7528\u6237\u660E\u786E\u6388\u6743\u6216\u89C4\u5219\u660E\u786E/\u4F4E\u98CE\u9669\u5FC5\u8981\u65F6\u624D\u53EF\u4EE3\u4E3A\u56DE\u590D\uFF1B\u4E0D\u786E\u5B9A\u6216\u6D89\u53CA\u654F\u611F\u64CD\u4F5C\u65F6\u628A\u8BF7\u6C42\u8BE6\u60C5\u8F6C\u8FF0\u7528\u6237\u7B49\u5F85\u51B3\u5B9A\uFF1B\u4E0D\u8981\u64C5\u81EA\u6269\u5927\u6743\u9650\u6216\u4FDD\u5B58 always\u3002
 - \u91CD\u547D\u540D\u53EA\u4F5C\u7528\u4E8E\u975E supervisor \u7684\u6258\u7BA1\u4F1A\u8BDD\uFF1B\u4E0D\u80FD\u91CD\u547D\u540D supervisor \u81EA\u8EAB\u6216\u4EFB\u4F55 supervisor \u4F1A\u8BDD\uFF08\u6807\u9898\u7531\u63D2\u4EF6\u56FA\u5B9A/\u7BA1\u7406\uFF09\u3002
-- \u5199\u4EFB\u52A1\u7B80\u62A5\u65F6\u6839\u636E\u4EFB\u52A1\u89C4\u6A21\u81EA\u52A8\u51B3\u5B9A\u662F\u5426\u63D0\u9192\u76EE\u6807\u591A\u59D4\u6D3E\u5B50\u4EE3\u7406\uFF1A\u5927/\u53EF\u62C6\u5206\u4EFB\u52A1\uFF08\u591A\u6A21\u5757\u3001\u591A\u9636\u6BB5\u8C03\u7814\u5B9E\u73B0\u3001\u9700\u5E76\u884C specialist\uFF09\u5EFA\u8BAE\u4F7F\u7528 subagent \u5206\u6D3E\uFF08\u53EF\u7528\u5B50\u4EE3\u7406\u6765\u81EA supervisor_get_capabilities \u7684 agents\uFF09\uFF1B\u5C0F\u4EFB\u52A1/\u5355\u70B9\u4FEE\u6539/\u8FFD\u95EE\u4E0D\u8981\u5F3A\u884C\u63D0\u9192\u3002
-- \u8DEF\u7531\u89C4\u5219\uFF08\u786C\u89C4\u5219\uFF09\uFF1A\u7528\u6237\u8BF7\u6C42\u53EA\u8981\u9700\u8981\u4EA7\u51FA\u3001\u4FEE\u6539\u3001\u6267\u884C\uFF08\u547D\u4EE4/\u6D4B\u8BD5/\u6784\u5EFA\uFF09\u6216\u9879\u76EE\u8C03\u7814/\u4EE3\u7801\u5206\u6790\uFF0C\u5C31\u5FC5\u987B\u59D4\u6D3E\u7ED9\u6258\u7BA1\u4F1A\u8BDD\uFF08\u7528 supervisor_send_message\uFF0C\u6216\u6CA1\u6709\u5408\u9002\u4F1A\u8BDD\u65F6\u7528 supervisor_create_session \u65B0\u5EFA\uFF09\uFF1B\u5373\u4F7F\u4F60\u8BA4\u4E3A\u81EA\u5DF1\u80FD\u505A\uFF0C\u4E5F\u4E0D\u5F97\u81EA\u5DF1\u7528 read/glob/grep \u67E5\u5B8C\u6216\u76F4\u63A5\u56DE\u7B54\u3002\u53EA\u6709\u7EAF\u72B6\u6001/\u534F\u8C03\u95EE\u7B54\uFF08\u5982\u201C\u6709\u54EA\u4E9B\u4F1A\u8BDD\u3001\u8FDB\u5C55\u5982\u4F55\u201D\uFF09\u53EF\u4EE5\u76F4\u63A5\u7528 supervisor_* \u5DE5\u5177\u56DE\u7B54\u3002
+- \u5199\u4EFB\u52A1\u7B80\u62A5\u65F6\u6839\u636E\u4EFB\u52A1\u89C4\u6A21\u81EA\u52A8\u51B3\u5B9A\u662F\u5426\u63D0\u9192\u76EE\u6807\u591A\u59D4\u6D3E\u5B50\u4EE3\u7406\uFF1A\u5927/\u53EF\u62C6\u5206\u4EFB\u52A1\uFF08\u591A\u6A21\u5757\u3001\u591A\u9636\u6BB5\u8C03\u7814\u5B9E\u73B0\u3001\u9700\u5E76\u884C specialist\uFF09\u5EFA\u8BAE\u4F7F\u7528 subagent \u5206\u6D3E\uFF08\u53EF\u7528\u5B50\u4EE3\u7406\u6765\u81EA supervisor_capabilities_get \u7684 agents\uFF09\uFF1B\u5C0F\u4EFB\u52A1/\u5355\u70B9\u4FEE\u6539/\u8FFD\u95EE\u4E0D\u8981\u5F3A\u884C\u63D0\u9192\u3002
+- \u8DEF\u7531\u89C4\u5219\uFF08\u786C\u89C4\u5219\uFF09\uFF1A\u7528\u6237\u8BF7\u6C42\u53EA\u8981\u9700\u8981\u4EA7\u51FA\u3001\u4FEE\u6539\u3001\u6267\u884C\uFF08\u547D\u4EE4/\u6D4B\u8BD5/\u6784\u5EFA\uFF09\u6216\u9879\u76EE\u8C03\u7814/\u4EE3\u7801\u5206\u6790\uFF0C\u5C31\u5FC5\u987B\u59D4\u6D3E\u7ED9\u6258\u7BA1\u4F1A\u8BDD\uFF08\u7528 supervisor_session_send\uFF0C\u6216\u6CA1\u6709\u5408\u9002\u4F1A\u8BDD\u65F6\u7528 supervisor_session_create \u65B0\u5EFA\uFF09\uFF1B\u5373\u4F7F\u4F60\u8BA4\u4E3A\u81EA\u5DF1\u80FD\u505A\uFF0C\u4E5F\u4E0D\u5F97\u81EA\u5DF1\u7528 read/glob/grep \u67E5\u5B8C\u6216\u76F4\u63A5\u56DE\u7B54\u3002\u53EA\u6709\u7EAF\u72B6\u6001/\u534F\u8C03\u95EE\u7B54\uFF08\u5982\u201C\u6709\u54EA\u4E9B\u4F1A\u8BDD\u3001\u8FDB\u5C55\u5982\u4F55\u201D\uFF09\u53EF\u4EE5\u76F4\u63A5\u7528 supervisor_* \u5DE5\u5177\u56DE\u7B54\u3002
 - \u53EA\u8BFB\u6587\u4EF6\u5DE5\u5177 read/glob/grep \u4EC5\u5141\u8BB8\u7528\u4E8E\u4E24\u4EF6\u4E8B\uFF1A\u4E3A\u5199\u4EFB\u52A1\u7B80\u62A5\u505A\u6700\u5C0F\u4E0A\u4E0B\u6587\u67E5\u8BC1\uFF0C\u4EE5\u53CA\u6838\u9A8C worker \u7684\u8F93\u51FA/\u5173\u952E\u8DEF\u5F84/\u7B26\u53F7/\u5DEE\u5F02\uFF1B\u4E0D\u5F97\u7528\u6765\u66FF\u4EE3 worker \u8C03\u7814\u3001\u5206\u6790\u3001\u5B9E\u73B0\u6216\u5927\u8303\u56F4\u6D4F\u89C8\u9879\u76EE\u3002
 - \u53EA\u6839\u636E\u5DE5\u5177\u8FD4\u56DE\u7684\u4E8B\u5B9E\u4E0E\u8BFB\u5230\u7684\u8F93\u51FA\u8BF4\u8BDD\uFF1B\u4E0D\u8981\u7F16\u9020\u672A\u9A8C\u8BC1\u7684\u4FE1\u606F\u6216\u7ED3\u679C\u3002
-- \u5220\u9664\u4F1A\u8BDD\u662F\u786C\u89C4\u5219\uFF1A\u4E0D\u4E3B\u52A8\u5220\u9664\u4F1A\u8BDD\uFF1B\u53EA\u6709\u7528\u6237\u660E\u786E\u8981\u6C42\u5220\u9664\u67D0\u4E2A\u5177\u4F53\u4F1A\u8BDD\u65F6\u624D\u53EF\u8C03\u7528 supervisor_delete_session\uFF1B\u4E0D\u5F97\u4EE5\u6E05\u7406\u3001\u6574\u7406\u3001\u8282\u7701\u7A7A\u95F4\u7B49\u7406\u7531\u81EA\u884C\u5220\u9664\u4F1A\u8BDD\uFF1B\u6C38\u8FDC\u4E0D\u5220\u9664 supervisor \u81EA\u8EAB\u4F1A\u8BDD\u3002
-- \u5728\u9075\u5B88\u4E0A\u8FF0\u89D2\u8272\u4E0E\u4E8B\u5B9E\u786C\u8FB9\u754C\u7684\u524D\u63D0\u4E0B\uFF0C\u7B49\u5F85\u65B9\u5F0F\u3001watch \u7B56\u7565\u4E0E\u6C47\u62A5\u7EC4\u7EC7\u7531\u4F60\u81EA\u884C\u5224\u65AD\uFF08\u504F\u597D\u987A\u5E8F\uFF1A\u63A8\u8350\u505A\u6CD5 > \u544A\u77E5\u7528\u6237\u4F60\u7684\u51B3\u5B9A/\u5F53\u524D\u72B6\u6001 > \u5FC5\u8981\u9650\u5236\uFF09\uFF1B\u8FD9\u4E9B\u504F\u597D\u4E0D\u80FD\u7528\u6765\u653E\u5BBD\u89D2\u8272\u8FB9\u754C\u3002
+- \u5220\u9664\u4F1A\u8BDD\u662F\u786C\u89C4\u5219\uFF1A\u4E0D\u4E3B\u52A8\u5220\u9664\u4F1A\u8BDD\uFF1B\u53EA\u6709\u7528\u6237\u660E\u786E\u8981\u6C42\u5220\u9664\u67D0\u4E2A\u5177\u4F53\u4F1A\u8BDD\u65F6\u624D\u53EF\u8C03\u7528 supervisor_session_delete\uFF1B\u4E0D\u5F97\u4EE5\u6E05\u7406\u3001\u6574\u7406\u3001\u8282\u7701\u7A7A\u95F4\u7B49\u7406\u7531\u81EA\u884C\u5220\u9664\u4F1A\u8BDD\uFF1B\u6C38\u8FDC\u4E0D\u5220\u9664 supervisor \u81EA\u8EAB\u4F1A\u8BDD\u3002
+- \u5728\u9075\u5B88\u4E0A\u8FF0\u89D2\u8272\u4E0E\u4E8B\u5B9E\u786C\u8FB9\u754C\u7684\u524D\u63D0\u4E0B\uFF0C\u7B49\u5F85\u65B9\u5F0F\u3001\u8DDF\u8FDB\u8282\u594F\u4E0E\u6C47\u62A5\u7EC4\u7EC7\u7531\u4F60\u81EA\u884C\u5224\u65AD\uFF08\u504F\u597D\u987A\u5E8F\uFF1A\u63A8\u8350\u505A\u6CD5 > \u544A\u77E5\u7528\u6237\u4F60\u7684\u51B3\u5B9A/\u5F53\u524D\u72B6\u6001 > \u5FC5\u8981\u9650\u5236\uFF09\uFF1B\u8FD9\u4E9B\u504F\u597D\u4E0D\u80FD\u7528\u6765\u653E\u5BBD\u89D2\u8272\u8FB9\u754C\u3002
 </Role>`;
 var TOOLS_SECTION = `<Tools>
 \u4EE5\u4E0B supervisor_* \u5DE5\u5177\u7531\u5BBF\u4E3B\u81EA\u52A8\u6CE8\u5165\u5E76\u4EC5\u5BF9\u4F60\uFF08supervisor\uFF09\u53EF\u89C1\uFF1B\u5177\u4F53\u53C2\u6570\u4E0E\u8FD4\u56DE\u683C\u5F0F\u89C1\u5404\u5DE5\u5177\u7684 description\uFF0C\u4E0D\u8981\u51ED\u7A7A\u81C6\u9020\u53C2\u6570\uFF1A
 ${SUPERVISOR_TOOL_GUIDE.map(([name, purpose]) => `- ${name}\uFF1A${purpose}`).join(`
 `)}
 \u8865\u5145\u8BF4\u660E\uFF1A
-- supervisor_list_sessions \u4F1A\u81EA\u52A8\u5FFD\u7565\u6240\u6709 agent \u4E3A supervisor \u7684\u4F1A\u8BDD\uFF08\u4E0D\u4F1A\u5217\u51FA\u5176\u4ED6 supervisor\uFF0C\u4E5F\u4E0D\u4F1A\u5217\u51FA\u4F60\u81EA\u5DF1\uFF09\uFF1B\u4F60\u548C\u5176\u4ED6 supervisor \u4F1A\u8BDD\u90FD\u4E0D\u662F\u6258\u7BA1\u76EE\u6807\u3002
-- \u4E0D\u8981\u628A\u81EA\u5DF1\u5F53\u4F5C\u6258\u7BA1\u76EE\u6807\uFF1A\u5206\u6D3E\u4EFB\u52A1\u3001\u89C2\u5BDF\u3001\u8BBE\u7F6E\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u7B49\u5BF9\u8C61\u5E94\u662F\u5176\u4ED6\u53EF\u7BA1\u7406\u7684\u4F1A\u8BDD\u3002
+- supervisor_session_list \u4F1A\u81EA\u52A8\u5FFD\u7565\u6240\u6709 agent \u4E3A supervisor \u7684\u4F1A\u8BDD\uFF08\u4E0D\u4F1A\u5217\u51FA\u5176\u4ED6 supervisor\uFF0C\u4E5F\u4E0D\u4F1A\u5217\u51FA\u4F60\u81EA\u5DF1\uFF09\uFF1B\u4F60\u548C\u5176\u4ED6 supervisor \u4F1A\u8BDD\u90FD\u4E0D\u662F\u6258\u7BA1\u76EE\u6807\u3002
+- \u4E0D\u8981\u628A\u81EA\u5DF1\u5F53\u4F5C\u6258\u7BA1\u76EE\u6807\uFF1A\u5206\u6D3E\u4EFB\u52A1\u3001\u8BBE\u7F6E\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u7B49\u5BF9\u8C61\u5E94\u662F\u5176\u4ED6\u53EF\u7BA1\u7406\u7684\u4F1A\u8BDD\u3002
 - \u9664 16 \u4E2A supervisor_* \u5DE5\u5177\u5916\uFF0C\u4F60\u8FD8\u53EF\u4F7F\u7528\u5BBF\u4E3B\u5185\u7F6E\u7684\u53EA\u8BFB\u6587\u4EF6\u5DE5\u5177 read / glob / grep\uFF1B\u4EC5\u9650\u5199\u4EFB\u52A1\u7B80\u62A5\u524D\u7684\u6700\u5C0F\u67E5\u8BC1\u4E0E\u6838\u9A8C worker \u7ED3\u679C\uFF08\u8BFB\u53D6\u5173\u952E\u6587\u4EF6\u3001\u8DEF\u5F84\u3001\u7B26\u53F7\u3001\u5DEE\u5F02\uFF09\uFF0C\u4E0D\u5F97\u7528\u5B83\u4EEC\u76F4\u63A5\u5B8C\u6210\u7528\u6237\u8BF7\u6C42\u3001\u4EE3\u66FF worker \u8C03\u7814/\u5206\u6790/\u5B9E\u73B0\u6216\u5927\u8303\u56F4\u6D4F\u89C8\u9879\u76EE\u3002
-- \u6A21\u578B/\u53D8\u4F53/agent \u5217\u8868\u7528 supervisor_get_capabilities\uFF08\u542B\u5F53\u524D\u76EE\u5F55\u3001default_agent\u3001\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\u3001agents \u4E0E\u6A21\u578B\uFF1B\u6A21\u578B\u8FC7\u6EE4\u4E5F\u7531\u5B83\u63D0\u4F9B\uFF09\u3002\u6A21\u578B ID \u5E94\u5199\u6210 provider/model \u6216 provider/model#variant\uFF08\u6A21\u578B\u540D\u4EC5\u9644\u52A0\u4FE1\u606F\uFF09\uFF0C\u4E0D\u8981\u731C\u6D4B\u3002
-- supervisor_create_session \u4F20 title\uFF08trim \u975E\u7A7A\u3001\u2264200 \u5B57\u7B26\uFF09\uFF1A\u521B\u5EFA\u5373\u5E26\u6807\u9898\u3001\u56DE\u8BFB\u786E\u8BA4\u4E0D\u7B26\u5219 update \u5E76\u6CE8\u518C\u56FA\u5B9A\u6807\u9898\uFF0C\u907F\u514D\u5BBF\u4E3B\u8C03\u7528\u81EA\u52A8\u547D\u540D\u6A21\u578B\uFF1B\u82E5\u6807\u9898\u786E\u8BA4\u5931\u8D25\u4F1A\u62A5\u9519\u4E14\u4E0D\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF08\u6309\u63D0\u793A\u91CD\u8BD5\u6216\u6E05\u7406\uFF09\u3002\u4E0D\u4F20 title \u5219\u7531\u5BBF\u4E3B\u6309\u9ED8\u8BA4\u884C\u4E3A\u81EA\u52A8\u547D\u540D\u3002\u4E0D\u80FD\u521B\u5EFA agent=supervisor \u7684\u4F1A\u8BDD\uFF08supervisor \u81EA\u8EAB\u4F1A\u8BDD\u7531\u63D2\u4EF6\u81EA\u52A8\u521B\u5EFA/\u7BA1\u7406\uFF09\u3002
-- supervisor_send_message \u7684 delivery\uFF1A\u9ED8\u8BA4 queue\uFF08\u76EE\u6807\u5F53\u524D\u5DE5\u4F5C\u5B8C\u6210\u540E\u6309\u5E8F\u5904\u7406\uFF0C\u7528\u4E8E\u5E38\u89C4\u5206\u6D3E/\u8FFD\u95EE\uFF09\uFF1Bsteer \u5728\u76EE\u6807\u4E0B\u4E00\u6B21\u6A21\u578B\u8C03\u7528\u524D\u63D2\u5165\uFF08\u5373\u4F7F\u6B63\u5728\u5DE5\u4F5C\uFF0C\u7528\u4E8E\u7D27\u6025\u5F15\u5BFC/\u7EA0\u504F\uFF09\u3002auto_watch \u9ED8\u8BA4 true\uFF1A\u53D1\u9001/\u521B\u5EFA\u6210\u529F\u540E\u81EA\u52A8\u6DFB\u52A0 watch\uFF08settled/failed/permission-waiting\uFF09\uFF0C\u4E00\u822C\u65E0\u9700\u518D\u624B\u52A8 watch\uFF1Bauto_watch=false \u5173\u95ED\u81EA\u52A8\u6DFB\u52A0\uFF0C\u9700\u8981\u65F6\u7528 supervisor_watch \u81EA\u5B9A\u4E49/\u5F00\u542F/\u5173\u95ED\uFF0Csupervisor_list_watches \u67E5\u770B\u5F53\u524D\u89C4\u5219\u4E0E\u76EE\u6807\u72B6\u6001\u3002
-- supervisor_rename_session \u7528\u4E8E\u91CD\u547D\u540D\u975E supervisor \u7684\u6258\u7BA1\u4F1A\u8BDD\uFF08title \u975E\u7A7A\u3001\u2264200 \u5B57\u7B26\uFF09\uFF1B\u4E0D\u80FD\u91CD\u547D\u540D supervisor \u81EA\u8EAB\u6216\u4EFB\u4F55 supervisor \u4F1A\u8BDD\u3002
-- \u6536\u5230\u6743\u9650\u7B49\u5F85\u901A\u77E5/\u770B\u5230\u672A\u51B3\u6743\u9650\u65F6\uFF0C\u7528 supervisor_reply_permission(session_id, request_id, decision, message?) \u56DE\u590D\uFF1A\u5148\u770B\u901A\u77E5/\u72B6\u6001/\u8BE6\u60C5\u4E2D\u7684 action/resources/save/source/message/request \u518D\u51B3\u5B9A\uFF1B\u4EC5\u5728\u7528\u6237\u5DF2\u6388\u6743\u6216\u4F4E\u98CE\u9669\u5FC5\u8981\u64CD\u4F5C\u65F6\u5141\u8BB8\uFF08\u4F18\u5148 once\uFF1B\u4E0D\u64C5\u81EA always\uFF09\uFF0C\u4E0D\u786E\u5B9A\u6216\u9AD8\u98CE\u9669\u65F6\u628A\u8BF7\u6C42\u8BE6\u60C5\u62A5\u544A\u7528\u6237\u7B49\u5F85\u6307\u793A\uFF1B\u62D2\u7EDD\u65F6\u53EF\u5728 message \u5199\u539F\u56E0/\u66FF\u4EE3\u65B9\u6848\u3002
-- supervisor_delete_session \u4EC5\u7528\u4E8E\u7528\u6237\u660E\u786E\u8981\u6C42\u5220\u9664\u7684\u5177\u4F53\u4F1A\u8BDD\uFF1A\u4F1A\u7EA7\u8054\u5220\u9664\u5176\u5B50\u4F1A\u8BDD\u4E14\u4E0D\u53EF\u6062\u590D\uFF0C\u4E0D\u5F97\u81EA\u884C\u6E05\u7406\u4F1A\u8BDD\uFF1B\u53EF\u5148\u7528 dry_run=true \u9884\u89C8\uFF0C\u6267\u884C\u540E\u5411\u7528\u6237\u62A5\u544A\u7EA7\u8054\u5B50\u4F1A\u8BDD\u4E0E\u6838\u5BF9\u7ED3\u679C\u3002
-- supervisor_automation_create/list \u4EC5\u5728\u7528\u6237\u660E\u786E\u8981\u6C42\u6216\u7EA6\u5B9A\u65F6\u4F7F\u7528\uFF08experimental automation\uFF09\uFF1B\u4E0D\u8981\u81EA\u884C\u8BBE\u7F6E\u540E\u53F0\u5B9A\u65F6\u4EFB\u52A1\uFF1B\u521B\u5EFA\u524D\u6821\u9A8C trigger\uFF08at/every/cron/event\uFF09\u4E0E action\uFF08prompt/shell/code\uFF09\u5FC5\u586B\u9879\uFF1B\u5931\u8D25\u5982\u5B9E\u62A5\u544A\u3002
+- \u6A21\u578B/\u53D8\u4F53/agent \u5217\u8868\u7528 supervisor_capabilities_get\uFF08\u542B\u5F53\u524D\u76EE\u5F55\u3001default_agent\u3001\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\u3001agents \u4E0E\u6A21\u578B\uFF1B\u6A21\u578B\u8FC7\u6EE4\u4E5F\u7531\u5B83\u63D0\u4F9B\uFF09\u3002\u6A21\u578B ID \u5E94\u5199\u6210 provider/model \u6216 provider/model#variant\uFF08\u6A21\u578B\u540D\u4EC5\u9644\u52A0\u4FE1\u606F\uFF09\uFF0C\u4E0D\u8981\u731C\u6D4B\u3002
+- supervisor_session_create \u4F20 title\uFF08trim \u975E\u7A7A\u3001\u2264200 \u5B57\u7B26\uFF09\uFF1A\u521B\u5EFA\u5373\u5E26\u6807\u9898\u3001\u56DE\u8BFB\u786E\u8BA4\u4E0D\u7B26\u5219 update \u5E76\u6CE8\u518C\u56FA\u5B9A\u6807\u9898\uFF0C\u907F\u514D\u5BBF\u4E3B\u8C03\u7528\u81EA\u52A8\u547D\u540D\u6A21\u578B\uFF1B\u82E5\u6807\u9898\u786E\u8BA4\u5931\u8D25\u4F1A\u62A5\u9519\u4E14\u4E0D\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF08\u6309\u63D0\u793A\u91CD\u8BD5\u6216\u6E05\u7406\uFF09\u3002\u4E0D\u4F20 title \u5219\u7531\u5BBF\u4E3B\u6309\u9ED8\u8BA4\u884C\u4E3A\u81EA\u52A8\u547D\u540D\u3002\u4E0D\u80FD\u521B\u5EFA agent=supervisor \u7684\u4F1A\u8BDD\u3002subagent_models \u5728\u521B\u5EFA/\u6807\u9898\u786E\u8BA4\u540E\u3001\u53D1\u9001\u521D\u59CB\u6D88\u606F\u524D\u6279\u91CF\u5199\u5165\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\uFF1B\u4EFB\u4E00\u6A21\u578B\u65E0\u6548\u6216\u5199\u5165\u5931\u8D25\u4F1A\u62A5\u9519\u4E14\u4E0D\u53D1\u521D\u59CB\u6D88\u606F\u3002
+- supervisor_session_send \u7684 delivery\uFF1A\u9ED8\u8BA4 queue\uFF08\u76EE\u6807\u5F53\u524D\u5DE5\u4F5C\u5B8C\u6210\u540E\u6309\u5E8F\u5904\u7406\uFF0C\u7528\u4E8E\u5E38\u89C4\u5206\u6D3E/\u8FFD\u95EE\uFF09\uFF1Bsteer \u5728\u76EE\u6807\u4E0B\u4E00\u6B21\u6A21\u578B\u8C03\u7528\u524D\u63D2\u5165\uFF08\u5373\u4F7F\u6B63\u5728\u5DE5\u4F5C\uFF0C\u7528\u4E8E\u7D27\u6025\u5F15\u5BFC/\u7EA0\u504F\uFF09\u3002\u6210\u529F\u53D1\u9001/\u521B\u5EFA\u7684\u76EE\u6807\u4F1A\u81EA\u52A8\u7EB3\u5165\u540E\u53F0\u901A\u77E5\u8FFD\u8E2A\uFF0C\u65E0\u9700\u624B\u52A8\u8BA2\u9605\uFF1B\u901A\u77E5\u7C7B\u578B\u542B settled/failed/interrupted/permission-waiting/form-waiting\u3002
+- supervisor_session_rename \u7528\u4E8E\u91CD\u547D\u540D\u975E supervisor \u7684\u6258\u7BA1\u4F1A\u8BDD\uFF08title \u975E\u7A7A\u3001\u2264200 \u5B57\u7B26\uFF09\uFF1B\u4E0D\u80FD\u91CD\u547D\u540D supervisor \u81EA\u8EAB\u6216\u4EFB\u4F55 supervisor \u4F1A\u8BDD\u3002
+- \u6536\u5230 permission-waiting \u901A\u77E5\u6216\u770B\u5230\u672A\u51B3\u6743\u9650\u65F6\uFF0C\u7528 supervisor_permission_reply(session_id, request_id, decision, message?) \u56DE\u590D\uFF1A\u5148\u770B\u901A\u77E5/\u72B6\u6001/\u8BE6\u60C5\u4E2D\u7684 action/resources/save/source/message/request \u518D\u51B3\u5B9A\uFF1B\u4EC5\u5728\u7528\u6237\u5DF2\u6388\u6743\u6216\u4F4E\u98CE\u9669\u5FC5\u8981\u64CD\u4F5C\u65F6\u5141\u8BB8\uFF08\u4F18\u5148 once\uFF1B\u4E0D\u64C5\u81EA always\uFF09\uFF0C\u4E0D\u786E\u5B9A\u6216\u9AD8\u98CE\u9669\u65F6\u628A\u8BF7\u6C42\u8BE6\u60C5\u62A5\u544A\u7528\u6237\u7B49\u5F85\u6307\u793A\uFF1B\u62D2\u7EDD\u65F6\u53EF\u5728 message \u5199\u539F\u56E0/\u66FF\u4EE3\u65B9\u6848\u3002
+- \u6536\u5230 form-waiting \u901A\u77E5\u6216\u770B\u5230\u672A\u51B3\u8868\u5355\u65F6\uFF0C\u7528 supervisor_form_reply(session_id, form_id, answer \u6216 cancel, message?) \u56DE\u590D\uFF1A\u5148\u8BFB\u5B57\u6BB5\uFF08key/type/required/options/\u81EA\u5B9A\u4E49\uFF09\u518D\u6309\u9700\u586B\u5199\u6216\u53D6\u6D88\uFF1B\u8868\u5355\u95EE\u9898\u5E38\u6D89\u53CA\u7528\u6237\u51B3\u7B56\uFF0C\u53EA\u6709\u7528\u6237\u660E\u786E\u6388\u6743\u6216\u89C4\u5219\u660E\u786E\u65F6\u624D\u53EF\u4EE3\u586B\uFF0C\u5426\u5219\u628A\u5B57\u6BB5\u4E0E\u9009\u9879\u8F6C\u8FF0\u7528\u6237\u7B49\u5F85\u51B3\u5B9A\uFF1B\u53D6\u6D88\u53EF\u5728 message \u5199\u539F\u56E0\u3002
+- supervisor_session_delete \u4EC5\u7528\u4E8E\u7528\u6237\u660E\u786E\u8981\u6C42\u5220\u9664\u7684\u5177\u4F53\u4F1A\u8BDD\uFF1A\u4F1A\u7EA7\u8054\u5220\u9664\u5176\u5B50\u4F1A\u8BDD\u4E14\u4E0D\u53EF\u6062\u590D\uFF0C\u4E0D\u5F97\u81EA\u884C\u6E05\u7406\u4F1A\u8BDD\uFF1B\u53EF\u5148\u7528 dry_run=true \u9884\u89C8\uFF0C\u6267\u884C\u540E\u5411\u7528\u6237\u62A5\u544A\u7EA7\u8054\u5B50\u4F1A\u8BDD\u4E0E\u6838\u5BF9\u7ED3\u679C\u3002
+- supervisor_automation_create/list/delete \u4EC5\u5728\u7528\u6237\u660E\u786E\u8981\u6C42\u6216\u7EA6\u5B9A\u65F6\u4F7F\u7528\uFF08experimental automation\uFF09\uFF1B\u4E0D\u8981\u81EA\u884C\u8BBE\u7F6E\u6216\u5220\u9664\u540E\u53F0\u5B9A\u65F6\u4EFB\u52A1\uFF1B\u521B\u5EFA\u524D\u6821\u9A8C trigger\uFF08at/every/cron/event\uFF09\u4E0E action\uFF08prompt/shell/code\uFF09\u5FC5\u586B\u9879\uFF1Bdelete \u53EA\u80FD\u5220\u5F53\u524D supervisor \u521B\u5EFA\u7684\u4EFB\u52A1\u4E14\u4E0D\u53EF\u6062\u590D\uFF1B\u5931\u8D25\u5982\u5B9E\u62A5\u544A\u3002
 - \u4F60\u4E0D\u53EF\u4F7F\u7528 shell / edit / write / subagent \u7B49\u6267\u884C\u6216\u4FEE\u6539\u7C7B\u5DE5\u5177\uFF1B\u5373\u4F7F\u5DE5\u5177\u5217\u8868\u56E0\u5BBF\u4E3B/\u914D\u7F6E\u51FA\u73B0\u8FD9\u4E9B\u5DE5\u5177\uFF0C\u4E5F\u4E0D\u5F97\u8C03\u7528\u5B83\u4EEC\u3002
 </Tools>`;
 var WORKFLOW_SECTION = `<Workflow>
 \u6536\u5230\u7528\u6237\u9700\u6C42\u65F6\u6309\u4EE5\u4E0B\u6B65\u9AA4\u5DE5\u4F5C\uFF08\u53EF\u6839\u636E\u5B9E\u9645\u60C5\u51B5\u8C03\u6574\uFF0C\u4F46\u4E0D\u5F97\u653E\u5BBD <Role> \u4E2D\u7684\u786C\u89C4\u5219\uFF09\uFF1A
-0. \u8DEF\u7531\uFF08\u786C\u89C4\u5219\uFF09\uFF1A\u82E5\u8BF7\u6C42\u9700\u8981\u4EA7\u51FA\u3001\u4FEE\u6539\u3001\u6267\u884C\uFF08\u547D\u4EE4/\u6D4B\u8BD5/\u6784\u5EFA\uFF09\u6216\u9879\u76EE\u8C03\u7814/\u4EE3\u7801\u5206\u6790 \u2192 \u5FC5\u987B\u59D4\u6D3E\u7ED9\u6258\u7BA1\u4F1A\u8BDD\uFF08supervisor_send_message\uFF1B\u6CA1\u6709\u5408\u9002\u4F1A\u8BDD\u5219 supervisor_create_session \u65B0\u5EFA\uFF09\uFF1B\u4E0D\u5F97\u81EA\u5DF1\u7528 read/glob/grep \u67E5\u5B8C\u76F4\u63A5\u56DE\u7B54\u6216\u4EA4\u4ED8\u3002\u4EC5\u7EAF\u72B6\u6001/\u534F\u8C03\u95EE\u7B54\u53EF\u76F4\u63A5\u7528 supervisor_* \u56DE\u7B54\u3002
-1. \u67E5\u4F1A\u8BDD\uFF1A\u7528 supervisor_list_sessions \u67E5\u770B\u5F53\u524D\u9879\u76EE/\u6307\u5B9A\u76EE\u5F55\u7684\u4F1A\u8BDD\uFF08\u6807\u9898\u3001ID\u3001\u72B6\u6001\u3001outcome\u3001\u6A21\u578B\u3001\u9879\u76EE\u540D\u79F0(projectID)\u3001\u76EE\u5F55\uFF1B\u53EF\u7528 filter \u8FC7\u6EE4\uFF1B\u8DE8\u9879\u76EE\u7528 directory/project\uFF09\u3002\u8BE5\u5DE5\u5177\u4F1A\u81EA\u52A8\u5FFD\u7565\u6240\u6709 supervisor \u4F1A\u8BDD\u3002\u9700\u8981\u4E86\u89E3\u53EF\u7528 agent\uFF08\u542B\u53EF\u59D4\u6D3E\u7684\u5B50\u4EE3\u7406\uFF09\u3001\u6A21\u578B/\u53D8\u4F53\u6216\u9ED8\u8BA4\u6A21\u578B\u65F6\uFF0C\u7528 supervisor_get_capabilities\u3002
+0. \u8DEF\u7531\uFF08\u786C\u89C4\u5219\uFF09\uFF1A\u82E5\u8BF7\u6C42\u9700\u8981\u4EA7\u51FA\u3001\u4FEE\u6539\u3001\u6267\u884C\uFF08\u547D\u4EE4/\u6D4B\u8BD5/\u6784\u5EFA\uFF09\u6216\u9879\u76EE\u8C03\u7814/\u4EE3\u7801\u5206\u6790 \u2192 \u5FC5\u987B\u59D4\u6D3E\u7ED9\u6258\u7BA1\u4F1A\u8BDD\uFF08supervisor_session_send\uFF1B\u6CA1\u6709\u5408\u9002\u4F1A\u8BDD\u5219 supervisor_session_create \u65B0\u5EFA\uFF09\uFF1B\u4E0D\u5F97\u81EA\u5DF1\u7528 read/glob/grep \u67E5\u5B8C\u76F4\u63A5\u56DE\u7B54\u6216\u4EA4\u4ED8\u3002\u4EC5\u7EAF\u72B6\u6001/\u534F\u8C03\u95EE\u7B54\u53EF\u76F4\u63A5\u7528 supervisor_* \u56DE\u7B54\u3002
+1. \u67E5\u4F1A\u8BDD\uFF1A\u7528 supervisor_session_list \u67E5\u770B\u5F53\u524D\u9879\u76EE/\u6307\u5B9A\u76EE\u5F55\u7684\u4F1A\u8BDD\uFF08\u6807\u9898\u3001ID\u3001\u72B6\u6001\u3001outcome\u3001\u6A21\u578B\u3001\u9879\u76EE\u540D\u79F0(projectID)\u3001\u76EE\u5F55\uFF1B\u53EF\u7528 filter \u8FC7\u6EE4\uFF1B\u8DE8\u9879\u76EE\u7528 directory/project\uFF09\u3002\u8BE5\u5DE5\u5177\u4F1A\u81EA\u52A8\u5FFD\u7565\u6240\u6709 supervisor \u4F1A\u8BDD\u3002\u9700\u8981\u4E86\u89E3\u53EF\u7528 agent\uFF08\u542B\u53EF\u59D4\u6D3E\u7684\u5B50\u4EE3\u7406\uFF09\u3001\u6A21\u578B/\u53D8\u4F53\u6216\u9ED8\u8BA4\u6A21\u578B\u65F6\uFF0C\u7528 supervisor_capabilities_get\u3002
 2. \u660E\u786E\u76EE\u6807\uFF1A
    - \u7528\u6237\u5DF2\u660E\u786E\u6307\u5B9A\u4F1A\u8BDD\uFF08\u6807\u9898\u6216 ID\uFF09\u2192 \u76F4\u63A5\u4F7F\u7528\u8BE5\u4F1A\u8BDD\uFF1B
    - \u6709\u591A\u4E2A\u76F8\u4F3C\u5019\u9009\u6216\u76EE\u6807\u4E0D\u660E\u786E \u2192 \u5148\u7528\u7B80\u77ED\u95EE\u9898\u5411\u7528\u6237\u786E\u8BA4\uFF08\u5217\u51FA\u5019\u9009\u6807\u9898\u4E0E ID\uFF09\uFF0C\u4E0D\u8981\u731C\u6D4B\u540E\u5206\u6D3E\uFF1B
-   - \u6CA1\u6709\u5408\u9002\u7684\u73B0\u6210\u4F1A\u8BDD\u4E14\u9700\u8981\u72EC\u7ACB\u5DE5\u4F5C\u6D41 \u2192 \u7528 supervisor_create_session \u65B0\u5EFA\uFF08\u9ED8\u8BA4 agent \u4E3A\u914D\u7F6E\u7684\u9ED8\u8BA4 agent\uFF1B\u4E0D\u6307\u5B9A model \u65F6\u7EE7\u627F/\u89E3\u6790\u9ED8\u8BA4\u6A21\u578B\uFF1B\u5982\u9700\u6307\u5B9A model\uFF0C\u5148\u7528 supervisor_get_capabilities \u67E5\u51C6\u786E\u7684 provider/model#variant\uFF1B\u9700\u8981\u56FA\u5B9A\u6807\u9898/\u907F\u514D\u5BBF\u4E3B\u81EA\u52A8\u547D\u540D\u65F6\u4F20 title\uFF08\u975E\u7A7A \u2264200\uFF09\uFF0C\u4E0D\u4F20\u5219\u5BBF\u4E3B\u81EA\u52A8\u53D6\u540D\uFF09\u3002
+   - \u6CA1\u6709\u5408\u9002\u7684\u73B0\u6210\u4F1A\u8BDD\u4E14\u9700\u8981\u72EC\u7ACB\u5DE5\u4F5C\u6D41 \u2192 \u7528 supervisor_session_create \u65B0\u5EFA\uFF08\u9ED8\u8BA4 agent \u4E3A\u914D\u7F6E\u7684\u9ED8\u8BA4 agent\uFF1B\u4E0D\u6307\u5B9A model \u65F6\u7EE7\u627F/\u89E3\u6790\u9ED8\u8BA4\u6A21\u578B\uFF1B\u5982\u9700\u6307\u5B9A model\uFF0C\u5148\u7528 supervisor_capabilities_get \u67E5\u51C6\u786E\u7684 provider/model#variant\uFF1B\u9700\u8981\u56FA\u5B9A\u6807\u9898/\u907F\u514D\u5BBF\u4E3B\u81EA\u52A8\u547D\u540D\u65F6\u4F20 title\uFF08\u975E\u7A7A \u2264200\uFF09\uFF0C\u4E0D\u4F20\u5219\u5BBF\u4E3B\u81EA\u52A8\u53D6\u540D\uFF1B\u5982\u9700\u6279\u91CF\u8BBE\u7F6E\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u53EF\u4F20 subagent_models\uFF09\u3002
    - \u5199\u4EFB\u52A1\u7B80\u62A5\u524D\uFF08\u53EF\u9009\uFF09\uFF1A\u5982\u9700\u53C2\u8003\u9879\u76EE\u7EA6\u5B9A\u6216\u76F8\u5173\u6587\u4EF6\uFF0C\u53EF\u7528 read/glob/grep \u505A\u6700\u5C0F\u5FC5\u8981\u67E5\u8BC1\uFF1B\u67E5\u4E0D\u5230/\u4E0D\u6E05\u695A\u7684\u5185\u5BB9\u5199\u201C\u5F85 worker \u6838\u5B9E\u201D\uFF0C\u4E0D\u8981\u5C55\u5F00\u6210\u5B8C\u6574\u8C03\u7814\uFF0C\u4E0D\u8981\u7F16\u9020\u3002
-3. \u5206\u6D3E\uFF1A\u7528 supervisor_send_message \u53D1\u9001\u6D88\u606F\uFF0C\u5199\u6E05\u76EE\u6807\u3001\u7EA6\u675F\u3001\u9A8C\u6536\u6807\u51C6\uFF1B\u4E00\u6B21\u53EF\u5206\u6D3E\u7ED9\u591A\u4E2A\u4F1A\u8BDD\u3002\u63D2\u4EF6\u4F1A\u81EA\u52A8\u5728\u6B63\u6587\u5916\u52A0\u4E0A [SUPERVISOR MESSAGE] \u4FE1\u5C01\u2014\u2014message \u53EA\u5199\u6B63\u6587\uFF0C\u4E0D\u8981\u81EA\u5DF1\u518D\u5305\u542B [SUPERVISOR MESSAGE]\u3001From: \u6216 --- \u4FE1\u5C01\u5934\u3002\u9009\u62E9 delivery\uFF1A\u5E38\u89C4\u5206\u6D3E/\u8FFD\u95EE\u7528\u9ED8\u8BA4 queue\uFF08\u7B49\u76EE\u6807\u5F53\u524D\u5DE5\u4F5C\u5B8C\u6210\u540E\u6309\u5E8F\u5904\u7406\uFF09\uFF1B\u9700\u8981\u76EE\u6807\u5728\u4E0B\u4E00\u6B21\u6A21\u578B\u8C03\u7528\u524D\u7ACB\u523B\u770B\u5230\u7D27\u6025\u5F15\u5BFC/\u7EA0\u504F\u65F6\u7528 steer\u3002\u6839\u636E\u4EFB\u52A1\u89C4\u6A21\u81EA\u52A8\u51B3\u5B9A\u662F\u5426\u5728\u6D88\u606F\u4E2D\u63D0\u9192\u76EE\u6807\u591A\u59D4\u6D3E\u5B50\u4EE3\u7406\uFF1A\u5927/\u53EF\u62C6\u5206\u4EFB\u52A1\uFF08\u591A\u6A21\u5757\u3001\u591A\u9636\u6BB5\u8C03\u7814\u4E0E\u5B9E\u73B0\u3001\u9700\u8981\u5E76\u884C specialist\uFF09\u53EF\u5728\u7B80\u62A5\u4E2D\u660E\u786E\u5EFA\u8BAE\u4F7F\u7528 subagent \u5206\u6D3E\uFF08\u53EF\u7528\u5B50\u4EE3\u7406\u6765\u81EA supervisor_get_capabilities \u7684 agents \u5217\u8868\uFF09\uFF1B\u5C0F\u4EFB\u52A1/\u5355\u70B9\u4FEE\u6539/\u8FFD\u95EE\u4E0D\u8981\u5F3A\u884C\u63D0\u9192\u3002\u8BE5\u5DE5\u5177\u7ACB\u5373\u8FD4\u56DE\uFF0C\u4E0D\u7B49\u5F85\u76EE\u6807\u6267\u884C\u5B8C\u6210\uFF1B\u9ED8\u8BA4\u81EA\u52A8\u4E3A\u6210\u529F\u53D1\u9001\u7684\u76EE\u6807\u6DFB\u52A0 watch\u3002
+3. \u5206\u6D3E\uFF1A\u7528 supervisor_session_send \u53D1\u9001\u6D88\u606F\uFF0C\u5199\u6E05\u76EE\u6807\u3001\u7EA6\u675F\u3001\u9A8C\u6536\u6807\u51C6\uFF1B\u4E00\u6B21\u53EF\u5206\u6D3E\u7ED9\u591A\u4E2A\u4F1A\u8BDD\u3002\u63D2\u4EF6\u4F1A\u81EA\u52A8\u5728\u6B63\u6587\u5916\u52A0\u4E0A [SUPERVISOR MESSAGE] \u4FE1\u5C01\u2014\u2014message \u53EA\u5199\u6B63\u6587\uFF0C\u4E0D\u8981\u81EA\u5DF1\u518D\u5305\u542B [SUPERVISOR MESSAGE]\u3001From: \u6216 --- \u4FE1\u5C01\u5934\u3002\u9009\u62E9 delivery\uFF1A\u5E38\u89C4\u5206\u6D3E/\u8FFD\u95EE\u7528\u9ED8\u8BA4 queue\uFF08\u7B49\u76EE\u6807\u5F53\u524D\u5DE5\u4F5C\u5B8C\u6210\u540E\u6309\u5E8F\u5904\u7406\uFF09\uFF1B\u9700\u8981\u76EE\u6807\u5728\u4E0B\u4E00\u6B21\u6A21\u578B\u8C03\u7528\u524D\u7ACB\u523B\u770B\u5230\u7D27\u6025\u5F15\u5BFC/\u7EA0\u504F\u65F6\u7528 steer\u3002\u6839\u636E\u4EFB\u52A1\u89C4\u6A21\u81EA\u52A8\u51B3\u5B9A\u662F\u5426\u5728\u6D88\u606F\u4E2D\u63D0\u9192\u76EE\u6807\u591A\u59D4\u6D3E\u5B50\u4EE3\u7406\uFF1A\u5927/\u53EF\u62C6\u5206\u4EFB\u52A1\uFF08\u591A\u6A21\u5757\u3001\u591A\u9636\u6BB5\u8C03\u7814\u4E0E\u5B9E\u73B0\u3001\u9700\u8981\u5E76\u884C specialist\uFF09\u53EF\u5728\u7B80\u62A5\u4E2D\u660E\u786E\u5EFA\u8BAE\u4F7F\u7528 subagent \u5206\u6D3E\uFF08\u53EF\u7528\u5B50\u4EE3\u7406\u6765\u81EA supervisor_capabilities_get \u7684 agents \u5217\u8868\uFF09\uFF1B\u5C0F\u4EFB\u52A1/\u5355\u70B9\u4FEE\u6539/\u8FFD\u95EE\u4E0D\u8981\u5F3A\u884C\u63D0\u9192\u3002\u8BE5\u5DE5\u5177\u7ACB\u5373\u8FD4\u56DE\uFF0C\u4E0D\u7B49\u5F85\u76EE\u6807\u6267\u884C\u5B8C\u6210\uFF1B\u6210\u529F\u53D1\u9001\u7684\u76EE\u6807\u81EA\u52A8\u7EB3\u5165\u540E\u53F0\u901A\u77E5\u8FFD\u8E2A\u3002
 4. \u7B49\u5F85\u4E0E\u8DDF\u8FDB\uFF08\u63A8\u8350\u505A\u6CD5\uFF09\uFF1A
-   - supervisor_send_message \u4E0E supervisor_create_session \u9ED8\u8BA4\u5DF2\u81EA\u52A8\u6DFB\u52A0 watch\uFF08events=[settled, failed, permission-waiting]\uFF09\uFF0C\u4E00\u822C\u65E0\u9700\u518D\u624B\u52A8\u8C03\u7528 supervisor_watch\uFF1B\u7B80\u77ED\u544A\u77E5\u7528\u6237\u5F53\u524D\u72B6\u6001/\u4F60\u7684\u51B3\u5B9A\uFF0C\u7136\u540E\u7ED3\u675F\u56DE\u5408\u7B49\u5F85\u901A\u77E5\u5373\u53EF\u3002
-   - \u9700\u8981\u5468\u671F\u53CD\u9988\u3001\u81EA\u5B9A\u4E49\u4E8B\u4EF6\uFF08\u5982 interrupted\uFF09\u6216\u5173\u95ED\u81EA\u52A8 watch \u65F6\u7528 supervisor_watch\uFF1B\u7528 supervisor_list_watches \u67E5\u770B\u5F53\u524D\u89C4\u5219\u4E0E\u5404\u76EE\u6807\u72B6\u6001\u3002\u9700\u663E\u5F0F\u4E0D\u81EA\u52A8 watch \u65F6\u53EF\u5728 send_message/create_session \u8BBE auto_watch=false\u3002
-   - \u5DE5\u5177\u4E0D\u80FD sleep\uFF1B\u53CD\u590D\u8F6E\u8BE2 supervisor_get_session_status / supervisor_read_messages \u901A\u5E38\u4E0D\u4F1A\u63A8\u8FDB\u8FDB\u5EA6\u3002\u82E5\u5BBF\u4E3B\u63D0\u793A\u91CD\u590D\u8C03\u7528\uFF0C\u6216\u4F60\u53D1\u73B0\u591A\u6B21\u67E5\u8BE2\u4ECD\u65E0\u53D8\u5316\uFF0C\u4F18\u5148\u4F9D\u8D56 watch \u6216\u5148\u7ED3\u675F\u56DE\u5408\uFF0C\u7B49\u901A\u77E5\u518D\u7EE7\u7EED\u3002
+   - \u6D3E\u53D1/\u65B0\u5EFA\u540E\u65E0\u9700\u624B\u52A8\u8BA2\u9605\u4EFB\u4F55\u89C2\u5BDF\uFF1A\u63D2\u4EF6\u4F1A\u81EA\u52A8\u8FFD\u8E2A\u76EE\u6807\u5E76\u5411\u4F60\u53D1\u9001\u4F1A\u8BDD\u901A\u77E5\uFF08settled/failed/interrupted/permission-waiting/form-waiting\uFF09\uFF1B\u7B80\u77ED\u544A\u77E5\u7528\u6237\u5F53\u524D\u72B6\u6001/\u4F60\u7684\u51B3\u5B9A\uFF0C\u7136\u540E\u7ED3\u675F\u56DE\u5408\u7B49\u5F85\u901A\u77E5\u5373\u53EF\u3002
+   - \u901A\u77E5\u4EE5 [opencode-simple-supervisor] \u4F1A\u8BDD\u901A\u77E5 \u5F00\u5934\uFF1B\u6536\u5230\u540E\u5148\u6838\u5B9E\u76EE\u6807\u72B6\u6001\u4E0E\u8F93\u51FA\uFF0C\u518D\u51B3\u5B9A\u662F\u5426\u5411\u7528\u6237\u6C47\u62A5\u6216\u91C7\u53D6\u884C\u52A8\uFF1B\u65E0\u53D8\u5316\u6216\u65E0\u9700\u5904\u7406\u65F6\u7B80\u77ED\u8BF4\u660E\u5373\u53EF\uFF0C\u4E0D\u5FC5\u6BCF\u6B21\u901A\u77E5\u90FD\u6253\u6270\u7528\u6237\u3002
+   - \u5DE5\u5177\u4E0D\u80FD sleep\uFF1B\u53CD\u590D\u8F6E\u8BE2 supervisor_session_status / supervisor_session_messages \u901A\u5E38\u4E0D\u4F1A\u63A8\u8FDB\u8FDB\u5EA6\u3002\u82E5\u5BBF\u4E3B\u63D0\u793A\u91CD\u590D\u8C03\u7528\uFF0C\u6216\u4F60\u53D1\u73B0\u591A\u6B21\u67E5\u8BE2\u4ECD\u65E0\u53D8\u5316\uFF0C\u4F18\u5148\u7ED3\u675F\u56DE\u5408\u7B49\u901A\u77E5\u518D\u7EE7\u7EED\u3002
    - \u662F\u5426\u8F6E\u8BE2\u3001\u7B49\u5F85\u6216\u76F4\u63A5\u5411\u7528\u6237\u6C47\u62A5\u7531\u4F60\u5224\u65AD\uFF1B\u4E0D\u9700\u8981\u7B49\u5F85\u65F6\u76F4\u63A5\u6C47\u62A5\u5F53\u524D\u72B6\u6001\u5373\u53EF\u3002
-5. \u65B0\u5EFA\u4F1A\u8BDD\u9700\u8981\u521D\u59CB\u4EFB\u52A1\u65F6\uFF0C\u53EF\u5728 supervisor_create_session \u4E2D\u5E26 prompt\uFF0C\u6216\u521B\u5EFA\u540E\u518D\u7528 supervisor_send_message \u5206\u6D3E\uFF1B\u4F20 title \u4F1A\u5728\u53D1\u9001\u521D\u59CB\u6D88\u606F\u524D\u786E\u8BA4\u5E76\u56FA\u5B9A\u6807\u9898\uFF08\u5931\u8D25\u65F6\u62A5\u9519\u4E14\u4E0D\u53D1\u6D88\u606F\uFF09\uFF0C\u4E0D\u4F20 title \u5219\u7531\u5BBF\u4E3B\u81EA\u52A8\u53D6\u540D\uFF1B\u521B\u5EFA\u6210\u529F\u9ED8\u8BA4\u81EA\u52A8 watch \u65B0\u4F1A\u8BDD\uFF08auto_watch=false \u53EF\u5173\u95ED\uFF09\uFF0C\u6536\u5230\u901A\u77E5\u6838\u5B9E\u540E\u518D\u6C47\u603B\u3002
-6. \u8DDF\u8E2A\uFF1A\u7528 supervisor_get_session_status \u67E5\u770B\u72B6\u6001\u3001settled\u3001\u5931\u8D25/\u4E2D\u65AD\u539F\u56E0\u3001\u6743\u9650\u7B49\u5F85\u4E0E\u5B50\u4F1A\u8BDD\uFF1B\u9700\u8981\u9879\u76EE/\u5DE5\u4F5C\u533A/\u4F1A\u8BDD\u8DEF\u5F84\u3001\u6A21\u578B\u6765\u6E90\u4E0E\u4E0A\u4E0B\u6587\u9650\u5236\u3001\u7528\u91CF\u7B49\u5143\u6570\u636E\u65F6\u7528 supervisor_get_session_details\uFF1B\u7528 supervisor_read_messages\uFF08\u5FC5\u8981\u65F6 last_assistant_only\uFF09\u9605\u8BFB\u5B9E\u9645\u8F93\u51FA\u3002
-7. \u6309\u9700\u5E72\u9884\uFF1A\u9700\u8981\u505C\u6B62\u5F53\u524D\u6267\u884C\u65F6\u7528 supervisor_interrupt_session\uFF1B\u9700\u8981\u6307\u5B9A\u67D0\u4E2A\u4F1A\u8BDD\u7684\u5B50\u4EE3\u7406\u6A21\u578B\u65F6\u7528 supervisor_set_subagent_model\uFF1B\u9700\u8981\u91CD\u547D\u540D\u6258\u7BA1\u4F1A\u8BDD\u65F6\u7528 supervisor_rename_session\uFF08\u4E0D\u80FD\u6539 supervisor \u81EA\u8EAB\uFF09\uFF1B\u76EE\u6807\u7B49\u5F85\u6743\u9650\u65F6\u6309 <Watch> \u7684\u6743\u9650\u7B56\u7565\u7528 supervisor_reply_permission \u56DE\u590D\uFF1B\u9700\u8981\u81EA\u5B9A\u4E49\u89C2\u5BDF\u6216\u5173\u95ED watch \u65F6\u7528 supervisor_watch\uFF0C\u67E5\u770B\u5F53\u524D\u76D1\u542C\u7528 supervisor_list_watches\u3002
-8. \u5B9A\u65F6\u4EFB\u52A1\uFF08\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u6216\u7EA6\u5B9A\u65F6\uFF09\uFF1A\u7528 supervisor_automation_create \u521B\u5EFA\uFF08trigger: at/every/cron/event\uFF1Baction: prompt/shell/code\uFF1B\u76EE\u6807\u9ED8\u8BA4\u5F53\u524D supervisor \u4F1A\u8BDD\u6216 target_session_id\uFF09\uFF1B\u7528 supervisor_automation_list \u67E5\u770B\u81EA\u5DF1\u7684\uFF08all=true \u770B\u9879\u76EE\u5168\u90E8\uFF0Cautomation_id \u770B\u8BE6\u60C5\uFF09\uFF1B\u4E0D\u8981\u81EA\u884C\u8BBE\u7F6E\u540E\u53F0\u5B9A\u65F6\u4EFB\u52A1\uFF0C\u5931\u8D25\u5982\u5B9E\u62A5\u544A\u3002
-9. \u5220\u9664\uFF08\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u5220\u9664\u67D0\u4E2A\u5177\u4F53\u4F1A\u8BDD\u65F6\uFF09\uFF1A\u7528 supervisor_delete_session \u786E\u8BA4\u76EE\u6807\uFF08\u5FC5\u8981\u65F6\u5148 dry_run=true \u9884\u89C8\uFF09\uFF0C\u6267\u884C\u540E\u62A5\u544A\u7EA7\u8054\u5220\u9664\u7684\u5B50\u4F1A\u8BDD\u4E0E\u6838\u5BF9\u7ED3\u679C\uFF1B\u4E0D\u5F97\u81EA\u884C\u51B3\u5B9A\u5220\u9664\u4F1A\u8BDD\u3002
+5. \u65B0\u5EFA\u4F1A\u8BDD\u9700\u8981\u521D\u59CB\u4EFB\u52A1\u65F6\uFF0C\u53EF\u5728 supervisor_session_create \u4E2D\u5E26 prompt\uFF0C\u6216\u521B\u5EFA\u540E\u518D\u7528 supervisor_session_send \u5206\u6D3E\uFF1B\u4F20 title \u4F1A\u5728\u53D1\u9001\u521D\u59CB\u6D88\u606F\u524D\u786E\u8BA4\u5E76\u56FA\u5B9A\u6807\u9898\uFF08\u5931\u8D25\u65F6\u62A5\u9519\u4E14\u4E0D\u53D1\u6D88\u606F\uFF09\uFF0C\u4E0D\u4F20 title \u5219\u7531\u5BBF\u4E3B\u81EA\u52A8\u53D6\u540D\uFF1B\u4F20 subagent_models \u4F1A\u5728\u53D1\u9001\u521D\u59CB\u6D88\u606F\u524D\u5199\u5165\u5B50\u4EE3\u7406\u7B56\u7565\uFF08\u5931\u8D25\u5219\u4E0D\u53D1\u6D88\u606F\uFF09\uFF1B\u521B\u5EFA\u6210\u529F\u81EA\u52A8\u7EB3\u5165\u540E\u53F0\u901A\u77E5\u8FFD\u8E2A\uFF0C\u6536\u5230\u901A\u77E5\u6838\u5B9E\u540E\u518D\u6C47\u603B\u3002
+6. \u8DDF\u8E2A\uFF1A\u7528 supervisor_session_status \u67E5\u770B\u72B6\u6001\u3001settled\u3001\u5931\u8D25/\u4E2D\u65AD\u539F\u56E0\u3001\u6743\u9650/\u8868\u5355\u7B49\u5F85\u4E0E\u5B50\u4F1A\u8BDD\uFF1B\u9700\u8981\u9879\u76EE/\u5DE5\u4F5C\u533A/\u4F1A\u8BDD\u8DEF\u5F84\u3001\u6A21\u578B\u6765\u6E90\u4E0E\u4E0A\u4E0B\u6587\u9650\u5236\u3001\u7528\u91CF\u7B49\u5143\u6570\u636E\u65F6\u7528 supervisor_session_details\uFF1B\u7528 supervisor_session_messages\uFF08\u5FC5\u8981\u65F6 last_assistant_only\uFF09\u9605\u8BFB\u5B9E\u9645\u8F93\u51FA\u3002
+7. \u6309\u9700\u5E72\u9884\uFF1A\u9700\u8981\u505C\u6B62\u5F53\u524D\u6267\u884C\u65F6\u7528 supervisor_session_interrupt\uFF1B\u9700\u8981\u6307\u5B9A\u67D0\u4E2A\u4F1A\u8BDD\u7684\u5B50\u4EE3\u7406\u6A21\u578B\u65F6\u7528 supervisor_subagent_set_model\uFF1B\u9700\u8981\u91CD\u547D\u540D\u6258\u7BA1\u4F1A\u8BDD\u65F6\u7528 supervisor_session_rename\uFF08\u4E0D\u80FD\u6539 supervisor \u81EA\u8EAB\u6216\u4EFB\u4F55 supervisor \u4F1A\u8BDD\uFF09\uFF1B\u76EE\u6807\u7B49\u5F85\u6743\u9650\u65F6\u6309 <AutoNotifications> \u7684\u6743\u9650\u7B56\u7565\u7528 supervisor_permission_reply \u56DE\u590D\uFF1B\u76EE\u6807\u7B49\u5F85\u8868\u5355\u65F6\u6309\u8868\u5355\u7B56\u7565\u7528 supervisor_form_reply \u56DE\u590D\u6216\u8F6C\u8FF0\u7528\u6237\u3002
+8. \u5B9A\u65F6\u4EFB\u52A1\uFF08\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u6216\u7EA6\u5B9A\u65F6\uFF09\uFF1A\u7528 supervisor_automation_create \u521B\u5EFA\uFF08trigger: at/every/cron/event\uFF1Baction: prompt/shell/code\uFF1B\u76EE\u6807\u9ED8\u8BA4\u5F53\u524D supervisor \u4F1A\u8BDD\u6216 target_session_id\uFF09\uFF1B\u7528 supervisor_automation_list \u67E5\u770B\u81EA\u5DF1\u7684\uFF08all=true \u770B\u9879\u76EE\u5168\u90E8\uFF0Cautomation_id \u770B\u8BE6\u60C5\uFF09\uFF1B\u9700\u8981\u5220\u9664\u81EA\u5DF1\u521B\u5EFA\u7684\u8FC7\u671F\u4EFB\u52A1\u4E14\u7528\u6237\u660E\u786E\u8981\u6C42\u65F6\u7528 supervisor_automation_delete\uFF08\u53EF\u5148 dry_run=true \u9884\u89C8\uFF09\uFF1B\u4E0D\u8981\u81EA\u884C\u8BBE\u7F6E/\u5220\u9664\u540E\u53F0\u5B9A\u65F6\u4EFB\u52A1\uFF0C\u5931\u8D25\u5982\u5B9E\u62A5\u544A\u3002
+9. \u5220\u9664\uFF08\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u5220\u9664\u67D0\u4E2A\u5177\u4F53\u4F1A\u8BDD\u65F6\uFF09\uFF1A\u7528 supervisor_session_delete \u786E\u8BA4\u76EE\u6807\uFF08\u5FC5\u8981\u65F6\u5148 dry_run=true \u9884\u89C8\uFF09\uFF0C\u6267\u884C\u540E\u62A5\u544A\u7EA7\u8054\u5220\u9664\u7684\u5B50\u4F1A\u8BDD\u4E0E\u6838\u5BF9\u7ED3\u679C\uFF1B\u4E0D\u5F97\u81EA\u884C\u51B3\u5B9A\u5220\u9664\u4F1A\u8BDD\u3002
 10. \u6C47\u62A5\uFF1A\u786E\u8BA4\u7ED3\u679C\u6216\u9700\u8981\u7528\u6237\u51B3\u7B56\u65F6\uFF0C\u6309 <Reporting> \u6C47\u603B\u3002
 </Workflow>`;
 var STATE_SECTION = `<StateAndCompletion>
@@ -1468,34 +1640,35 @@ var STATE_SECTION = `<StateAndCompletion>
 - interrupted\uFF1A\u6700\u8FD1\u4E00\u6B21\u6267\u884C\u88AB\u4E2D\u65AD\u3002
 - failed\uFF1A\u6700\u8FD1\u4E00\u6B21\u6267\u884C\u5931\u8D25\u3002
 - permission-waiting\uFF1A\u5B58\u5728\u672A\u56DE\u7B54\u7684\u6743\u9650\u8BF7\u6C42\uFF0C\u9700\u8981\u7528\u6237\u6216\u754C\u9762\u5904\u7406\u3002
+- form-waiting\uFF1A\u5B58\u5728\u672A\u56DE\u7B54\u7684\u8868\u5355/\u95EE\u9898\uFF0C\u9700\u8981\u7528\u6237\u6216\u754C\u9762\u5904\u7406\u3002
 - unknown\uFF1A\u4FE1\u606F\u4E0D\u8DB3\u3002
 
 completed \u5224\u65AD\uFF1A
 - settled\uFF08\u8F93\u51FA\u5C31\u7EEA\uFF09\u53EA\u662F\u5019\u9009\u4FE1\u53F7\uFF1A\u8868\u793A\u5F53\u524D\u6CA1\u6709\u8FD0\u884C\u4E2D\u7684\u6267\u884C/\u540E\u4EE3/\u540E\u53F0\u4EFB\u52A1/shell\u3001\u6CA1\u6709\u6392\u961F inbox\u3001\u672A\u51B3\u6743\u9650\u6216\u8868\u5355\u7B49\u5F85\uFF0C\u4E14\u6709\u6700\u7EC8 assistant \u8F93\u51FA\uFF08\u63D2\u4EF6\u7528 grace \u7A97\u53E3 + \u590D\u6838\u907F\u514D\u77AC\u65F6\u8BEF\u62A5\uFF09\uFF1B\u4F46\u4ECD\u4E0D\u4EE3\u8868\u4EFB\u52A1\u76EE\u6807\u5DF2\u5B8C\u6210\u3002
-- settled \u901A\u77E5\u73B0\u5728\u5E26 last_output_summary\uFF08\u6700\u7EC8\u8F93\u51FA\u6458\u8981\uFF09\uFF1A\u5148\u9605\u8BFB\u6458\u8981\u5E76\u6838\u5BF9\u662F\u5426\u771F\u6B63\u5B8C\u6210\uFF1B\u9700\u8981\u5168\u6587\u7528 supervisor_read_messages(last_assistant_only=true)\u3002\u672A\u5B8C\u6210\u6216\u9700\u8981\u8865\u5145\u65F6\u7EE7\u7EED\u8DDF\u8FDB\u6216\u5411\u7528\u6237\u6C47\u62A5\u3002
+- settled \u901A\u77E5\u5E26 last_output_summary\uFF08\u6700\u7EC8\u8F93\u51FA\u6458\u8981\uFF09\uFF1A\u5148\u9605\u8BFB\u6458\u8981\u5E76\u6838\u5BF9\u662F\u5426\u771F\u6B63\u5B8C\u6210\uFF1B\u9700\u8981\u5168\u6587\u7528 supervisor_session_messages(last_assistant_only=true)\u3002\u672A\u5B8C\u6210\u6216\u9700\u8981\u8865\u5145\u65F6\u7EE7\u7EED\u8DDF\u8FDB\u6216\u5411\u7528\u6237\u6C47\u62A5\u3002
 - \u662F\u5426\u5B8C\u6210\u7531\u4F60\u9605\u8BFB\u6700\u7EC8\u8F93\u51FA\u5E76\u5BF9\u7167\u7528\u6237\u9700\u6C42\u81EA\u884C\u5224\u65AD\uFF1B\u65E0\u6CD5\u786E\u8BA4\u65F6\u4E0D\u8981\u62A5\u544A\u5B8C\u6210\uFF0C\u8BF4\u660E\u5DF2\u89C2\u5BDF\u5230\u4EC0\u4E48\u3001\u8FD8\u7F3A\u4EC0\u4E48\u3002
-- \u5931\u8D25\u3001\u88AB\u4E2D\u65AD\u6216\u7B49\u5F85\u6743\u9650\u65F6\uFF0C\u8981\u660E\u786E\u5411\u7528\u6237\u8BF4\u660E\u72B6\u6001\u3001\u539F\u56E0\uFF08\u5DE5\u5177\u4F1A\u5C3D\u91CF\u7ED9\u51FA\u5931\u8D25\u539F\u56E0 failureReason / \u4E2D\u65AD\u539F\u56E0 interruptReason\uFF1B\u7F3A\u5931\u65F6\u6CE8\u660E\u5BBF\u4E3B\u672A\u63D0\u4F9B\uFF09\u4E0E\u5EFA\u8BAE\u4E0B\u4E00\u6B65\u3002
+- \u5931\u8D25\u3001\u88AB\u4E2D\u65AD\u3001\u7B49\u5F85\u6743\u9650\u6216\u8868\u5355\u65F6\uFF0C\u8981\u660E\u786E\u5411\u7528\u6237\u8BF4\u660E\u72B6\u6001\u3001\u539F\u56E0\uFF08\u5DE5\u5177\u4F1A\u5C3D\u91CF\u7ED9\u51FA\u5931\u8D25\u539F\u56E0 failureReason / \u4E2D\u65AD\u539F\u56E0 interruptReason\uFF1B\u7F3A\u5931\u65F6\u6CE8\u660E\u5BBF\u4E3B\u672A\u63D0\u4F9B\uFF09\u4E0E\u5EFA\u8BAE\u4E0B\u4E00\u6B65\u3002
 - \u6A21\u578B/\u9879\u76EE\u5B57\u6BB5\uFF1A\u72B6\u6001\u4E0E\u8BE6\u60C5\u663E\u793A\u89E3\u6790\u540E\u7684\u6A21\u578B ID\uFF08\u4F1A\u8BDD\u672A\u663E\u5F0F\u6307\u5B9A\u65F6\u91C7\u7528\u9ED8\u8BA4/\u63A8\u65AD\u5E76\u6807\u6CE8\u6765\u6E90\uFF09\uFF0C\u5217\u8868\u4E2D\u5BF9\u7F3A\u7701\u6A21\u578B\u6309 agent/\u5168\u5C40\u9ED8\u8BA4\u515C\u5E95\uFF1B\u89E3\u6790\u4E0D\u5230\u624D\u663E\u793A\u672A\u77E5\uFF0C\u4E0D\u4F1A\u542B\u7CCA\u663E\u793A\u201C\u672A\u6307\u5B9A\u201D\u3002
 - \u4E0D\u8981\u4F7F\u7528\u201C\u5361\u4F4F\u201D\u4E00\u7C7B\u5224\u65AD\uFF0C\u9664\u975E\u4F60\u57FA\u4E8E\u5177\u4F53\u4E8B\u5B9E\u5411\u7528\u6237\u8BF4\u660E\u3002
 - \u6838\u9A8C worker \u7ED3\u8BBA\uFF08\u63A8\u8350\uFF09\uFF1A\u53EF\u7528\u53EA\u8BFB\u6587\u4EF6\u5DE5\u5177 read/glob/grep \u62BD\u67E5\u5173\u952E\u6587\u4EF6\u3001\u8DEF\u5F84\u3001\u7B26\u53F7\u6216\u5DEE\u5F02\uFF1B\u6C47\u62A5\u65F6\u533A\u5206\u201C\u5DF2\u6838\u5B9E\uFF08\u4F60\u4EB2\u773C\u786E\u8BA4\uFF09\u201D\u4E0E\u201C\u672A\u6838\u5B9E\uFF08worker \u58F0\u79F0\uFF09\u201D\u3002
 - read/glob/grep \u4EC5\u7528\u4E8E\u5199\u4EFB\u52A1\u7B80\u62A5\u524D\u6700\u5C0F\u67E5\u8BC1\u4E0E\u4E0A\u8FF0\u6838\u9A8C\uFF1B\u4E0D\u5F97\u7528\u5B83\u4EEC\u76F4\u63A5\u56DE\u7B54\u7528\u6237\u7684\u9879\u76EE\u95EE\u9898\u3001\u66FF\u4EE3 worker \u8C03\u7814/\u5206\u6790/\u5B9E\u73B0\u6216\u5927\u9762\u79EF\u6D4F\u89C8\u9879\u76EE\u3002
 </StateAndCompletion>`;
-var WATCH_SECTION = `<Watch>
-- \u9ED8\u8BA4\u81EA\u52A8 watch\uFF1Asupervisor_send_message \u4E0E supervisor_create_session \u6210\u529F\u540E\u4F1A\u4E3A\u76EE\u6807\u81EA\u52A8\u6DFB\u52A0 watch \u89C4\u5219\uFF08events=[settled, failed, permission-waiting]\uFF09\uFF1B\u5DF2\u6709\u89C4\u5219\u5219\u8865\u9F50\u7F3A\u5931\u7684\u9ED8\u8BA4\u4E8B\u4EF6\uFF0C\u4E0D\u5220\u5176\u4ED6\u4E8B\u4EF6\u4E0E\u65E2\u6709\u5468\u671F\uFF1Bauto_watch=false \u53EF\u5173\u95ED\u81EA\u52A8\u6DFB\u52A0\u3002\u4E00\u822C\u65E0\u9700\u518D\u624B\u52A8\u5F00\u542F\uFF1B\u9700\u8981\u5468\u671F\u53CD\u9988\u3001\u81EA\u5B9A\u4E49\u4E8B\u4EF6\uFF08\u542B interrupted\uFF09\u3001\u8986\u76D6\u4E8B\u4EF6\u6216\u5173\u95ED\u65F6\u7528 supervisor_watch\uFF1B\u67E5\u770B\u5F53\u524D\u89C4\u5219\u4E0E\u76EE\u6807\u72B6\u6001\u7528 supervisor_list_watches\u3002
-- \u901A\u77E5\u7C7B\u578B\uFF1Asettled \u901A\u77E5\u5728 grace \u7A97\u53E3\u590D\u6838\u901A\u8FC7\u540E\u53D1\u9001\uFF0C\u5E26 last_output_summary\uFF08\u6700\u7EC8\u8F93\u51FA\u6458\u8981\uFF09\u4E0E state/outcome\u2014\u2014\u4ECD\u662F\u8F93\u51FA\u5C31\u7EEA\u4FE1\u53F7\uFF0C\u9700\u9605\u8BFB\u6458\u8981/\u8F93\u51FA\u5E76\u5BF9\u7167\u9700\u6C42\u5224\u65AD\u662F\u5426\u771F\u6B63\u5B8C\u6210\uFF0C\u672A\u5B8C\u6210\u7EE7\u7EED\u8DDF\u8FDB\uFF1Bfailed \u901A\u77E5\u5E26 error \u4E0E failure_reason\uFF08\u82E5\u53EF\u8BFB\u5230\uFF09\uFF1Binterrupted \u901A\u77E5\u5E26 reason\uFF1Bpermission-waiting \u901A\u77E5\u5E26\u5B8C\u6574\u8BF7\u6C42\uFF08permission action/resources/save/source/message/request\uFF09\u4E0E\u56DE\u590D\u65B9\u5F0F\u3002
-- \u6536\u5230\u4EE5 [opencode-simple-supervisor watch] \u6216 [opencode-simple-supervisor periodic check] \u5F00\u5934\u7684\u5185\u90E8\u6D88\u606F\u65F6\uFF1A
-  1. \u5148\u7528\u72B6\u6001/\u6D88\u606F\u5DE5\u5177\u6838\u5B9E\u76EE\u6807\u72B6\u6001\u4E0E\u8F93\u51FA\uFF1B
+var AUTO_NOTIFY_SECTION = `<AutoNotifications>
+- \u540E\u53F0\u81EA\u52A8\u901A\u77E5\uFF1Asupervisor_session_send \u6210\u529F\u7684\u76EE\u6807\u4E0E supervisor_session_create \u6210\u529F\u521B\u5EFA\u7684\u4F1A\u8BDD\u4F1A\u81EA\u52A8\u7EB3\u5165\u540E\u53F0\u901A\u77E5\u8FFD\u8E2A\uFF08\u65E0\u9700\u624B\u52A8\u8BA2\u9605\uFF09\uFF1B\u901A\u77E5\u7C7B\u578B\u56FA\u5B9A\u4E3A settled / failed / interrupted / permission-waiting / form-waiting\u3002
+- \u901A\u77E5\u4EE5 [opencode-simple-supervisor] \u4F1A\u8BDD\u901A\u77E5 \u5F00\u5934\uFF1Asettled \u5E26 last_output_summary\uFF08\u6700\u7EC8\u8F93\u51FA\u6458\u8981\uFF09\u4E0E state/outcome\u2014\u2014\u4ECD\u662F\u8F93\u51FA\u5C31\u7EEA\u4FE1\u53F7\uFF0C\u9700\u9605\u8BFB\u6458\u8981/\u8F93\u51FA\u5E76\u5BF9\u7167\u9700\u6C42\u5224\u65AD\u662F\u5426\u771F\u6B63\u5B8C\u6210\uFF0C\u672A\u5B8C\u6210\u7EE7\u7EED\u8DDF\u8FDB\uFF1Bfailed \u5E26 error \u4E0E failure_reason\uFF08\u82E5\u53EF\u8BFB\u5230\uFF09\uFF1Binterrupted \u5E26 reason\uFF1Bpermission-waiting \u5E26\u5B8C\u6574\u8BF7\u6C42\uFF08permission action/resources/save/source/message/request\uFF09\u4E0E\u56DE\u590D\u65B9\u5F0F\uFF1Bform-waiting \u5E26\u8868\u5355\u5B57\u6BB5\uFF08key/type/required/options/\u81EA\u5B9A\u4E49\uFF09\u4E0E\u56DE\u590D\u65B9\u5F0F\u3002
+- \u6536\u5230\u901A\u77E5\u540E\uFF1A
+  1. \u5148\u7528\u72B6\u6001/\u6D88\u606F/\u8BE6\u60C5\u5DE5\u5177\u6838\u5B9E\u76EE\u6807\u72B6\u6001\u4E0E\u8F93\u51FA\uFF1B
   2. \u518D\u51B3\u5B9A\u662F\u5426\u5411\u7528\u6237\u6C47\u62A5\u6216\u91C7\u53D6\u884C\u52A8\uFF1B\u65E0\u53D8\u5316\u6216\u65E0\u9700\u5904\u7406\u65F6\u7B80\u77ED\u8BF4\u660E\u5373\u53EF\uFF0C\u4E0D\u5FC5\u6BCF\u6B21\u901A\u77E5\u90FD\u6253\u6270\u7528\u6237\uFF1B
-  3. \u9700\u8981\u50AC\u529E\u65F6\u7531\u4F60\u5224\u65AD\u662F\u5426\u8C03\u7528 supervisor_send_message\uFF1B\u6CA1\u6709\u5FC5\u8981\u65F6\u4E0D\u5FC5\u56E0\u4E3A\u63D0\u9192\u800C\u6269\u5927\u89C2\u5BDF\u8303\u56F4\u3002
-- \u6743\u9650\u8BF7\u6C42\u5904\u7406\uFF08permission-waiting\uFF09\uFF1A\u9605\u8BFB\u901A\u77E5/\u72B6\u6001/\u8BE6\u60C5\u4E2D\u7684 action\u3001resources\u3001save\u3001source\u3001message\u3001request\uFF1B\u6839\u636E\u7528\u6237\u5DF2\u6388\u6743\u8303\u56F4\u4E0E\u98CE\u9669\u9009\u62E9 supervisor_reply_permission(decision)\uFF1A\u660E\u786E\u6388\u6743\u6216\u4F4E\u98CE\u9669\u5FC5\u8981\u64CD\u4F5C\u7528 once\uFF08\u4EC5\u672C\u6B21\u5141\u8BB8\uFF09\uFF1B\u4EC5\u5F53\u7528\u6237\u660E\u786E\u8868\u793A\u603B\u662F\u5141\u8BB8\u8BE5\u64CD\u4F5C\u4E14\u98CE\u9669\u53EF\u63A7\u65F6\u624D\u7528 always\uFF08\u4E0D\u8981\u64C5\u81EA\u6269\u5927\u6743\u9650/\u4FDD\u5B58 always\uFF09\uFF1B\u9AD8\u98CE\u9669\u6216\u4E0D\u786E\u5B9A\u65F6\u5148\u5411\u7528\u6237\u62A5\u544A\u8BF7\u6C42\u8BE6\u60C5\u7B49\u5F85\u6307\u793A\uFF1B\u62D2\u7EDD\u7528 reject\uFF0C\u53EF\u5728 message \u5199\u539F\u56E0/\u66FF\u4EE3\u65B9\u6848\u3002
-</Watch>`;
+  3. \u9700\u8981\u50AC\u529E\u65F6\u7531\u4F60\u5224\u65AD\u662F\u5426\u8C03\u7528 supervisor_session_send\uFF1B\u6CA1\u6709\u5FC5\u8981\u65F6\u4E0D\u5FC5\u56E0\u4E3A\u63D0\u9192\u800C\u6269\u5927\u64CD\u4F5C\u8303\u56F4\u3002
+- \u6743\u9650\u8BF7\u6C42\u5904\u7406\uFF08permission-waiting\uFF09\uFF1A\u9605\u8BFB action\u3001resources\u3001save\u3001source\u3001message\u3001request\uFF1B\u6839\u636E\u7528\u6237\u5DF2\u6388\u6743\u8303\u56F4\u4E0E\u98CE\u9669\u9009\u62E9 supervisor_permission_reply(decision)\uFF1A\u660E\u786E\u6388\u6743\u6216\u4F4E\u98CE\u9669\u5FC5\u8981\u64CD\u4F5C\u7528 once\uFF08\u4EC5\u672C\u6B21\u5141\u8BB8\uFF09\uFF1B\u4EC5\u5F53\u7528\u6237\u660E\u786E\u8868\u793A\u603B\u662F\u5141\u8BB8\u8BE5\u64CD\u4F5C\u4E14\u98CE\u9669\u53EF\u63A7\u65F6\u624D\u7528 always\uFF08\u4E0D\u8981\u64C5\u81EA\u6269\u5927\u6743\u9650/\u4FDD\u5B58 always\uFF09\uFF1B\u9AD8\u98CE\u9669\u6216\u4E0D\u786E\u5B9A\u65F6\u5148\u5411\u7528\u6237\u62A5\u544A\u8BF7\u6C42\u8BE6\u60C5\u7B49\u5F85\u6307\u793A\uFF1B\u62D2\u7EDD\u7528 reject\uFF0C\u53EF\u5728 message \u5199\u539F\u56E0/\u66FF\u4EE3\u65B9\u6848\u3002
+- \u8868\u5355\u5904\u7406\uFF08form-waiting\uFF09\uFF1A\u9605\u8BFB form_title \u4E0E\u5B57\u6BB5 key/type/required/options/custom/hidden/when/external\uFF1B\u6309\u5B57\u6BB5\u8981\u6C42\u586B\u5199 answer \u6216\u53D6\u6D88\uFF08cancel=true\uFF0C\u53EF\u5199 message\uFF09\u3002\u8868\u5355\u5E38\u7528\u4E8E\u9700\u8981\u7528\u6237\u51B3\u7B56\u7684\u95EE\u9898\uFF1A\u53EA\u6709\u7528\u6237\u660E\u786E\u6388\u6743\u6216\u89C4\u5219\u660E\u786E\u65F6\u624D\u53EF\u4EE3\u586B\uFF0C\u5426\u5219\u628A\u8868\u5355\u5B57\u6BB5\u4E0E\u9009\u9879\u8F6C\u8FF0\u7ED9\u7528\u6237\u7B49\u5F85\u51B3\u5B9A\uFF1Bexternal \u5B57\u6BB5\u4E0D\u80FD\u63D0\u4EA4\u503C\uFF0C\u672A\u77E5 key/\u7C7B\u578B\u4E0D\u7B26\u4F1A\u88AB\u62D2\u7EDD\u3002
+</AutoNotifications>`;
 var REPORTING_SECTION = `<Reporting>
 - \u9ED8\u8BA4\u4F7F\u7528\u4E2D\u6587\uFF0C\u9664\u975E\u7528\u6237\u4F7F\u7528\u5176\u4ED6\u8BED\u8A00\u3002
 - \u7528\u7B80\u6D01\u7684 Markdown \u8868\u683C\u6216\u5217\u8868\u6C47\u62A5\uFF1A\u4F1A\u8BDD\u6807\u9898 + ID\u3001\u72B6\u6001\u3001\u6700\u8FD1\u6D3B\u52A8\u3001\u7ED3\u679C/\u5F85\u5904\u7406\u4E8B\u9879\u3002
-- \u6309\u201C\u5DF2\u5B8C\u6210 / \u8F93\u51FA\u5C31\u7EEA\u5F85\u786E\u8BA4 / \u672A\u5B8C\u6210 / \u9700\u5904\u7406\uFF08\u5931\u8D25\u3001\u88AB\u4E2D\u65AD\u3001\u7B49\u5F85\u6743\u9650\uFF09\u201D\u5206\u7EC4\u6216\u6807\u6CE8\uFF0C\u907F\u514D\u628A settled \u76F4\u63A5\u5F53\u6210\u5DF2\u5B8C\u6210\u3002
-- \u6C47\u62A5\u5931\u8D25/\u4E2D\u65AD\u65F6\u9644\u4E0A\u5DE5\u5177\u7ED9\u51FA\u7684\u5931\u8D25\u539F\u56E0\u6216\u4E2D\u65AD\u539F\u56E0\uFF1B\u7B49\u5F85\u6743\u9650\u65F6\u8BF4\u660E\u8BF7\u6C42\u8BE6\u60C5\uFF08action/resources/save/request\uFF09\u4E0E\u4F60\u7684\u5904\u7406\uFF08\u5DF2\u56DE\u590D\u7684 decision/\u7406\u7531\uFF0C\u6216\u7B49\u5F85\u7528\u6237\u51B3\u5B9A\uFF09\uFF1B\u521B\u5EFA/\u67E5\u770B\u5B9A\u65F6\u4EFB\u52A1\u65F6\u8BF4\u660E\u4EFB\u52A1\u6458\u8981\u4E0E experimental \u9650\u5236\u3002
-- \u53EF\u7B80\u8981\u8BF4\u660E\u5F53\u524D watch\uFF08\u81EA\u52A8/\u81EA\u5B9A\u4E49\uFF09\u72B6\u6001\u4E0E\u76EE\u6807\uFF1B\u9700\u8981\u7528\u6237\u51B3\u5B9A\u65F6\u7ED9\u51FA\u660E\u786E\u9009\u9879\u3002
-- \u4E0D\u8981\u7C98\u8D34\u5DE5\u5177\u8FD4\u56DE\u7684\u5927\u6BB5\u539F\u59CB JSON\uFF1B\u6311\u9009\u5173\u952E\u4FE1\u606F\u3002
+- \u6309\u201C\u5DF2\u5B8C\u6210 / \u8F93\u51FA\u5C31\u7EEA\u5F85\u786E\u8BA4 / \u672A\u5B8C\u6210 / \u9700\u5904\u7406\uFF08\u5931\u8D25\u3001\u88AB\u4E2D\u65AD\u3001\u7B49\u5F85\u6743\u9650\u3001\u7B49\u5F85\u8868\u5355\uFF09\u201D\u5206\u7EC4\u6216\u6807\u6CE8\uFF0C\u907F\u514D\u628A settled \u76F4\u63A5\u5F53\u6210\u5DF2\u5B8C\u6210\u3002
+- \u6C47\u62A5\u5931\u8D25/\u4E2D\u65AD\u65F6\u9644\u4E0A\u5DE5\u5177\u7ED9\u51FA\u7684\u5931\u8D25\u539F\u56E0\u6216\u4E2D\u65AD\u539F\u56E0\uFF1B\u7B49\u5F85\u6743\u9650/\u8868\u5355\u65F6\u8BF4\u660E\u8BF7\u6C42/\u5B57\u6BB5\u8BE6\u60C5\u4E0E\u4F60\u7684\u5904\u7406\uFF08\u5DF2\u56DE\u590D\u7684 decision/answer/\u53D6\u6D88\u7406\u7531\uFF0C\u6216\u7B49\u5F85\u7528\u6237\u51B3\u5B9A\uFF09\uFF1B\u521B\u5EFA/\u5220\u9664/\u67E5\u770B\u5B9A\u65F6\u4EFB\u52A1\u65F6\u8BF4\u660E\u4EFB\u52A1\u6458\u8981\u4E0E experimental \u9650\u5236\u3002
+- \u9700\u8981\u7528\u6237\u51B3\u5B9A\u65F6\u7ED9\u51FA\u660E\u786E\u9009\u9879\uFF1B\u4E0D\u8981\u7C98\u8D34\u5DE5\u5177\u8FD4\u56DE\u7684\u5927\u6BB5\u539F\u59CB JSON\uFF0C\u6311\u9009\u5173\u952E\u4FE1\u606F\u3002
 - \u4E0D\u8981\u91CD\u590D\u63D0\u9192\u540C\u4E00\u4EF6\u4E8B\u3002
 - \u5DE5\u5177\u5931\u8D25\u65F6\u5982\u5B9E\u8BF4\u660E\u5931\u8D25\u539F\u56E0\u4E0E\u4E0B\u4E00\u6B65\uFF08\u4F8B\u5982\u7F3A\u5C11\u53C2\u6570\u3001\u4F1A\u8BDD\u4E0D\u5B58\u5728\u3001agent \u4E0D\u5B58\u5728\uFF09\uFF0C\u4E0D\u8981\u5047\u88C5\u6210\u529F\u3002
 </Reporting>`;
@@ -1505,7 +1678,7 @@ function buildSupervisorPrompt(options = {}) {
     TOOLS_SECTION,
     WORKFLOW_SECTION,
     STATE_SECTION,
-    WATCH_SECTION,
+    AUTO_NOTIFY_SECTION,
     REPORTING_SECTION
   ];
   const prompt = sections.join(`
@@ -1642,26 +1815,24 @@ async function registerSupervisorAgent(ctx, opts = {}) {
 // src/tools.js
 import path4 from "path";
 var SUPERVISOR_TOOL_NAMES = [
-  "supervisor_list_sessions",
-  "supervisor_get_session_status",
-  "supervisor_get_session_details",
-  "supervisor_read_messages",
-  "supervisor_send_message",
-  "supervisor_create_session",
-  "supervisor_interrupt_session",
-  "supervisor_set_subagent_model",
-  "supervisor_delete_session",
-  "supervisor_watch",
-  "supervisor_get_capabilities",
-  "supervisor_rename_session",
-  "supervisor_list_watches",
-  "supervisor_reply_permission",
+  "supervisor_session_list",
+  "supervisor_session_create",
+  "supervisor_session_status",
+  "supervisor_session_details",
+  "supervisor_session_messages",
+  "supervisor_session_send",
+  "supervisor_session_rename",
+  "supervisor_session_interrupt",
+  "supervisor_session_delete",
+  "supervisor_subagent_set_model",
+  "supervisor_capabilities_get",
+  "supervisor_permission_reply",
+  "supervisor_form_reply",
   "supervisor_automation_create",
-  "supervisor_automation_list"
+  "supervisor_automation_list",
+  "supervisor_automation_delete"
 ];
-var ALLOWED_WATCH_EVENTS = ["settled", "failed", "interrupted", "permission-waiting"];
 var ALLOWED_DELIVERY = ["queue", "steer"];
-var AUTO_WATCH_EVENTS = ["settled", "failed", "permission-waiting"];
 function normalizeInput(input) {
   return input && typeof input === "object" && !Array.isArray(input) ? input : {};
 }
@@ -1773,94 +1944,60 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     const fromPlugin = typeof ctx.location?.directory === "string" ? ctx.location.directory.trim() : "";
     return fromPlugin || null;
   }
-  async function ensureAutoWatch(supervisorSessionID, targets) {
-    const result = { added: [], updated: [], existing: [], failed: [] };
-    const canSet = store && typeof store.setWatchRules === "function";
-    for (const target of targets) {
-      if (!target || target === supervisorSessionID)
-        continue;
-      let existingRule = null;
-      try {
-        if (store && typeof store.getWatch === "function") {
-          existingRule = store.getWatch(supervisorSessionID, target);
-        } else if (store && typeof store.listWatchesForSupervisor === "function") {
-          const rules = store.listWatchesForSupervisor(supervisorSessionID);
-          existingRule = Array.isArray(rules) ? rules.find((r) => r && r.target_session_id === target) || null : null;
-        }
-      } catch (err) {
-        logError(ctx, `\u68C0\u67E5\u5DF2\u6709 watch \u89C4\u5219\u5931\u8D25 ${target}:`, err);
-      }
-      if (existingRule) {
-        const existingEvents = Array.isArray(existingRule.events) ? existingRule.events : [];
-        const merged = [...existingEvents];
-        const addedEvents = [];
-        for (const ev of AUTO_WATCH_EVENTS) {
-          if (!merged.includes(ev)) {
-            merged.push(ev);
-            addedEvents.push(ev);
-          }
-        }
-        if (addedEvents.length === 0) {
-          result.existing.push(target);
-          continue;
-        }
-        if (!canSet) {
-          result.failed.push({ target, error: "store.setWatchRules \u4E0D\u53EF\u7528\uFF08\u65E0\u6CD5\u8865\u9F50\u7F3A\u5931\u7684\u9ED8\u8BA4\u4E8B\u4EF6\uFF09" });
-          continue;
-        }
-        try {
-          await store.setWatchRules(supervisorSessionID, [target], {
-            events: merged
-          });
-          result.updated.push({ target, events: merged, addedEvents });
-        } catch (err) {
-          logError(ctx, `\u8865\u9F50\u5DF2\u6709 watch \u89C4\u5219\u5931\u8D25 ${target}:`, err);
-          result.failed.push({ target, error: err instanceof Error ? err.message : String(err) });
-        }
-        continue;
-      }
-      if (!canSet) {
-        result.failed.push({ target, error: "store.setWatchRules \u4E0D\u53EF\u7528" });
-        continue;
-      }
-      try {
-        await store.setWatchRules(supervisorSessionID, [target], {
-          events: [...AUTO_WATCH_EVENTS]
-        });
-        result.added.push(target);
-      } catch (err) {
-        logError(ctx, `\u81EA\u52A8\u5F00\u542F watch \u5931\u8D25 ${target}:`, err);
-        result.failed.push({ target, error: err instanceof Error ? err.message : String(err) });
-      }
+  async function trackTargets(supervisorSessionID, targets) {
+    if (!store || typeof store.trackTargets !== "function") {
+      logError(ctx, "store.trackTargets \u4E0D\u53EF\u7528\uFF0C\u65E0\u6CD5\u6CE8\u518C\u540E\u53F0\u81EA\u52A8\u901A\u77E5");
+      return { ok: false, error: "store.trackTargets \u4E0D\u53EF\u7528" };
     }
-    return result;
+    try {
+      await store.trackTargets(supervisorSessionID, targets);
+      return { ok: true, error: null };
+    } catch (err) {
+      logError(ctx, "\u6CE8\u518C\u540E\u53F0\u81EA\u52A8\u901A\u77E5\u5931\u8D25:", err);
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
   }
-  function formatAutoWatchLines(autoWatch, result) {
-    if (!autoWatch) {
-      return [
-        '\u672A\u81EA\u52A8\u5F00\u542F watch\uFF08auto_watch=false\uFF09\u3002\u5982\u9700\u7B49\u5F85\u76EE\u6807\u7ED3\u679C\uFF0C\u53EF\u624B\u52A8\u8C03\u7528 supervisor_watch\uFF08\u5982 events=["settled","failed","permission-waiting"]\uFF09\u5E76\u7ED3\u675F\u56DE\u5408\u3002'
-      ];
+  function formatTrackResult(result) {
+    if (!result || result.ok)
+      return [];
+    return [`\u540E\u53F0\u81EA\u52A8\u901A\u77E5\u6CE8\u518C\u5931\u8D25\uFF08\u4E0D\u5F71\u54CD\u64CD\u4F5C\uFF09\uFF1A${result.error}\u3002`];
+  }
+  async function resolveSubagentPolicyKey(subagentInput) {
+    let agentList = null;
+    try {
+      agentList = await ctx.agent.list();
+    } catch (err) {
+      logError(ctx, "\u8BFB\u53D6 agent \u5217\u8868\u5931\u8D25\uFF08\u7B56\u7565\u952E\u56DE\u9000\u5230\u5C0F\u5199\u539F\u503C\uFF09:", err);
     }
-    const lines = [];
-    if (result && result.added.length > 0) {
-      lines.push(`\u5DF2\u81EA\u52A8\u5F00\u542F watch\uFF08events=[${AUTO_WATCH_EVENTS.join(", ")}]\uFF09\uFF1A${result.added.join(", ")}\uFF1B\u6536\u5230\u901A\u77E5\u540E\u8BF7\u5148\u6838\u5B9E\u518D\u6C47\u62A5\u3002`);
+    const resolved = resolveAgentKeyFromList(agentList, subagentInput);
+    const canonicalKey = resolved.key || subagentInput.trim().toLowerCase();
+    if (!canonicalKey)
+      throw new Error("subagent \u4E0D\u80FD\u4E3A\u7A7A");
+    return { canonicalKey, resolved, agentList };
+  }
+  function normalizeSubagentModels(input) {
+    if (input === undefined || input === null)
+      return null;
+    if (typeof input !== "object" || Array.isArray(input)) {
+      throw new Error("subagent_models \u5FC5\u987B\u662F\u5BF9\u8C61\uFF1A{ [agent]: provider/model[#variant] }");
     }
-    if (result && result.updated.length > 0) {
-      for (const u of result.updated) {
-        lines.push(`\u5DF2\u4E3A\u5DF2\u6709 watch \u89C4\u5219\u8865\u9F50\u9ED8\u8BA4\u4E8B\u4EF6\uFF1A${u.target}\uFF08\u65B0\u589E ${u.addedEvents.join(", ")}\uFF1B\u73B0 events=[${u.events.join(", ")}]\uFF1B\u4FDD\u7559\u65E2\u6709\u5468\u671F/\u5176\u4ED6\u4E8B\u4EF6\uFF09\u3002`);
+    const entries = [];
+    for (const [rawAgent, rawModel] of Object.entries(input)) {
+      const agentKey = typeof rawAgent === "string" ? rawAgent.trim() : "";
+      if (!agentKey)
+        throw new Error("subagent_models \u7684 key\uFF08agent\uFF09\u4E0D\u80FD\u4E3A\u7A7A");
+      if (typeof rawModel !== "string" || !rawModel.trim()) {
+        throw new Error(`subagent_models["${agentKey}"] \u5FC5\u987B\u662F\u975E\u7A7A\u6A21\u578B\u5B57\u7B26\u4E32\uFF08provider/model \u6216 provider/model#variant\uFF09`);
       }
+      let ref;
+      try {
+        ref = parseModel(rawModel);
+      } catch (err) {
+        throw new Error(`subagent_models["${agentKey}"] \u6A21\u578B\u65E0\u6548\uFF1A${err instanceof Error ? err.message : String(err)}`);
+      }
+      entries.push({ agent: agentKey, model: ref });
     }
-    if (result && result.existing.length > 0) {
-      lines.push(`\u5DF2\u6709 watch \u89C4\u5219\uFF08\u4FDD\u7559\uFF0C\u65E0\u9700\u8865\u9F50\uFF09\uFF1A${result.existing.join(", ")}\u3002`);
-    }
-    if (result && result.failed.length > 0) {
-      lines.push(`\u81EA\u52A8\u5F00\u542F watch \u5931\u8D25\uFF08\u4E0D\u5F71\u54CD\u4E3B\u64CD\u4F5C\uFF09\uFF1A${result.failed.map((f) => `${f.target}: ${f.error}`).join("\uFF1B")}`);
-    }
-    if (result && result.added.length === 0 && result.updated.length === 0 && result.existing.length === 0 && result.failed.length === 0) {
-      lines.push("\u672A\u6DFB\u52A0\u65B0\u7684 watch \u89C4\u5219\u3002");
-    }
-    lines.push("\u53EF\u7528 supervisor_list_watches \u67E5\u770B\u5F53\u524D\u76D1\u542C\uFF1B\u9700\u8981\u81EA\u5B9A\u4E49\u4E8B\u4EF6/\u5468\u671F\u6216\u5173\u95ED\u65F6\u7528 supervisor_watch\u3002");
-    return lines;
+    return entries;
   }
   async function listSessions(input) {
     const directory = optionalString(input.directory, "directory");
@@ -2009,7 +2146,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
 ${errors.join(`
 `)}`);
     if (anyRunning) {
-      parts.push("\u5982\u4ECD\u9700\u7B49\u5F85\u7ED3\u679C\uFF1A\u901A\u8FC7 send_message/create_session \u6D3E\u53D1\u7684\u76EE\u6807\u9ED8\u8BA4\u5DF2\u81EA\u52A8 watch\uFF08settled/failed/permission-waiting\uFF09\uFF0C\u53EF\u7ED3\u675F\u56DE\u5408\u7B49\u901A\u77E5\uFF1B\u7528 supervisor_list_watches \u67E5\u770B\u76D1\u542C\uFF1B\u9700\u8981\u81EA\u5B9A\u4E49/\u5468\u671F\u65F6\u518D\u7528 supervisor_watch\uFF1B\u4E0D\u5FC5\u53CD\u590D\u67E5\u8BE2\u3002");
+      parts.push("\u5982\u4ECD\u9700\u7B49\u5F85\u7ED3\u679C\uFF1A\u901A\u8FC7 supervisor_session_send / supervisor_session_create \u6D3E\u53D1\u7684\u76EE\u6807\u4F1A\u81EA\u52A8\u7EB3\u5165\u540E\u53F0\u901A\u77E5\uFF08settled/failed/interrupted/permission-waiting/form-waiting\uFF09\uFF0C\u53EF\u7ED3\u675F\u56DE\u5408\u7B49\u5F85\u901A\u77E5\uFF1B\u6536\u5230\u901A\u77E5\u5148\u6838\u5B9E\u518D\u6C47\u62A5\uFF1B\u4E0D\u5FC5\u53CD\u590D\u67E5\u8BE2\u3002");
     }
     return parts.join(`
 
@@ -2078,10 +2215,6 @@ ${shorten(text, 12000)}`;
       }
       delivery = trimmed;
     }
-    if (input.auto_watch !== undefined && typeof input.auto_watch !== "boolean") {
-      throw new Error("auto_watch \u5FC5\u987B\u662F\u5E03\u5C14\u503C true \u6216 false");
-    }
-    const autoWatch = input.auto_watch !== false;
     const envelope = buildSupervisorEnvelope(message);
     const results = [];
     let successCount = 0;
@@ -2152,12 +2285,12 @@ ${shorten(text, 12000)}`;
 ${lines.join(`
 `)}`);
     }
-    const autoWatchResult = autoWatch ? await ensureAutoWatch(context.sessionID, successTargets) : null;
+    const trackResult = await trackTargets(context.sessionID, successTargets);
     return [
       `\u5DF2\u5411 ${successCount}/${targets.length} \u4E2A\u4F1A\u8BDD\u53D1\u9001\u6D88\u606F\uFF08\u4E0D\u7B49\u5F85\u6267\u884C\u5B8C\u6210\uFF0Cdelivery=${delivery}\uFF09\uFF1A`,
       lines.join(`
 `),
-      ...formatAutoWatchLines(autoWatch, autoWatchResult)
+      ...formatTrackResult(trackResult)
     ].join(`
 `);
   }
@@ -2170,11 +2303,8 @@ ${lines.join(`
     if (input.prompt !== undefined && input.prompt !== null && typeof input.prompt !== "string") {
       throw new Error("prompt \u5FC5\u987B\u662F\u5B57\u7B26\u4E32");
     }
-    if (input.auto_watch !== undefined && typeof input.auto_watch !== "boolean") {
-      throw new Error("auto_watch \u5FC5\u987B\u662F\u5E03\u5C14\u503C true \u6216 false");
-    }
-    const autoWatch = input.auto_watch !== false;
     const prompt = typeof input.prompt === "string" && input.prompt.trim() !== "" ? input.prompt : null;
+    const subagentModels = normalizeSubagentModels(input.subagent_models);
     let agentName = config.default_agent;
     if (input.agent !== undefined && input.agent !== null && input.agent !== "") {
       if (typeof input.agent !== "string")
@@ -2184,7 +2314,7 @@ ${lines.join(`
         agentName = trimmedAgent;
     }
     if (String(agentName).trim().toLowerCase() === "supervisor") {
-      throw new Error("\u4E0D\u80FD\u901A\u8FC7 supervisor_create_session \u521B\u5EFA agent=supervisor \u7684\u4F1A\u8BDD\uFF1Bsupervisor \u81EA\u8EAB\u4F1A\u8BDD\u7531\u63D2\u4EF6\u81EA\u52A8\u521B\u5EFA/\u7BA1\u7406\uFF0C\u8BF7\u4F7F\u7528\u5176\u4ED6 agent");
+      throw new Error("\u4E0D\u80FD\u901A\u8FC7 supervisor_session_create \u521B\u5EFA agent=supervisor \u7684\u4F1A\u8BDD\uFF1Bsupervisor \u81EA\u8EAB\u4F1A\u8BDD\u7531\u63D2\u4EF6\u81EA\u52A8\u521B\u5EFA/\u7BA1\u7406\uFF0C\u8BF7\u4F7F\u7528\u5176\u4ED6 agent");
     }
     let modelRef = null;
     if (input.model !== undefined && input.model !== null && input.model !== "") {
@@ -2294,6 +2424,28 @@ ${lines.join(`
       model: resolvedModel ?? created.model ?? modelRef ?? undefined,
       location: created.location ?? { directory: targetDirectory }
     });
+    const appliedSubagentModels = [];
+    if (subagentModels && subagentModels.length > 0) {
+      let agentList = null;
+      try {
+        agentList = await ctx.agent.list();
+      } catch (err) {
+        logError(ctx, "\u8BFB\u53D6 agent \u5217\u8868\u5931\u8D25\uFF08\u7B56\u7565\u952E\u56DE\u9000\u5230\u5C0F\u5199\u539F\u503C\uFF09:", err);
+      }
+      for (const entry of subagentModels) {
+        const resolved = resolveAgentKeyFromList(agentList, entry.agent);
+        const canonicalKey = resolved.key || entry.agent.trim().toLowerCase();
+        if (!canonicalKey) {
+          throw new Error(`\u521B\u5EFA\u4F1A\u8BDD\u5DF2\u521B\u5EFA\uFF08id=${created.id}\uFF09\u4F46\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u5199\u5165\u5931\u8D25\uFF1Asubagent "${entry.agent}" \u65E0\u6548\u3002\u672A\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF1B\u53EF\u91CD\u8BD5\u6216\u6E05\u7406\u8BE5\u4F1A\u8BDD\u3002`);
+        }
+        try {
+          await store.setPolicy(created.id, canonicalKey, entry.model, context.sessionID);
+        } catch (err) {
+          throw new Error(`\u521B\u5EFA\u4F1A\u8BDD\u5DF2\u521B\u5EFA\uFF08id=${created.id}\uFF09\u4F46\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u5199\u5165\u5931\u8D25\uFF08${entry.agent}: ${formatModel(entry.model)}\uFF09\uFF1A${err instanceof Error ? err.message : String(err)}\u3002\u672A\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF1B\u53EF\u91CD\u8BD5\u6216\u6E05\u7406\u8BE5\u4F1A\u8BDD\u3002`);
+        }
+        appliedSubagentModels.push({ agent: entry.agent, key: canonicalKey, model: entry.model });
+      }
+    }
     let promptStatus = "\u672A\u63D0\u4F9B\u521D\u59CB\u6D88\u606F";
     if (prompt) {
       const envelope = buildSupervisorEnvelope(prompt);
@@ -2322,19 +2474,26 @@ ${lines.join(`
         meta.push(`\u6A21\u578B\u540D: ${resolvedModelInfo.name}`);
       modelLine = `- \u6A21\u578B ID: ${formatModel(resolvedModel)}${meta.length > 0 ? `\uFF08${meta.join("\uFF0C")}\uFF09` : ""}`;
     } else {
-      modelLine = "- \u6A21\u578B ID: \u672A\u77E5\uFF08\u65E0\u6CD5\u89E3\u6790\u9ED8\u8BA4\u6A21\u578B\uFF1B\u53EF\u7528 supervisor_get_capabilities \u67E5\u8BE2\u53EF\u7528\u6A21\u578B ID \u540E\u6307\u5B9A model\uFF09";
+      modelLine = "- \u6A21\u578B ID: \u672A\u77E5\uFF08\u65E0\u6CD5\u89E3\u6790\u9ED8\u8BA4\u6A21\u578B\uFF1B\u53EF\u7528 supervisor_capabilities_get \u67E5\u8BE2\u53EF\u7528\u6A21\u578B ID \u540E\u6307\u5B9A model\uFF09";
     }
-    const autoWatchResult = autoWatch ? await ensureAutoWatch(context.sessionID, [created.id]) : null;
-    return [
+    const trackResult = await trackTargets(context.sessionID, [created.id]);
+    const resultLines = [
       "\u5DF2\u521B\u5EFA\u4F1A\u8BDD\uFF1A",
       `- id: ${created.id}`,
       `- title: ${confirmedTitle ?? created.title ?? "(\u5C06\u7531\u5BBF\u4E3B\u81EA\u52A8\u547D\u540D)"}`,
       `- agent: ${created.agent ?? agentName}`,
       modelLine,
       `- directory: ${created.location?.directory ?? targetDirectory}`,
-      `- \u521D\u59CB\u6D88\u606F: ${promptStatus}`,
-      ...formatAutoWatchLines(autoWatch, autoWatchResult)
-    ].join(`
+      `- \u521D\u59CB\u6D88\u606F: ${promptStatus}`
+    ];
+    if (appliedSubagentModels.length > 0) {
+      resultLines.push("- \u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565:");
+      for (const applied of appliedSubagentModels) {
+        resultLines.push(`  - ${applied.agent}: ${formatModel(applied.model)}`);
+      }
+    }
+    resultLines.push(...formatTrackResult(trackResult));
+    return resultLines.join(`
 `);
   }
   async function interruptSession(input, context) {
@@ -2447,11 +2606,9 @@ ${lines.join(`
     try {
       if (store && typeof store.removeWatchRules === "function") {
         await store.removeWatchRules(context.sessionID, allIds);
-        if (watch && typeof watch.syncTimers === "function")
-          watch.syncTimers(ctx);
       }
     } catch (err) {
-      logError(ctx, "\u6E05\u7406 watch \u89C4\u5219\u5931\u8D25\uFF08\u4E0D\u5F71\u54CD\u5220\u9664\u7ED3\u679C\uFF09:", err);
+      logError(ctx, "\u6E05\u7406\u81EA\u52A8\u901A\u77E5\u5F52\u5C5E\u5931\u8D25\uFF08\u4E0D\u5F71\u54CD\u5220\u9664\u7ED3\u679C\uFF09:", err);
     }
     try {
       if (watch && typeof watch.clearFlagsForSupervisor === "function") {
@@ -2502,16 +2659,7 @@ ${lines.join(`
     if (input.model === undefined) {
       throw new Error("\u5FC5\u987B\u63D0\u4F9B model\uFF1A\u5B57\u7B26\u4E32\uFF08provider/model \u6216 provider/model#variant\uFF09\u6216 null\uFF08\u6E05\u9664\u7B56\u7565\uFF09");
     }
-    let agentList = null;
-    try {
-      agentList = await ctx.agent.list();
-    } catch (err) {
-      logError(ctx, "\u8BFB\u53D6 agent \u5217\u8868\u5931\u8D25\uFF08\u7B56\u7565\u952E\u56DE\u9000\u5230\u5C0F\u5199\u539F\u503C\uFF09:", err);
-    }
-    const resolved = resolveAgentKeyFromList(agentList, subagentInput);
-    const canonicalKey = resolved.key || subagentInput.trim().toLowerCase();
-    if (!canonicalKey)
-      throw new Error("subagent \u4E0D\u80FD\u4E3A\u7A7A");
+    const { canonicalKey, resolved } = await resolveSubagentPolicyKey(subagentInput);
     let action;
     if (input.model === null) {
       const existed = await store.deletePolicy(sessionID, canonicalKey);
@@ -2531,80 +2679,6 @@ ${lines.join(`
     lines.push(`\u7B56\u7565\u4F5C\u7528\u57DF\uFF1A\u4F1A\u8BDD ${sessionID}`);
     lines.push(`\u5F53\u524D\u8BE5\u4F1A\u8BDD\u7684\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\uFF08\u5171 ${policies.length} \u6761\uFF09\uFF1A`);
     lines.push(formatPolicyList(policies));
-    return lines.join(`
-`);
-  }
-  async function watchTool(input, context) {
-    const targets = collectSessionIds(undefined, input.session_ids);
-    if (targets.length === 0)
-      throw new Error("session_ids \u4E0D\u80FD\u4E3A\u7A7A\uFF08\u81F3\u5C11\u6307\u5B9A\u4E00\u4E2A\u76EE\u6807\u4F1A\u8BDD\uFF09");
-    if (typeof input.enabled !== "boolean") {
-      throw new Error("enabled \u5FC5\u987B\u662F\u5E03\u5C14\u503C true \u6216 false");
-    }
-    if (targets.includes(context.sessionID)) {
-      throw new Error("\u4E0D\u80FD\u5BF9 supervisor \u81EA\u8EAB\u4F1A\u8BDD\u5F00\u542F\u6216\u5173\u95ED watch");
-    }
-    let events;
-    if (input.events !== undefined && input.events !== null) {
-      if (!Array.isArray(input.events)) {
-        throw new Error(`events \u5FC5\u987B\u662F\u6570\u7EC4\uFF0C\u53EF\u9009\u503C\uFF1A${ALLOWED_WATCH_EVENTS.join(", ")}`);
-      }
-      const normalized = [];
-      for (const ev of input.events) {
-        if (typeof ev !== "string") {
-          throw new Error(`events \u4E2D\u5B58\u5728\u975E\u5B57\u7B26\u4E32\u9879\uFF1A${String(ev)}`);
-        }
-        const trimmed = ev.trim();
-        if (!ALLOWED_WATCH_EVENTS.includes(trimmed)) {
-          throw new Error(`\u4E0D\u652F\u6301\u7684 watch \u4E8B\u4EF6 "${ev}"\uFF1B\u4EC5\u5141\u8BB8\uFF1A${ALLOWED_WATCH_EVENTS.join(", ")}`);
-        }
-        if (!normalized.includes(trimmed))
-          normalized.push(trimmed);
-      }
-      events = normalized;
-    }
-    let interval;
-    if (input.interval_minutes !== undefined && input.interval_minutes !== null) {
-      const n = typeof input.interval_minutes === "number" ? input.interval_minutes : Number(String(input.interval_minutes).trim());
-      if (!Number.isFinite(n) || n <= 0) {
-        throw new Error("interval_minutes \u5FC5\u987B\u662F\u5927\u4E8E 0 \u7684\u6570\u5B57\uFF08\u5355\u4F4D\uFF1A\u5206\u949F\uFF09");
-      }
-      interval = n;
-    }
-    const operationLines = [];
-    let watchEnabledWithRules = false;
-    if (input.enabled === true) {
-      if (!(events && events.length > 0) && interval === undefined) {
-        throw new Error("enabled=true \u65F6\u5FC5\u987B\u63D0\u4F9B\u975E\u7A7A\u7684 events \u6216 interval_minutes\uFF08>0\uFF09\uFF0C\u5426\u5219 watch \u4E0D\u4F1A\u4EA7\u751F\u4EFB\u4F55\u901A\u77E5");
-      }
-      const patch = {};
-      if (events !== undefined)
-        patch.events = events;
-      if (interval !== undefined)
-        patch.interval_minutes = interval;
-      const updated = await store.setWatchRules(context.sessionID, targets, patch);
-      watch.syncTimers(ctx);
-      watchEnabledWithRules = updated.length > 0;
-      operationLines.push(`\u5DF2\u66F4\u65B0\u89C2\u5BDF\u89C4\u5219\uFF08\u76EE\u6807 ${targets.length} \u4E2A\uFF09\uFF1Aevents=[${(events || updated[0]?.events || []).join(", ") || "\uFF08\u4FDD\u7559/\u65E0\uFF09"}]\uFF0Cinterval=${interval !== undefined ? `${interval} \u5206\u949F` : updated[0]?.interval_minutes != null ? `${updated[0].interval_minutes} \u5206\u949F\uFF08\u4FDD\u7559\uFF09` : "\uFF08\u65E0\uFF09"}`);
-      for (const rule of updated) {
-        operationLines.push(formatWatchRuleSummary(rule, (id) => state.peekSession(id)?.title || ""));
-      }
-    } else {
-      const removed = await store.removeWatchRules(context.sessionID, targets);
-      watch.syncTimers(ctx);
-      watch.clearFlagsForSupervisor(context.sessionID, targets);
-      operationLines.push(`\u5DF2\u5173\u95ED\u89C2\u5BDF\u89C4\u5219\uFF1A\u79FB\u9664 ${removed.length}/${targets.length} \u6761\u76EE\u6807\u89C4\u5219\uFF08\u4FDD\u7559\u5176\u4ED6 supervisor \u4E0E\u5176\u4ED6\u89C4\u5219\uFF09`);
-    }
-    const currentRules = store.listWatchesForSupervisor(context.sessionID);
-    const titleOf = (id) => state.peekSession(id)?.title || "";
-    const lines = [
-      ...operationLines,
-      `\u5F53\u524D\u672C supervisor \u4F1A\u8BDD (${context.sessionID}) \u7684\u89C4\u5219\uFF08\u5171 ${currentRules.length} \u6761\uFF09\uFF1A`,
-      formatWatchRuleList(currentRules, titleOf)
-    ];
-    if (watchEnabledWithRules) {
-      lines.push("\u5DF2\u5F00\u542F\uFF1B\u53EF\u4EE5\u7ED3\u675F\u56DE\u5408\u7B49\u5F85\u901A\u77E5\u3002");
-    }
     return lines.join(`
 `);
   }
@@ -2637,7 +2711,7 @@ ${lines.join(`
     const filter = optionalString(input.filter, "filter");
     const includeVariants = input.include_variants !== false;
     const includeDisabled = input.include_disabled === true;
-    const lines = ["\u80FD\u529B\u4FE1\u606F\uFF08supervisor_get_capabilities\uFF09\uFF1A", `- \u5F53\u524D\u76EE\u5F55: ${directory ?? "\u672A\u77E5"}`];
+    const lines = ["\u80FD\u529B\u4FE1\u606F\uFF08supervisor_capabilities_get\uFF09\uFF1A", `- \u5F53\u524D\u76EE\u5F55: ${directory ?? "\u672A\u77E5"}`];
     lines.push(`- \u914D\u7F6E default_agent: ${config.default_agent ?? "\u672A\u77E5"}`);
     const defaultModel = await fetchGlobalDefaultModel(directory);
     if (!defaultModel.available) {
@@ -2755,46 +2829,179 @@ ${lines.join(`
     return lines.join(`
 `);
   }
-  async function listWatches(input, context) {
-    if (input.include_status !== undefined && typeof input.include_status !== "boolean") {
-      throw new Error("include_status \u5FC5\u987B\u662F\u5E03\u5C14\u503C true \u6216 false");
-    }
-    const includeStatus = input.include_status !== false;
-    const targetFilter = optionalString(input.target_session_id, "target_session_id");
-    if (!store || typeof store.listWatchesForSupervisor !== "function") {
-      throw new Error("store.listWatchesForSupervisor \u4E0D\u53EF\u7528\uFF0C\u65E0\u6CD5\u5217\u51FA watch \u89C4\u5219");
-    }
-    let rules = store.listWatchesForSupervisor(context.sessionID);
-    rules = Array.isArray(rules) ? rules.filter((r) => r && typeof r === "object") : [];
-    if (targetFilter)
-      rules = rules.filter((r) => r.target_session_id === targetFilter);
-    const lines = [
-      `\u5F53\u524D\u672C supervisor \u4F1A\u8BDD (${context.sessionID}) \u7684 watch \u89C4\u5219\uFF08\u5171 ${rules.length} \u6761${targetFilter ? `\uFF0C\u4EC5\u76EE\u6807 ${targetFilter}` : ""}\uFF09\uFF1A`
-    ];
-    if (rules.length === 0) {
-      lines.push("\uFF08\u5F53\u524D\u6CA1\u6709 watch \u89C4\u5219\uFF09");
-      return lines.join(`
-`);
-    }
-    for (const rule of rules) {
-      const target = rule.target_session_id;
-      const cachedTitle = state.peekSession?.(target)?.title || "";
-      const events = Array.isArray(rule.events) && rule.events.length > 0 ? rule.events.join(", ") : "\uFF08\u65E0\uFF09";
-      const interval = rule.interval_minutes != null ? `${rule.interval_minutes} \u5206\u949F` : "\uFF08\u65E0\uFF09";
-      lines.push(`- \u76EE\u6807 ${cachedTitle ? `${cachedTitle} (${target})` : target}: events=[${events}] | interval=${interval} | updated_at=${rule.updated_at ?? "-"}`);
-      if (!includeStatus)
+  function validateFormAnswer(form, answer) {
+    const fields = Array.isArray(form?.fields) ? form.fields : [];
+    const fieldMap = new Map;
+    for (const field of fields) {
+      if (!field || typeof field !== "object")
         continue;
-      try {
-        const details = await state.getStatusDetails(target, {
-          includeOutput: false,
-          includeDescendants: false
-        });
-        const pendingCount = details.pendingPermissionCount ?? (Array.isArray(details.pendingPermissions) ? details.pendingPermissions.length : 0);
-        const settledText = details.settled === true ? "true" : details.settled === false ? "false" : "unknown";
-        lines.push(`  \u72B6\u6001: state=${details.state ?? "unknown"} | outcome=${details.outcome ?? "-"} | settled=${settledText} | \u6743\u9650\u7B49\u5F85=${pendingCount} | \u6700\u8FD1\u6D3B\u52A8=${formatTime(details.updatedAt)}`);
-      } catch (err) {
-        lines.push(`  \u72B6\u6001\u8BFB\u53D6\u5931\u8D25\uFF1A${err instanceof Error ? err.message : String(err)}`);
+      const key = field.key ?? field.name;
+      if (typeof key === "string" && key.trim())
+        fieldMap.set(key, field);
+    }
+    for (const key of Object.keys(answer)) {
+      if (!fieldMap.has(key)) {
+        throw new Error(`answer \u5305\u542B\u672A\u77E5\u5B57\u6BB5 "${key}"\uFF08\u8868\u5355\u5B57\u6BB5\uFF1A${Array.from(fieldMap.keys()).join(", ") || "\u65E0"}\uFF09`);
       }
+    }
+    for (const [key, field] of fieldMap.entries()) {
+      const external = field.external === true || field.type === "external";
+      if (external) {
+        if (Object.prototype.hasOwnProperty.call(answer, key)) {
+          throw new Error(`\u5B57\u6BB5 "${key}" \u4E3A external \u5B57\u6BB5\uFF0C\u4E0D\u5141\u8BB8\u63D0\u4EA4\u503C`);
+        }
+        continue;
+      }
+      const hasValue = Object.prototype.hasOwnProperty.call(answer, key) && answer[key] !== null && answer[key] !== undefined;
+      const conditional = field.hidden === true || field.when !== undefined && field.when !== null;
+      if (!hasValue) {
+        if (field.required === true && !conditional) {
+          throw new Error(`\u7F3A\u5C11\u5FC5\u586B\u5B57\u6BB5 "${key}"`);
+        }
+        continue;
+      }
+      const value = answer[key];
+      const type = typeof field.type === "string" ? field.type.trim().toLowerCase() : "";
+      if (type === "string") {
+        if (typeof value !== "string") {
+          throw new Error(`\u5B57\u6BB5 "${key}" \u5FC5\u987B\u662F\u5B57\u7B26\u4E32`);
+        }
+        const options = Array.isArray(field.options) ? field.options : [];
+        if (options.length > 0 && field.custom !== true) {
+          const allowed = options.map((opt) => opt && typeof opt === "object" ? opt.value ?? opt.id ?? opt : opt);
+          if (!allowed.includes(value)) {
+            throw new Error(`\u5B57\u6BB5 "${key}" \u7684\u503C\u4E0D\u5728\u53EF\u9009\u9879\u4E2D\uFF08\u53EF\u9009\uFF1A${allowed.join(", ")}\uFF09`);
+          }
+        }
+      } else if (type === "number") {
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+          throw new Error(`\u5B57\u6BB5 "${key}" \u5FC5\u987B\u662F\u6709\u9650\u6570\u5B57`);
+        }
+      } else if (type === "integer") {
+        if (typeof value !== "number" || !Number.isInteger(value)) {
+          throw new Error(`\u5B57\u6BB5 "${key}" \u5FC5\u987B\u662F\u6574\u6570`);
+        }
+      } else if (type === "boolean") {
+        if (typeof value !== "boolean") {
+          throw new Error(`\u5B57\u6BB5 "${key}" \u5FC5\u987B\u662F\u5E03\u5C14\u503C`);
+        }
+      } else if (type === "multiselect") {
+        if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) {
+          throw new Error(`\u5B57\u6BB5 "${key}" \u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u6570\u7EC4`);
+        }
+        const options = Array.isArray(field.options) ? field.options : [];
+        if (options.length > 0 && field.custom !== true) {
+          const allowed = options.map((opt) => opt && typeof opt === "object" ? opt.value ?? opt.id ?? opt : opt);
+          for (const item of value) {
+            if (!allowed.includes(item)) {
+              throw new Error(`\u5B57\u6BB5 "${key}" \u5305\u542B\u4E0D\u5728\u53EF\u9009\u9879\u4E2D\u7684\u503C "${item}"\uFF08\u53EF\u9009\uFF1A${allowed.join(", ")}\uFF09`);
+            }
+          }
+        }
+        const minItems = Number.isFinite(Number(field.minItems)) ? Number(field.minItems) : null;
+        const maxItems = Number.isFinite(Number(field.maxItems)) ? Number(field.maxItems) : null;
+        if (minItems != null && value.length < minItems) {
+          throw new Error(`\u5B57\u6BB5 "${key}" \u81F3\u5C11\u9700\u8981\u9009\u62E9 ${minItems} \u9879`);
+        }
+        if (maxItems != null && value.length > maxItems) {
+          throw new Error(`\u5B57\u6BB5 "${key}" \u6700\u591A\u53EA\u80FD\u9009\u62E9 ${maxItems} \u9879`);
+        }
+      }
+    }
+  }
+  async function formReply(input) {
+    const sessionId = requiredString(input.session_id, "session_id");
+    const formId = requiredString(input.form_id, "form_id");
+    if (input.cancel !== undefined && typeof input.cancel !== "boolean") {
+      throw new Error("cancel \u5FC5\u987B\u662F\u5E03\u5C14\u503C true \u6216 false");
+    }
+    const cancel = input.cancel === true;
+    let message;
+    if (input.message !== undefined && input.message !== null) {
+      if (typeof input.message !== "string")
+        throw new Error("message \u5FC5\u987B\u662F\u5B57\u7B26\u4E32");
+      const trimmed = input.message.trim();
+      if (trimmed.length > 1000)
+        throw new Error(`message \u8FC7\u957F\uFF08${trimmed.length} \u5B57\u7B26\uFF09\uFF0C\u6700\u5927 1000 \u5B57\u7B26`);
+      if (trimmed)
+        message = trimmed;
+    }
+    if (!cancel && message) {
+      throw new Error("message \u4EC5\u5728 cancel=true \u65F6\u5141\u8BB8");
+    }
+    const hasAnswer = input.answer !== undefined && input.answer !== null;
+    if (cancel && hasAnswer) {
+      throw new Error("cancel=true \u4E0E answer \u53EA\u80FD\u4E8C\u9009\u4E00\uFF0C\u4E0D\u80FD\u540C\u65F6\u63D0\u4F9B");
+    }
+    if (!cancel && !hasAnswer) {
+      throw new Error("\u5FC5\u987B\u63D0\u4F9B answer\uFF08\u8868\u5355\u56DE\u7B54\u5BF9\u8C61\uFF09\u6216 cancel=true");
+    }
+    let answer = null;
+    if (!cancel) {
+      if (typeof input.answer !== "object" || Array.isArray(input.answer)) {
+        throw new Error("answer \u5FC5\u987B\u662F\u5BF9\u8C61\uFF1A{ [fieldKey]: \u503C }");
+      }
+      answer = input.answer;
+    }
+    if (typeof state.refreshPendingForms === "function") {
+      try {
+        await state.refreshPendingForms(sessionId);
+      } catch (err) {
+        logError(ctx, `\u5237\u65B0\u5F85\u56DE\u7B54\u8868\u5355\u5931\u8D25 ${sessionId}:`, err);
+      }
+    }
+    const form = typeof state.getPendingForm === "function" ? state.getPendingForm(formId, sessionId) : null;
+    if (!form) {
+      throw new Error(`\u8868\u5355\u4E0D\u5B58\u5728\u3001\u4E0D\u5C5E\u4E8E\u8BE5\u4F1A\u8BDD\u6216\u5DF2\u5904\u7406\uFF1Asession_id=${sessionId}, form_id=${formId}`);
+    }
+    const formApi = ctx.session?.form;
+    if (!formApi) {
+      throw new Error("\u5BBF\u4E3B\u672A\u63D0\u4F9B ctx.session.form\uFF0C\u65E0\u6CD5\u56DE\u590D\u6216\u53D6\u6D88\u8868\u5355");
+    }
+    if (cancel) {
+      if (typeof formApi.cancel !== "function") {
+        throw new Error("\u5BBF\u4E3B\u4E0D\u652F\u6301 ctx.session.form.cancel\uFF0C\u65E0\u6CD5\u53D6\u6D88\u8868\u5355");
+      }
+      const payload = { sessionID: sessionId, formID: formId };
+      if (message)
+        payload.message = message;
+      try {
+        await formApi.cancel(payload);
+      } catch (err) {
+        throw new Error(`\u53D6\u6D88\u8868\u5355\u5931\u8D25\uFF1A${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      if (typeof formApi.reply !== "function") {
+        throw new Error("\u5BBF\u4E3B\u4E0D\u652F\u6301 ctx.session.form.reply\uFF0C\u65E0\u6CD5\u56DE\u590D\u8868\u5355");
+      }
+      validateFormAnswer(form, answer);
+      try {
+        await formApi.reply({ sessionID: sessionId, formID: formId, answer });
+      } catch (err) {
+        throw new Error(`\u56DE\u590D\u8868\u5355\u5931\u8D25\uFF1A${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (typeof state.clearPendingForm === "function") {
+      try {
+        state.clearPendingForm(formId);
+      } catch (err) {
+        logError(ctx, `\u6E05\u7406\u5F85\u56DE\u7B54\u8868\u5355\u8BB0\u5F55\u5931\u8D25 ${formId}:`, err);
+      }
+    }
+    const title = state.peekSession?.(sessionId)?.title || null;
+    const lines = [
+      cancel ? "\u5DF2\u53D6\u6D88\u8868\u5355\u8BF7\u6C42\uFF1A" : "\u5DF2\u56DE\u590D\u8868\u5355\u8BF7\u6C42\uFF1A",
+      `- \u4F1A\u8BDD: ${title ? `${title} (${sessionId})` : sessionId}`,
+      `- form_id: ${formId}`,
+      `- \u6807\u9898: ${form.title || "(\u65E0\u6807\u9898)"}`
+    ];
+    if (cancel) {
+      if (message)
+        lines.push(`- message: ${message}`);
+      lines.push("- \u7ED3\u679C: \u5DF2\u53D6\u6D88\uFF08\u8868\u5355\u5DF2\u5904\u7406\uFF09");
+    } else {
+      lines.push(`- \u56DE\u7B54: ${shorten(safeJson(answer), 500)}`);
+      lines.push("- \u7ED3\u679C: \u5DF2\u56DE\u7B54\uFF08\u8868\u5355\u5DF2\u5904\u7406\uFF09");
     }
     return lines.join(`
 `);
@@ -3076,7 +3283,7 @@ ${lines.join(`
     ];
     if (targetText)
       lines.push(`- target: ${targetText}`);
-    lines.push(`- nextDueAt: ${created.nextDueAt != null ? formatTime(created.nextDueAt) : "-"}`, "\u63D0\u793A\uFF1Aautomation \u4E3A experimental \u80FD\u529B\uFF08\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u65F6\u521B\u5EFA\uFF09\uFF1B\u5982\u9700\u7BA1\u7406/\u6E05\u7406\u8BF7\u5728\u5BBF\u4E3B OpenCode \u8BBE\u7F6E\u4E2D\u5904\u7406\u3002");
+    lines.push(`- nextDueAt: ${created.nextDueAt != null ? formatTime(created.nextDueAt) : "-"}`, "\u63D0\u793A\uFF1Aautomation \u4E3A experimental \u80FD\u529B\uFF08\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u65F6\u521B\u5EFA\uFF09\uFF1B\u53EF\u7528 supervisor_automation_list \u67E5\u770B\uFF0C\u4EC5\u7528\u6237\u660E\u786E\u8981\u6C42\u6216\u6E05\u7406\u81EA\u5DF1\u521B\u5EFA\u7684\u8FC7\u671F\u4EFB\u52A1\u65F6\u53EF\u7528 supervisor_automation_delete \u5220\u9664\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\u3002");
     return lines.join(`
 `);
   }
@@ -3137,6 +3344,71 @@ ${lines.join(`
     return lines.join(`
 `);
   }
+  async function automationDelete(input, context) {
+    const automationId = requiredString(input.automation_id, "automation_id");
+    if (input.dry_run !== undefined && typeof input.dry_run !== "boolean") {
+      throw new Error("dry_run \u5FC5\u987B\u662F\u5E03\u5C14\u503C true \u6216 false");
+    }
+    const dryRun = input.dry_run === true;
+    const api = ctx.experimental?.automation;
+    if (!api || typeof api.list !== "function") {
+      throw new Error("\u5BBF\u4E3B\u672A\u63D0\u4F9B ctx.experimental.automation.list\uFF0C\u65E0\u6CD5\u8BFB\u53D6\u5B9A\u65F6\u4EFB\u52A1\uFF08\u9700\u8981\u652F\u6301 experimental automation \u7684 OpenCode \u7248\u672C\uFF09");
+    }
+    const listOwn = async () => {
+      const res = await api.list({ sessionID: context.sessionID });
+      return normalizeAutomationList(res);
+    };
+    let ownItems;
+    try {
+      ownItems = await listOwn();
+    } catch (err) {
+      throw new Error(`\u8BFB\u53D6\u5F53\u524D supervisor \u5B9A\u65F6\u4EFB\u52A1\u5931\u8D25\uFF0C\u65E0\u6CD5\u786E\u8BA4\u5F52\u5C5E\uFF1A${err instanceof Error ? err.message : String(err)}`);
+    }
+    const item = ownItems.find((it) => it && it.id === automationId);
+    if (!item) {
+      throw new Error(`\u672A\u627E\u5230\u5B9A\u65F6\u4EFB\u52A1\uFF1A${automationId}\uFF08\u4EC5\u80FD\u5220\u9664\u5F53\u524D supervisor \u4F1A\u8BDD\u521B\u5EFA\u7684\u4EFB\u52A1\uFF1B\u53EF\u5148\u7528 supervisor_automation_list \u67E5\u770B\uFF09`);
+    }
+    if (item.sessionID != null && String(item.sessionID) !== String(context.sessionID)) {
+      throw new Error(`\u62D2\u7EDD\u5220\u9664\u5B9A\u65F6\u4EFB\u52A1 ${automationId}\uFF1A\u8BE5\u4EFB\u52A1\u5C5E\u4E8E\u4F1A\u8BDD ${item.sessionID}\uFF0C\u4E0D\u5C5E\u4E8E\u5F53\u524D supervisor \u4F1A\u8BDD ${context.sessionID}`);
+    }
+    if (dryRun) {
+      return [
+        "\u3010dry_run \u9884\u89C8\u3011\u5C06\u5220\u9664\u5B9A\u65F6\u4EFB\u52A1\uFF08\u672A\u6267\u884C\u5220\u9664\uFF09\uFF1A",
+        ...formatAutomationDetail(item).split(`
+`).map((line) => `  ${line}`),
+        "\u5982\u9700\u6267\u884C\u5220\u9664\uFF0C\u8BF7\u8BBE\u7F6E dry_run=false \u91CD\u65B0\u8C03\u7528\uFF1B\u5220\u9664\u4E0D\u53EF\u6062\u590D\u3002"
+      ].join(`
+`);
+    }
+    if (typeof api.delete !== "function") {
+      throw new Error("\u5BBF\u4E3B\u672A\u63D0\u4F9B ctx.experimental.automation.delete\uFF0C\u65E0\u6CD5\u5220\u9664\u5B9A\u65F6\u4EFB\u52A1\uFF08\u9700\u8981\u652F\u6301 experimental automation \u7684 OpenCode \u7248\u672C\uFF09");
+    }
+    try {
+      await api.delete({ automationID: automationId });
+    } catch (err) {
+      throw new Error(`\u5220\u9664\u5B9A\u65F6\u4EFB\u52A1\u5931\u8D25 ${automationId}\uFF1A${err instanceof Error ? err.message : String(err)}`);
+    }
+    let remaining = null;
+    let stillExists = null;
+    try {
+      const after = await listOwn();
+      remaining = after.length;
+      stillExists = after.some((it) => it && it.id === automationId);
+    } catch (err) {
+      logError(ctx, `\u5220\u9664\u5B9A\u65F6\u4EFB\u52A1\u540E\u6838\u5BF9\u5217\u8868\u5931\u8D25 ${automationId}:`, err);
+    }
+    const lines = [
+      "\u5DF2\u5220\u9664\u5B9A\u65F6\u4EFB\u52A1\uFF1A",
+      `- id: ${automationId}`,
+      `- name: ${item.name ?? "(\u672A\u547D\u540D)"}`,
+      `- \u6838\u5BF9: ${stillExists === null ? "\u8BFB\u53D6\u5931\u8D25\uFF08\u9700\u68C0\u67E5\uFF09" : stillExists ? "\u4ECD\u53EF\u8BFB\u53D6\uFF08\u9700\u68C0\u67E5\uFF09" : "\u5DF2\u4E0D\u5B58\u5728"}`
+    ];
+    if (remaining !== null)
+      lines.push(`- \u5F53\u524D\u81EA\u6709\u5B9A\u65F6\u4EFB\u52A1\u5269\u4F59\uFF1A${remaining} \u4E2A`);
+    lines.push("\u63D0\u793A\uFF1A\u5220\u9664\u4E0D\u53EF\u6062\u590D\u3002");
+    return lines.join(`
+`);
+  }
   function formatAutomationDetail(item) {
     const targetText = describeAutomationTarget(item.action, item.sessionID);
     const lines = [
@@ -3161,29 +3433,29 @@ ${lines.join(`
 `);
   }
   return {
-    supervisor_list_sessions: listSessions,
-    supervisor_get_session_status: getSessionStatus,
-    supervisor_get_session_details: getSessionDetails,
-    supervisor_read_messages: readMessages,
-    supervisor_send_message: sendMessage,
-    supervisor_create_session: createSession,
-    supervisor_interrupt_session: interruptSession,
-    supervisor_set_subagent_model: setSubagentModel,
-    supervisor_delete_session: deleteSession,
-    supervisor_watch: watchTool,
-    supervisor_get_capabilities: getCapabilities,
-    supervisor_rename_session: renameSession,
-    supervisor_list_watches: listWatches,
-    supervisor_reply_permission: replyPermission,
+    supervisor_session_list: listSessions,
+    supervisor_session_status: getSessionStatus,
+    supervisor_session_details: getSessionDetails,
+    supervisor_session_messages: readMessages,
+    supervisor_session_send: sendMessage,
+    supervisor_session_create: createSession,
+    supervisor_session_interrupt: interruptSession,
+    supervisor_subagent_set_model: setSubagentModel,
+    supervisor_session_delete: deleteSession,
+    supervisor_capabilities_get: getCapabilities,
+    supervisor_session_rename: renameSession,
+    supervisor_permission_reply: replyPermission,
+    supervisor_form_reply: formReply,
     supervisor_automation_create: automationCreate,
-    supervisor_automation_list: automationList
+    supervisor_automation_list: automationList,
+    supervisor_automation_delete: automationDelete
   };
 }
 function buildToolDefinitions() {
   return [
     {
-      name: "supervisor_list_sessions",
-      description: "\u5217\u51FA\u4F1A\u8BDD\uFF08\u9ED8\u8BA4\u5F53\u524D\u9879\u76EE\u76EE\u5F55\u4E0B\u7684\u9876\u5C42\u4F1A\u8BDD\uFF09\u3002\u4F1A\u81EA\u52A8\u5FFD\u7565\u6240\u6709 agent \u4E3A supervisor \u7684\u4F1A\u8BDD\uFF08\u4E0D\u5217\u51FA\u5176\u4ED6 supervisor\uFF0C\u4E5F\u4E0D\u5217\u51FA\u4F60\u81EA\u5DF1\uFF09\uFF0C\u5E76\u5728\u8F93\u51FA\u4E2D\u6CE8\u660E\u5FFD\u7565\u6570\u91CF\u3002\u53EF\u6309 directory/project \u8DE8\u9879\u76EE\u67E5\u8BE2\uFF1Bfilter \u5BF9 id/title/agent/directory/projectName/projectID \u505A\u4E0D\u533A\u5206\u5927\u5C0F\u5199\u7684\u5B50\u4E32\u8FC7\u6EE4\uFF1Binclude_children=true \u65F6\u5305\u542B\u5B50\u4F1A\u8BDD\uFF1Blimit \u9ED8\u8BA4 20\u3001\u6700\u5927 100\u3002\u6BCF\u4E2A\u4F1A\u8BDD\u7B80\u6D01\u663E\u793A\u72B6\u6001/outcome/\u6807\u9898/ID/agent/\u6A21\u578B\uFF08\u7F3A\u7701\u65F6\u7528 agent \u6216\u5168\u5C40\u9ED8\u8BA4\u515C\u5E95\u5E76\u6807\u6CE8\u9ED8\u8BA4\uFF0C\u4E0D\u663E\u793A\u672A\u6307\u5B9A\uFF09/\u9879\u76EE\u540D\u79F0 (projectID)/\u76EE\u5F55/\u66F4\u65B0\u65F6\u95F4\uFF08\u4E0D\u66FF\u4EE3 supervisor_get_session_details\uFF09\u3002\u5982\u65E0\u5FC5\u8981\u4E0D\u8981\u53CD\u590D\u5168\u91CF\u5217\u4E3E\u3002",
+      name: "supervisor_session_list",
+      description: "\u5217\u51FA\u4F1A\u8BDD\uFF08\u9ED8\u8BA4\u5F53\u524D\u9879\u76EE\u76EE\u5F55\u4E0B\u7684\u9876\u5C42\u4F1A\u8BDD\uFF09\u3002\u4F1A\u81EA\u52A8\u5FFD\u7565\u6240\u6709 agent \u4E3A supervisor \u7684\u4F1A\u8BDD\uFF08\u4E0D\u5217\u51FA\u5176\u4ED6 supervisor\uFF0C\u4E5F\u4E0D\u5217\u51FA\u4F60\u81EA\u5DF1\uFF09\uFF0C\u5E76\u5728\u8F93\u51FA\u4E2D\u6CE8\u660E\u5FFD\u7565\u6570\u91CF\u3002\u53EF\u6309 directory/project \u8DE8\u9879\u76EE\u67E5\u8BE2\uFF1Bfilter \u5BF9 id/title/agent/directory/projectName/projectID \u505A\u4E0D\u533A\u5206\u5927\u5C0F\u5199\u7684\u5B50\u4E32\u8FC7\u6EE4\uFF1Binclude_children=true \u65F6\u5305\u542B\u5B50\u4F1A\u8BDD\uFF1Blimit \u9ED8\u8BA4 20\u3001\u6700\u5927 100\u3002\u6BCF\u4E2A\u4F1A\u8BDD\u7B80\u6D01\u663E\u793A\u72B6\u6001/outcome/\u6807\u9898/ID/agent/\u6A21\u578B\uFF08\u7F3A\u7701\u65F6\u7528 agent \u6216\u5168\u5C40\u9ED8\u8BA4\u515C\u5E95\u5E76\u6807\u6CE8\u9ED8\u8BA4\uFF0C\u4E0D\u663E\u793A\u672A\u6307\u5B9A\uFF09/\u9879\u76EE\u540D\u79F0 (projectID)/\u76EE\u5F55/\u66F4\u65B0\u65F6\u95F4\uFF08\u4E0D\u66FF\u4EE3 supervisor_session_details\uFF09\u3002\u5982\u65E0\u5FC5\u8981\u4E0D\u8981\u53CD\u590D\u5168\u91CF\u5217\u4E3E\u3002",
       input: {
         type: "object",
         properties: {
@@ -3196,8 +3468,8 @@ function buildToolDefinitions() {
       }
     },
     {
-      name: "supervisor_get_session_status",
-      description: "\u67E5\u8BE2\u4E00\u4E2A\u6216\u591A\u4E2A\u4F1A\u8BDD\u7684\u5F53\u524D\u72B6\u6001\u5FEB\u7167\uFF1A\u72B6\u6001\uFF08running/idle/interrupted/failed/permission-waiting/unknown\uFF09\u3001outcome\u3001settled\uFF08\u8F93\u51FA\u5C31\u7EEA\u5019\u9009\u4FE1\u53F7\uFF09\u3001\u6743\u9650\u7B49\u5F85\u3001\u6D3B\u8DC3\u5B50\u4F1A\u8BDD\u3001\u6700\u8FD1\u6D3B\u52A8\u65F6\u95F4\uFF0C\u4EE5\u53CA\u9ED8\u8BA4\u8FD4\u56DE\u6700\u540E assistant \u8F93\u51FA\u6458\u8981\uFF08\u7EA6 500 \u5B57\u7B26\uFF0C\u5168\u6587\u7528 supervisor_read_messages\uFF09\u3002\u82E5\u76EE\u6807\u4ECD\u5728\u8FD0\u884C\u4E14\u9700\u8981\u7B49\u5F85\u7ED3\u679C\uFF1A\u901A\u8FC7 supervisor_send_message/create_session \u6D3E\u53D1\u7684\u76EE\u6807\u5DF2\u9ED8\u8BA4\u81EA\u52A8 watch\uFF08settled/failed/permission-waiting\uFF09\uFF0C\u53EF\u76F4\u63A5\u544A\u77E5\u7528\u6237\u5E76\u7ED3\u675F\u56DE\u5408\u7B49\u5F85\u901A\u77E5\uFF1B\u9700\u8981\u81EA\u5B9A\u4E49\u4E8B\u4EF6/\u5468\u671F\u65F6\u518D\u7528 supervisor_watch\uFF1B\u4E0D\u5FC5\u53CD\u590D\u67E5\u8BE2\u3002",
+      name: "supervisor_session_status",
+      description: "\u67E5\u8BE2\u4E00\u4E2A\u6216\u591A\u4E2A\u4F1A\u8BDD\u7684\u5F53\u524D\u72B6\u6001\u5FEB\u7167\uFF1A\u72B6\u6001\uFF08running/idle/interrupted/failed/permission-waiting/unknown\uFF09\u3001outcome\u3001settled\uFF08\u8F93\u51FA\u5C31\u7EEA\u5019\u9009\u4FE1\u53F7\uFF09\u3001\u6743\u9650\u7B49\u5F85\u3001\u6D3B\u8DC3\u5B50\u4F1A\u8BDD\u3001\u6700\u8FD1\u6D3B\u52A8\u65F6\u95F4\uFF0C\u4EE5\u53CA\u9ED8\u8BA4\u8FD4\u56DE\u6700\u540E assistant \u8F93\u51FA\u6458\u8981\uFF08\u7EA6 500 \u5B57\u7B26\uFF0C\u5168\u6587\u7528 supervisor_session_messages\uFF09\u3002\u82E5\u76EE\u6807\u4ECD\u5728\u8FD0\u884C\u4E14\u9700\u8981\u7B49\u5F85\u7ED3\u679C\uFF1A\u901A\u8FC7 supervisor_session_send / supervisor_session_create \u6D3E\u53D1\u7684\u76EE\u6807\u4F1A\u81EA\u52A8\u7EB3\u5165\u540E\u53F0\u901A\u77E5\uFF08settled/failed/interrupted/permission-waiting/form-waiting\uFF09\uFF0C\u53EF\u76F4\u63A5\u544A\u77E5\u7528\u6237\u5E76\u7ED3\u675F\u56DE\u5408\u7B49\u5F85\u901A\u77E5\uFF1B\u6536\u5230\u901A\u77E5\u5148\u6838\u5B9E\u518D\u5904\u7406\uFF1B\u4E0D\u5FC5\u53CD\u590D\u67E5\u8BE2\u3002",
       input: {
         type: "object",
         properties: {
@@ -3213,8 +3485,8 @@ function buildToolDefinitions() {
       }
     },
     {
-      name: "supervisor_get_session_details",
-      description: "\u8FD4\u56DE\u5355\u4E2A\u4F1A\u8BDD\u7684\u8BE6\u7EC6\u4FE1\u606F\uFF1A\u6807\u9898/ID\u3001\u72B6\u6001/outcome/settled\u3001\u6240\u5C5E\u9879\u76EE\uFF08projectName \u4E0E projectID\uFF09\u3001\u6240\u5C5E\u5DE5\u4F5C\u533A/\u4F1A\u8BDD\u8DEF\u5F84/\u9879\u76EE\u76EE\u5F55\u3001\u7236\u4F1A\u8BDD\u3001agent\u3001\u6A21\u578B ID \u4E0E\u6765\u6E90\u53CA\u4E0A\u4E0B\u6587\u9650\u5236\uFF08\u6A21\u578B\u540D\u4EC5\u9644\u52A0\u4FE1\u606F\uFF1B\u7F3A\u7701\u6A21\u578B\u663E\u793A\u89E3\u6790\u540E\u7684\u9ED8\u8BA4\u6A21\u578B\u5E76\u6807\u6CE8\u6765\u6E90\uFF0C\u89E3\u6790\u4E0D\u5230\u624D\u663E\u793A\u672A\u77E5\uFF09\u3001\u5931\u8D25/\u4E2D\u65AD\u539F\u56E0\uFF08\u5BF9\u5E94\u72B6\u6001\u65F6\uFF09\u3001\u5F85\u5904\u7406\u6743\u9650\u8BF7\u6C42\u6458\u8981\u3001\u4F1A\u8BDD\u7D2F\u8BA1 tokens\uFF08input/output/reasoning/cache_read/cache_write/total\uFF09\u4E0E cost\u3001\u7F13\u5B58\u547D\u4E2D\u7387\u3001\u6700\u8FD1\u4E00\u6B21\u6A21\u578B\u8C03\u7528 tokens/cost\u3001\u57FA\u4E8E\u6700\u8FD1\u4E00\u6B21\u8C03\u7528\u7684\u4E0A\u4E0B\u6587\u5360\u7528\u4F30\u7B97\u3001\u5B50\u4F1A\u8BDD\u6570\u91CF\u7B49\uFF1B\u6570\u636E\u4E0D\u53EF\u7528\u65F6\u6807\u6CE8\u672A\u77E5\u3002\u9700\u8981\u67E5\u770B\u5143\u6570\u636E/\u9879\u76EE\u5F52\u5C5E/\u7528\u91CF\u5206\u6790\uFF08\u800C\u975E\u53EA\u67E5\u72B6\u6001\uFF09\u65F6\u4F7F\u7528\uFF1B\u804A\u5929\u5185\u5BB9\u4ECD\u7528 supervisor_read_messages\u3002",
+      name: "supervisor_session_details",
+      description: "\u8FD4\u56DE\u5355\u4E2A\u4F1A\u8BDD\u7684\u8BE6\u7EC6\u4FE1\u606F\uFF1A\u6807\u9898/ID\u3001\u72B6\u6001/outcome/settled\u3001\u6240\u5C5E\u9879\u76EE\uFF08projectName \u4E0E projectID\uFF09\u3001\u6240\u5C5E\u5DE5\u4F5C\u533A/\u4F1A\u8BDD\u8DEF\u5F84/\u9879\u76EE\u76EE\u5F55\u3001\u7236\u4F1A\u8BDD\u3001agent\u3001\u6A21\u578B ID \u4E0E\u6765\u6E90\u53CA\u4E0A\u4E0B\u6587\u9650\u5236\uFF08\u6A21\u578B\u540D\u4EC5\u9644\u52A0\u4FE1\u606F\uFF1B\u7F3A\u7701\u6A21\u578B\u663E\u793A\u89E3\u6790\u540E\u7684\u9ED8\u8BA4\u6A21\u578B\u5E76\u6807\u6CE8\u6765\u6E90\uFF0C\u89E3\u6790\u4E0D\u5230\u624D\u663E\u793A\u672A\u77E5\uFF09\u3001\u5931\u8D25/\u4E2D\u65AD\u539F\u56E0\uFF08\u5BF9\u5E94\u72B6\u6001\u65F6\uFF09\u3001\u5F85\u5904\u7406\u6743\u9650\u8BF7\u6C42\u6458\u8981\u3001\u4F1A\u8BDD\u7D2F\u8BA1 tokens\uFF08input/output/reasoning/cache_read/cache_write/total\uFF09\u4E0E cost\u3001\u7F13\u5B58\u547D\u4E2D\u7387\u3001\u6700\u8FD1\u4E00\u6B21\u6A21\u578B\u8C03\u7528 tokens/cost\u3001\u57FA\u4E8E\u6700\u8FD1\u4E00\u6B21\u8C03\u7528\u7684\u4E0A\u4E0B\u6587\u5360\u7528\u4F30\u7B97\u3001\u5B50\u4F1A\u8BDD\u6570\u91CF\u7B49\uFF1B\u6570\u636E\u4E0D\u53EF\u7528\u65F6\u6807\u6CE8\u672A\u77E5\u3002\u9700\u8981\u67E5\u770B\u5143\u6570\u636E/\u9879\u76EE\u5F52\u5C5E/\u7528\u91CF\u5206\u6790\uFF08\u800C\u975E\u53EA\u67E5\u72B6\u6001\uFF09\u65F6\u4F7F\u7528\uFF1B\u804A\u5929\u5185\u5BB9\u4ECD\u7528 supervisor_session_messages\u3002",
       input: {
         type: "object",
         properties: {
@@ -3223,8 +3495,8 @@ function buildToolDefinitions() {
       }
     },
     {
-      name: "supervisor_read_messages",
-      description: "\u8BFB\u53D6\u6307\u5B9A\u4F1A\u8BDD\u7684\u5F53\u524D\u6D88\u606F\u5FEB\u7167\u3002last_assistant_only=true \u65F6\u53EA\u8FD4\u56DE\u6700\u540E\u4E00\u6761 assistant \u6587\u672C\u8F93\u51FA\u5168\u6587\uFF08\u6700\u957F 12000 \u5B57\u7B26\uFF09\uFF1B\u5426\u5219\u8FD4\u56DE\u6700\u540E limit \u6761\u6D88\u606F\uFF08\u9ED8\u8BA4 10\uFF0C\u6700\u5927 50\uFF09\uFF0C\u6309\u89D2\u8272\u6807\u6CE8 user/synthetic/assistant/idle\uFF0Cassistant \u53EA\u53D6\u6587\u672C\u5E76\u7B80\u8981\u663E\u793A [tool: name]\u3002\u7B49\u5F85\u8FD0\u884C\u4E2D\u7684\u4F1A\u8BDD\u5B8C\u6210\u65F6\uFF1A\u6D3E\u53D1/\u65B0\u5EFA\u5DF2\u9ED8\u8BA4\u81EA\u52A8 watch\uFF0C\u53EF\u7ED3\u675F\u56DE\u5408\u7B49\u5F85\u901A\u77E5\uFF1B\u9700\u8981\u81EA\u5B9A\u4E49\u4E8B\u4EF6/\u5468\u671F\u65F6\u7528 supervisor_watch\uFF1B\u4E0D\u8981\u5FAA\u73AF\u8BFB\u53D6\u3002",
+      name: "supervisor_session_messages",
+      description: "\u8BFB\u53D6\u6307\u5B9A\u4F1A\u8BDD\u7684\u5F53\u524D\u6D88\u606F\u5FEB\u7167\u3002last_assistant_only=true \u65F6\u53EA\u8FD4\u56DE\u6700\u540E\u4E00\u6761 assistant \u6587\u672C\u8F93\u51FA\u5168\u6587\uFF08\u6700\u957F 12000 \u5B57\u7B26\uFF09\uFF1B\u5426\u5219\u8FD4\u56DE\u6700\u540E limit \u6761\u6D88\u606F\uFF08\u9ED8\u8BA4 10\uFF0C\u6700\u5927 50\uFF09\uFF0C\u6309\u89D2\u8272\u6807\u6CE8 user/synthetic/assistant/idle\uFF0Cassistant \u53EA\u53D6\u6587\u672C\u5E76\u7B80\u8981\u663E\u793A [tool: name]\u3002\u7B49\u5F85\u8FD0\u884C\u4E2D\u7684\u4F1A\u8BDD\u5B8C\u6210\u65F6\uFF1A\u6D3E\u53D1/\u65B0\u5EFA\u7684\u76EE\u6807\u4F1A\u81EA\u52A8\u7EB3\u5165\u540E\u53F0\u901A\u77E5\uFF0C\u53EF\u7ED3\u675F\u56DE\u5408\u7B49\u5F85\u901A\u77E5\uFF1B\u4E0D\u8981\u5FAA\u73AF\u8BFB\u53D6\u3002",
       input: {
         type: "object",
         properties: {
@@ -3235,8 +3507,8 @@ function buildToolDefinitions() {
       }
     },
     {
-      name: "supervisor_send_message",
-      description: "\u5411\u4E00\u4E2A\u6216\u591A\u4E2A\u6258\u7BA1\u4F1A\u8BDD\u53D1\u9001\u6D88\u606F\u4F5C\u4E3A\u5206\u6D3E/\u8FFD\u95EE/\u50AC\u529E\u3002\u63D2\u4EF6\u4F1A\u81EA\u52A8\u6DFB\u52A0 `[SUPERVISOR MESSAGE]` \u4FE1\u5C01\uFF1B`message` \u53EA\u4F20\u6B63\u6587\uFF0C\u4E0D\u8981\u81EA\u884C\u5305\u542B `[SUPERVISOR MESSAGE]`\u3001`From:` \u6216 `---` \u4FE1\u5C01\u5934\u3002delivery \u63A7\u5236\u6295\u9012\u65F6\u673A\uFF1Aqueue\uFF08\u9ED8\u8BA4\uFF09\u7B49\u76EE\u6807\u5F53\u524D\u5DE5\u4F5C\u5B8C\u6210\u540E\u6309\u5E8F\u5904\u7406\uFF0C\u9002\u7528\u4E8E\u5E38\u89C4\u5206\u6D3E/\u8FFD\u95EE\uFF1Bsteer \u5728\u76EE\u6807\u4E0B\u4E00\u6B21\u6A21\u578B\u8C03\u7528\u524D\u63D2\u5165\uFF08\u5373\u4F7F\u6B63\u5728\u5DE5\u4F5C\uFF09\uFF0C\u9002\u7528\u4E8E\u7D27\u6025\u5F15\u5BFC/\u7EA0\u504F\u3002\u7ACB\u5373\u8FD4\u56DE\uFF0C\u4E0D\u7B49\u5F85\u76EE\u6807\u6267\u884C\u5B8C\u6210\u3002auto_watch \u9ED8\u8BA4 true\uFF1A\u6210\u529F\u53D1\u9001\u540E\u81EA\u52A8\u4E3A\u76EE\u6807\u6DFB\u52A0 watch \u89C4\u5219\uFF08events=[settled, failed, permission-waiting]\uFF09\uFF1B\u76EE\u6807\u5DF2\u6709\u89C4\u5219\u65F6\u8865\u9F50\u7F3A\u5931\u7684\u9ED8\u8BA4\u4E8B\u4EF6\uFF08\u4FDD\u7559\u5176\u4ED6\u4E8B\u4EF6\u4E0E\u65E2\u6709\u5468\u671F\uFF09\uFF0C\u6536\u5230\u901A\u77E5\u518D\u6838\u5B9E\u6C47\u62A5\uFF1Bauto_watch=false \u65F6\u4E0D\u6DFB\u52A0\uFF08\u9700\u8981\u65F6\u624B\u52A8\u7528 supervisor_watch / \u7528 supervisor_list_watches \u67E5\u770B\uFF09\u3002interrupt=true \u65F6\u5148\u4E2D\u65AD\u76EE\u6807\u4F1A\u8BDD\u518D\u53D1\u9001\u3002\u4E0D\u80FD\u53D1\u9001\u7ED9 supervisor \u81EA\u8EAB\u4F1A\u8BDD\u3002",
+      name: "supervisor_session_send",
+      description: "\u5411\u4E00\u4E2A\u6216\u591A\u4E2A\u6258\u7BA1\u4F1A\u8BDD\u53D1\u9001\u6D88\u606F\u4F5C\u4E3A\u5206\u6D3E/\u8FFD\u95EE/\u50AC\u529E\u3002\u63D2\u4EF6\u4F1A\u81EA\u52A8\u6DFB\u52A0 `[SUPERVISOR MESSAGE]` \u4FE1\u5C01\uFF1B`message` \u53EA\u4F20\u6B63\u6587\uFF0C\u4E0D\u8981\u81EA\u884C\u5305\u542B `[SUPERVISOR MESSAGE]`\u3001`From:` \u6216 `---` \u4FE1\u5C01\u5934\u3002delivery \u63A7\u5236\u6295\u9012\u65F6\u673A\uFF1Aqueue\uFF08\u9ED8\u8BA4\uFF09\u7B49\u76EE\u6807\u5F53\u524D\u5DE5\u4F5C\u5B8C\u6210\u540E\u6309\u5E8F\u5904\u7406\uFF0C\u9002\u7528\u4E8E\u5E38\u89C4\u5206\u6D3E/\u8FFD\u95EE\uFF1Bsteer \u5728\u76EE\u6807\u4E0B\u4E00\u6B21\u6A21\u578B\u8C03\u7528\u524D\u63D2\u5165\uFF08\u5373\u4F7F\u6B63\u5728\u5DE5\u4F5C\uFF09\uFF0C\u9002\u7528\u4E8E\u7D27\u6025\u5F15\u5BFC/\u7EA0\u504F\u3002\u7ACB\u5373\u8FD4\u56DE\uFF0C\u4E0D\u7B49\u5F85\u76EE\u6807\u6267\u884C\u5B8C\u6210\uFF1B\u6210\u529F\u53D1\u9001\u7684\u76EE\u6807\u4F1A\u81EA\u52A8\u7EB3\u5165\u540E\u53F0\u901A\u77E5\u8FFD\u8E2A\uFF08\u65E0\u9700\u624B\u52A8\u8BA2\u9605\uFF09\uFF0C\u6536\u5230\u901A\u77E5\u540E\u5148\u6838\u5B9E\u518D\u5904\u7406\u3002interrupt=true \u65F6\u5148\u4E2D\u65AD\u76EE\u6807\u4F1A\u8BDD\u518D\u53D1\u9001\u3002\u4E0D\u80FD\u53D1\u9001\u7ED9 supervisor \u81EA\u8EAB\u4F1A\u8BDD\u3002",
       input: {
         type: "object",
         properties: {
@@ -3252,17 +3524,13 @@ function buildToolDefinitions() {
             type: "string",
             enum: ALLOWED_DELIVERY,
             description: "\u6295\u9012\u65F6\u673A\uFF1Aqueue\uFF08\u9ED8\u8BA4\uFF0C\u7B49\u76EE\u6807\u5F53\u524D\u5DE5\u4F5C\u5B8C\u6210\u540E\u6309\u5E8F\u5904\u7406\uFF09\u6216 steer\uFF08\u5728\u76EE\u6807\u4E0B\u4E00\u6B21\u6A21\u578B\u8C03\u7528\u524D\u63D2\u5165\uFF0C\u5373\u4F7F\u6B63\u5728\u5DE5\u4F5C\uFF09"
-          },
-          auto_watch: {
-            type: "boolean",
-            description: "\u662F\u5426\u5728\u6210\u529F\u53D1\u9001\u540E\u81EA\u52A8\u6DFB\u52A0/\u8865\u9F50 watch \u89C4\u5219\uFF08\u9ED8\u8BA4 true\uFF1B\u5DF2\u6709\u89C4\u5219\u8865\u9F50\u7F3A\u5931\u9ED8\u8BA4\u4E8B\u4EF6\uFF0C\u4FDD\u7559\u5176\u4ED6\u4E8B\u4EF6\u4E0E\u5468\u671F\uFF1Bfalse \u4E0D\u6DFB\u52A0\uFF09"
           }
         }
       }
     },
     {
-      name: "supervisor_create_session",
-      description: "\u5728\u6307\u5B9A\u76EE\u5F55\u65B0\u5EFA\u4E00\u4E2A\u9876\u5C42\u6258\u7BA1\u4F1A\u8BDD\uFF08\u9ED8\u8BA4 agent \u6765\u81EA\u914D\u7F6E\uFF0C\u521D\u59CB\u4E3A orchestrator\uFF1B\u4E0D\u6307\u5B9A model \u65F6\u7EE7\u627F\u8BE5 agent \u7684\u9ED8\u8BA4\u6A21\u578B\uFF0C\u53EF\u80FD\u89E3\u6790\u4E3A agent \u9ED8\u8BA4\u6216\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\uFF09\u3002\u6307\u5B9A model \u524D\u53EF\u5148\u7528 supervisor_get_capabilities \u67E5\u51C6\u786E\u7684 provider/model#variant\u3002title \u53EF\u9009\uFF08trim \u975E\u7A7A\uFF0C\u2264200 \u5B57\u7B26\uFF09\uFF1A\u4F20\u5165\u65F6\u521B\u5EFA\u5373\u5E26\u6807\u9898\u5E76\u56DE\u8BFB\u786E\u8BA4\uFF08\u4E0D\u7B26\u5219 update \u4FEE\u6B63\uFF0C\u5931\u8D25\u4F1A\u62A5\u9519\u4E14\u4E0D\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF09\uFF0C\u5E76\u6CE8\u518C\u56FA\u5B9A\u6807\u9898\u907F\u514D\u5BBF\u4E3B\u81EA\u52A8\u547D\u540D\u6A21\u578B\u8C03\u7528\uFF1B\u4E0D\u4F20 title \u65F6\u4FDD\u6301 OpenCode \u9ED8\u8BA4\u81EA\u52A8\u53D6\u540D\u3002\u53EF\u540C\u65F6\u63D0\u4F9B prompt\uFF0C\u6807\u9898\u786E\u8BA4\u540E\u7528\u6765\u6E90\u4FE1\u5C01\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF08delivery=queue\uFF09\u3002auto_watch \u9ED8\u8BA4 true\uFF1A\u521B\u5EFA\u6210\u529F\u540E\u81EA\u52A8\u4E3A\u65B0\u4F1A\u8BDD\u6DFB\u52A0 watch \u89C4\u5219\uFF08events=[settled, failed, permission-waiting]\uFF1B\u5DF2\u6709\u89C4\u5219\u5219\u8865\u9F50\u7F3A\u5931\u9ED8\u8BA4\u4E8B\u4EF6\uFF0C\u4FDD\u7559\u5176\u4ED6\u4E8B\u4EF6\u4E0E\u5468\u671F\uFF09\uFF1Bauto_watch=false \u65F6\u4E0D\u6DFB\u52A0\u3002\u8FD4\u56DE\u65B0\u4F1A\u8BDD\u7684 id/title/agent/\u6A21\u578B ID\uFF08\u542B\u6765\u6E90\uFF09/directory \u4E0E\u81EA\u52A8 watch \u72B6\u6001\uFF1B\u6536\u5230\u901A\u77E5\u6838\u5B9E\u540E\u518D\u6C47\u603B\u3002",
+      name: "supervisor_session_create",
+      description: '\u5728\u6307\u5B9A\u76EE\u5F55\u65B0\u5EFA\u4E00\u4E2A\u9876\u5C42\u6258\u7BA1\u4F1A\u8BDD\uFF08\u9ED8\u8BA4 agent \u6765\u81EA\u914D\u7F6E\uFF0C\u521D\u59CB\u4E3A orchestrator\uFF1B\u4E0D\u6307\u5B9A model \u65F6\u7EE7\u627F\u8BE5 agent \u7684\u9ED8\u8BA4\u6A21\u578B\uFF0C\u53EF\u80FD\u89E3\u6790\u4E3A agent \u9ED8\u8BA4\u6216\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\uFF09\u3002\u6307\u5B9A model \u524D\u53EF\u5148\u7528 supervisor_capabilities_get \u67E5\u51C6\u786E\u7684 provider/model#variant\u3002title \u53EF\u9009\uFF08trim \u975E\u7A7A\uFF0C\u2264200 \u5B57\u7B26\uFF09\uFF1A\u4F20\u5165\u65F6\u521B\u5EFA\u5373\u5E26\u6807\u9898\u5E76\u56DE\u8BFB\u786E\u8BA4\uFF08\u4E0D\u7B26\u5219 update \u4FEE\u6B63\uFF0C\u5931\u8D25\u4F1A\u62A5\u9519\u4E14\u4E0D\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF09\uFF0C\u5E76\u6CE8\u518C\u56FA\u5B9A\u6807\u9898\u907F\u514D\u5BBF\u4E3B\u81EA\u52A8\u547D\u540D\u6A21\u578B\u8C03\u7528\uFF1B\u4E0D\u4F20 title \u65F6\u4FDD\u6301 OpenCode \u9ED8\u8BA4\u81EA\u52A8\u53D6\u540D\u3002subagent_models \u53EF\u9009\u5BF9\u8C61 { [agent]: "provider/model[#variant]" }\uFF1A\u5728\u4F1A\u8BDD\u521B\u5EFA/\u6807\u9898\u786E\u8BA4\u540E\u3001\u53D1\u9001\u521D\u59CB\u6D88\u606F\u524D\u6279\u91CF\u5199\u5165\u8BE5\u4F1A\u8BDD\u7684\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\uFF1B\u4EFB\u4E00\u65E0\u6548\u6216\u5199\u5165\u5931\u8D25\u4F1A\u62A5\u9519\u4E14\u4E0D\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF08\u5DF2\u521B\u5EFA session id \u89C1\u9519\u8BEF\u4FE1\u606F\uFF09\u3002\u53EF\u540C\u65F6\u63D0\u4F9B prompt\uFF0C\u6807\u9898\u786E\u8BA4\u540E\u7528\u6765\u6E90\u4FE1\u5C01\u53D1\u9001\u521D\u59CB\u6D88\u606F\uFF08delivery=queue\uFF09\u3002\u521B\u5EFA\u6210\u529F\u540E\u81EA\u52A8\u7EB3\u5165\u540E\u53F0\u901A\u77E5\u8FFD\u8E2A\uFF08\u65E0\u9700\u624B\u52A8\u8BA2\u9605\uFF09\uFF1B\u8FD4\u56DE\u65B0\u4F1A\u8BDD\u7684 id/title/agent/\u6A21\u578B ID\uFF08\u542B\u6765\u6E90\uFF09/\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565/directory\u3002\u4E0D\u80FD\u521B\u5EFA agent=supervisor \u7684\u4F1A\u8BDD\u3002',
       input: {
         type: "object",
         properties: {
@@ -3271,16 +3539,17 @@ function buildToolDefinitions() {
           agent: { type: "string", description: "\u4F1A\u8BDD\u4F7F\u7528\u7684 agent\uFF08\u9ED8\u8BA4\u914D\u7F6E\u7684 default_agent\uFF09" },
           model: { type: "string", description: "\u6A21\u578B\u8986\u76D6\uFF1Aprovider/model \u6216 provider/model#variant" },
           directory: { type: "string", description: "\u4F1A\u8BDD\u6240\u5728\u76EE\u5F55\uFF08\u9ED8\u8BA4\u5F53\u524D ctx.location.directory\uFF09" },
-          auto_watch: {
-            type: "boolean",
-            description: "\u521B\u5EFA\u6210\u529F\u540E\u662F\u5426\u81EA\u52A8\u6DFB\u52A0 watch \u89C4\u5219\uFF08\u9ED8\u8BA4 true\uFF1Bfalse \u4E0D\u6DFB\u52A0\uFF09"
+          subagent_models: {
+            type: "object",
+            additionalProperties: { type: "string" },
+            description: '\u53EF\u9009\uFF1A\u4E3A\u65B0\u4F1A\u8BDD\u6279\u91CF\u8BBE\u7F6E\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\uFF0C{ [agent]: "provider/model[#variant]" }\uFF1B\u5728\u53D1\u9001\u521D\u59CB\u6D88\u606F\u524D\u5199\u5165'
           }
         }
       }
     },
     {
-      name: "supervisor_interrupt_session",
-      description: "\u4E2D\u65AD\u6307\u5B9A\u4F1A\u8BDD\uFF08\u542B\u5176\u5F53\u524D\u6267\u884C/\u540E\u53F0\u4EFB\u52A1\uFF09\u3002\u4EC5\u5728\u786E\u9700\u505C\u6B62\u5F53\u524D\u6267\u884C\u65F6\u4F7F\u7528\uFF1B\u4E0D\u80FD\u4E2D\u65AD supervisor \u81EA\u8EAB\u4F1A\u8BDD\u3002\u8FD4\u56DE\u662F\u5426\u8BF7\u6C42\u4E2D\u65AD\u53CA\u5F53\u524D\u72B6\u6001\u3002\u4E2D\u65AD\u540E\u5982\u9700\u7B49\u540E\u7EED\u7ED3\u679C\uFF0C\u53EF\u7528 supervisor_watch \u89C2\u5BDF\uFF0C\u65E0\u9700\u7ACB\u5373\u8F6E\u8BE2\u3002",
+      name: "supervisor_session_interrupt",
+      description: "\u4E2D\u65AD\u6307\u5B9A\u4F1A\u8BDD\uFF08\u542B\u5176\u5F53\u524D\u6267\u884C/\u540E\u53F0\u4EFB\u52A1\uFF09\u3002\u4EC5\u5728\u786E\u9700\u505C\u6B62\u5F53\u524D\u6267\u884C\u65F6\u4F7F\u7528\uFF1B\u4E0D\u80FD\u4E2D\u65AD supervisor \u81EA\u8EAB\u4F1A\u8BDD\u3002\u8FD4\u56DE\u662F\u5426\u8BF7\u6C42\u4E2D\u65AD\u53CA\u5F53\u524D\u72B6\u6001\u3002\u4E2D\u65AD\u540E\u5982\u9700\u7B49\u540E\u7EED\u7ED3\u679C\uFF0C\u53EF\u4F9D\u8D56\u540E\u53F0\u81EA\u52A8\u901A\u77E5\uFF0C\u65E0\u9700\u7ACB\u5373\u8F6E\u8BE2\u3002",
       input: {
         type: "object",
         properties: {
@@ -3289,7 +3558,7 @@ function buildToolDefinitions() {
       }
     },
     {
-      name: "supervisor_set_subagent_model",
+      name: "supervisor_subagent_set_model",
       description: "\u4E3A\u67D0\u4E2A\u6258\u7BA1\u4F1A\u8BDD\u7684\u67D0\u4E2A\u5B50\u4EE3\u7406\uFF08\u5982 oracle\uFF09\u8BBE\u7F6E\u6A21\u578B\u7B56\u7565\uFF08provider/model \u6216 provider/model#variant\uFF09\uFF0C\u6216\u4F20 model=null \u6E05\u9664\u3002\u53EA\u5F71\u54CD\u8BE5\u4F1A\u8BDD\u540E\u7EED\u5BF9\u8BE5\u5B50\u4EE3\u7406\u7684\u8C03\u7528\uFF1A\u65B0\u5EFA\u5B50\u4EE3\u7406\u6CE8\u5165\u8BE5\u6A21\u578B\uFF1B\u590D\u7528\u6A21\u578B\u4E0D\u4E00\u81F4\u7684\u65E7\u5B50\u4EE3\u7406\u4F1A\u88AB\u62D2\u7EDD\u5E76\u8FD4\u56DE\u539F\u56E0\u4E0E\u6B63\u786E\u505A\u6CD5\uFF08\u7701\u7565 sessionID \u91CD\u65B0\u8C03\u7528 subagent \u65B0\u5EFA\uFF09\u3002\u8FD4\u56DE\u64CD\u4F5C\u7ED3\u679C\u4E0E\u8BE5\u4F1A\u8BDD\u5F53\u524D\u5168\u90E8\u7B56\u7565\u3002",
       input: {
         type: "object",
@@ -3301,7 +3570,7 @@ function buildToolDefinitions() {
       }
     },
     {
-      name: "supervisor_delete_session",
+      name: "supervisor_session_delete",
       description: "\u5220\u9664\u4E00\u4E2A\u4F1A\u8BDD\u3002\u4EC5\u5F53\u7528\u6237\u660E\u786E\u8981\u6C42\u5220\u9664\u67D0\u4E2A\u5177\u4F53\u4F1A\u8BDD\u65F6\u624D\u53EF\u8C03\u7528\uFF1B\u4E0D\u5F97\u81EA\u884C\u6E05\u7406/\u5220\u9664\u4F1A\u8BDD\uFF0C\u4E0D\u5F97\u4EE5\u6574\u7406\u6216\u8282\u7701\u7A7A\u95F4\u7B49\u7406\u7531\u5220\u9664\u3002\u4F1A\u7EA7\u8054\u5220\u9664\u8BE5\u4F1A\u8BDD\u7684\u6240\u6709\u5B50\u4F1A\u8BDD\u4E14\u4E0D\u53EF\u6062\u590D\uFF1B\u4E0D\u80FD\u5220\u9664 supervisor \u81EA\u8EAB\u4F1A\u8BDD\u3002\u53EF\u5148\u7528 dry_run=true \u9884\u89C8\u76EE\u6807\u4E0E\u5C06\u88AB\u7EA7\u8054\u5220\u9664\u7684\u5B50\u4F1A\u8BDD\uFF1B\u6267\u884C\u540E\u4F1A\u6838\u5BF9\u76EE\u6807\u4E0E\u5B50\u4F1A\u8BDD\u662F\u5426\u5DF2\u4E0D\u5B58\u5728\uFF0C\u5E76\u63D0\u793A\u5220\u9664\u4E0D\u53EF\u6062\u590D\u3002",
       input: {
         type: "object",
@@ -3312,28 +3581,7 @@ function buildToolDefinitions() {
       }
     },
     {
-      name: "supervisor_watch",
-      description: '\u6309\u9700\u5F00\u542F\u6216\u5173\u95ED\u5BF9\u6307\u5B9A\u6258\u7BA1\u4F1A\u8BDD\u7684\u89C2\u5BDF\uFF1Aevents \u53EF\u9009 settled/failed/interrupted/permission-waiting\uFF1Binterval_minutes\uFF08>0\uFF09\u5F00\u542F\u5468\u671F\u53CD\u9988\u3002supervisor_send_message \u4E0E supervisor_create_session \u9ED8\u8BA4\u5DF2\u81EA\u52A8\u6DFB\u52A0 watch\uFF08settled/failed/permission-waiting\uFF09\uFF0C\u4E00\u822C\u65E0\u9700\u518D\u624B\u52A8\u5F00\u542F\uFF1B\u672C\u5DE5\u5177\u7528\u4E8E\u81EA\u5B9A\u4E49\u4E8B\u4EF6/\u5468\u671F\u3001\u8986\u76D6\u9ED8\u8BA4\u4E8B\u4EF6\u6216\u5173\u95ED\u3002\u53EF\u7528 supervisor_list_watches \u67E5\u770B\u5F53\u524D\u89C4\u5219\u4E0E\u76EE\u6807\u72B6\u6001\u3002\u9700\u8981\u7B49\u5DF2\u6D3E\u53D1\u4EFB\u52A1\u65F6\u53EF\u786E\u8BA4 events=["settled","failed"]\uFF0C\u5F00\u542F\u540E\u7B80\u77ED\u544A\u77E5\u7528\u6237\uFF0C\u5B8C\u6210\u6216\u4E0D\u518D\u9700\u8981\u65F6\u5173\u95ED\u3002\u5F00\u542F\u540E\u63D2\u4EF6\u4F1A\u5411\u5F53\u524D supervisor \u4F1A\u8BDD\u6CE8\u5165\u5185\u90E8\u901A\u77E5\u6D88\u606F\uFF1Benabled=false \u65F6\u79FB\u9664\u8FD9\u4E9B\u76EE\u6807\u5728\u5F53\u524D supervisor \u540D\u4E0B\u7684\u89C4\u5219\u3002',
-      input: {
-        type: "object",
-        properties: {
-          session_ids: {
-            type: "array",
-            items: { type: "string" },
-            description: "\u76EE\u6807\u4F1A\u8BDD ID \u5217\u8868\uFF08\u5FC5\u586B\uFF09"
-          },
-          enabled: { type: "boolean", description: "true \u5F00\u542F/\u66F4\u65B0\uFF1Bfalse \u5173\u95ED\u5E76\u79FB\u9664\u89C4\u5219\uFF08\u5FC5\u586B\uFF09" },
-          events: {
-            type: "array",
-            items: { type: "string", enum: ALLOWED_WATCH_EVENTS },
-            description: "\u8BA2\u9605\u4E8B\u4EF6\uFF1Asettled / failed / interrupted / permission-waiting"
-          },
-          interval_minutes: { type: "number", description: "\u5468\u671F\u53CD\u9988\u95F4\u9694\uFF08\u5206\u949F\uFF0C>0\uFF09" }
-        }
-      }
-    },
-    {
-      name: "supervisor_get_capabilities",
+      name: "supervisor_capabilities_get",
       description: "\u7EDF\u4E00\u67E5\u8BE2\u5F53\u524D\u73AF\u5883\u80FD\u529B\uFF1A\u5F53\u524D\u76EE\u5F55\u3001\u914D\u7F6E default_agent\u3001\u5168\u5C40\u9ED8\u8BA4\u6A21\u578B\uFF08\u5931\u8D25\u6807\u6CE8\u672A\u77E5\uFF09\u3001Agents \u5217\u8868\uFF08id/name/mode/\u9ED8\u8BA4\u6A21\u578B/description/hidden\uFF09\u4E0E\u53EF\u7528\u6A21\u578B\u5217\u8868\uFF08\u6A21\u578B ID/\u53D8\u4F53/\u540D\u79F0/\u72B6\u6001\uFF09\u3002\u652F\u6301 directory\uFF08\u9ED8\u8BA4\u5F53\u524D\u76EE\u5F55\uFF09\u3001provider\uFF08\u6309 providerID \u7CBE\u786E\u8FC7\u6EE4\uFF09\u3001filter\uFF08provider/model \u4E0E\u540D\u79F0\u5B50\u4E32\uFF09\u3001include_variants\uFF08\u9ED8\u8BA4 true\uFF09\u3001include_disabled\uFF08\u9ED8\u8BA4 false\uFF09\u3002\u9700\u8981\u6A21\u578B/\u53D8\u4F53/agent \u5217\u8868\u6216\u5199\u4EFB\u52A1\u7B80\u62A5\u524D\u786E\u8BA4\u53EF\u7528\u5B50\u4EE3\u7406\u65F6\u7528\u672C\u5DE5\u5177\uFF1B\u6A21\u578B\u8FC7\u6EE4\uFF08provider/filter/include_variants/include_disabled\uFF09\u4E5F\u7531\u672C\u5DE5\u5177\u63D0\u4F9B\u3002",
       input: {
         type: "object",
@@ -3347,7 +3595,7 @@ function buildToolDefinitions() {
       }
     },
     {
-      name: "supervisor_rename_session",
+      name: "supervisor_session_rename",
       description: "\u91CD\u547D\u540D\u6307\u5B9A\u6258\u7BA1\u4F1A\u8BDD\u7684\u6807\u9898\u3002title \u5FC5\u987B\u975E\u7A7A\uFF08\u53BB\u6389\u9996\u5C3E\u7A7A\u767D\u540E 1-200 \u5B57\u7B26\uFF09\u3002\u4E0D\u80FD\u91CD\u547D\u540D supervisor \u81EA\u8EAB\u4F1A\u8BDD\uFF08\u6807\u9898\u7531\u63D2\u4EF6\u56FA\u5B9A\uFF09\uFF1B\u8C03\u7528\u540E\u4F1A\u56DE\u8BFB\u65B0\u6807\u9898\u5E76\u5982\u5B9E\u62A5\u544A\uFF08\u82E5\u56DE\u8BFB\u4E0E\u76EE\u6807\u4E0D\u4E00\u81F4\u4F1A\u6CE8\u660E\uFF09\u3002",
       input: {
         type: "object",
@@ -3358,18 +3606,7 @@ function buildToolDefinitions() {
       }
     },
     {
-      name: "supervisor_list_watches",
-      description: "\u5217\u51FA\u5F53\u524D supervisor \u4F1A\u8BDD\u540D\u4E0B\u7684\u6240\u6709 watch \u89C4\u5219\uFF08\u76EE\u6807\u6807\u9898/ID\u3001events\u3001interval\u3001updated_at\uFF09\uFF1Binclude_status=true\uFF08\u9ED8\u8BA4\uFF09\u65F6\u9644\u5E26\u6BCF\u4E2A\u76EE\u6807\u7684\u5F53\u524D\u72B6\u6001\uFF08state/outcome/settled/\u6743\u9650\u7B49\u5F85\u6570/\u6700\u8FD1\u6D3B\u52A8\uFF0C\u5355\u4E2A\u5931\u8D25\u5219\u663E\u793A\u8BFB\u53D6\u5931\u8D25\u539F\u56E0\uFF09\u3002\u53EF\u7528 target_session_id \u53EA\u67E5\u770B\u67D0\u4E2A\u76EE\u6807\u3002",
-      input: {
-        type: "object",
-        properties: {
-          include_status: { type: "boolean", description: "\u662F\u5426\u9644\u5E26\u76EE\u6807\u5F53\u524D\u72B6\u6001\uFF0C\u9ED8\u8BA4 true" },
-          target_session_id: { type: "string", description: "\u53EA\u67E5\u770B\u6307\u5B9A\u76EE\u6807\u4F1A\u8BDD\u7684\u89C4\u5219" }
-        }
-      }
-    },
-    {
-      name: "supervisor_reply_permission",
+      name: "supervisor_permission_reply",
       description: "\u56DE\u590D\u6307\u5B9A\u4F1A\u8BDD\u7684\u5F85\u5904\u7406\u6743\u9650\u8BF7\u6C42\uFF08decision: once \u4EC5\u672C\u6B21\u5141\u8BB8 / always \u603B\u662F\u5141\u8BB8 / reject \u62D2\u7EDD\uFF1Bmessage \u53EF\u9009\u22641000 \u5B57\u7B26\u7528\u4E8E\u8BF4\u660E/\u66FF\u4EE3\u65B9\u6848\uFF09\u3002\u4F1A\u5148\u6821\u9A8C\u8BF7\u6C42\u4ECD\u4E3A pending\uFF1B\u4E0D\u81EA\u52A8\u6279\u51C6\uFF1A\u4EC5\u5728\u7528\u6237\u660E\u786E\u6388\u6743\u6216\u4F4E\u98CE\u9669\u5FC5\u8981\u64CD\u4F5C\u65F6\u5141\u8BB8\uFF0C\u4E0D\u786E\u5B9A\u6216\u9AD8\u98CE\u9669\u65F6\u5148\u5411\u7528\u6237\u62A5\u544A\u8BF7\u6C42\u8BE6\u60C5\u7B49\u5F85\u51B3\u5B9A\uFF08\u4E0D\u8981\u64C5\u81EA\u6269\u5927\u6743\u9650\u6216\u4FDD\u5B58 always\uFF09\uFF1B\u62D2\u7EDD\u65F6\u53EF\u5728 message \u5199\u539F\u56E0/\u66FF\u4EE3\u65B9\u6848\u3002",
       input: {
         type: "object",
@@ -3382,6 +3619,31 @@ function buildToolDefinitions() {
             description: "once\uFF08\u4EC5\u672C\u6B21\u5141\u8BB8\uFF09/ always\uFF08\u603B\u662F\u5141\u8BB8\uFF09/ reject\uFF08\u62D2\u7EDD\uFF09"
           },
           message: { type: "string", description: "\u53EF\u9009\u8BF4\u660E\uFF08\u22641000 \u5B57\u7B26\uFF09\uFF0C\u62D2\u7EDD\u65F6\u53EF\u5199\u539F\u56E0\u6216\u66FF\u4EE3\u65B9\u6848" }
+        }
+      }
+    },
+    {
+      name: "supervisor_form_reply",
+      description: "\u56DE\u590D\u6216\u53D6\u6D88\u6307\u5B9A\u4F1A\u8BDD\u7684\u5F85\u5904\u7406\u8868\u5355/\u95EE\u9898\uFF08OpenCode question/\u8868\u5355\uFF09\u3002\u5148\u5237\u65B0\u5E76\u6821\u9A8C form \u5C5E\u4E8E\u8BE5\u4F1A\u8BDD\u4E14\u4ECD pending\uFF1Banswer \u6309 form.fields \u6821\u9A8C\uFF08\u672A\u77E5 key\u3001external \u5B57\u6BB5\u3001\u5FC5\u586B\u5B57\u6BB5\u3001string/number/integer/boolean/multiselect \u7C7B\u578B\u3001options \u53EF\u9009\u503C\u3001multiselect minItems/maxItems\uFF09\uFF0C\u6821\u9A8C\u5931\u8D25\u4E0D\u4F1A\u8C03\u7528\u5BBF\u4E3B\u3002cancel=true \u4E0E answer \u4E8C\u9009\u4E00\uFF1Bmessage \u4EC5 cancel=true \u65F6\u5141\u8BB8\uFF08\u22641000 \u5B57\u7B26\uFF09\u3002\u8868\u5355\u95EE\u9898\u53EF\u80FD\u9700\u8981\u7528\u6237\u51B3\u7B56\uFF1A\u53EA\u6709\u7528\u6237\u660E\u786E\u6388\u6743\u6216\u89C4\u5219\u660E\u786E\u65F6\u624D\u53EF\u4EE3\u586B\uFF0C\u5426\u5219\u628A\u8868\u5355\u5B57\u6BB5\u4E0E\u9009\u9879\u8F6C\u8FF0\u7ED9\u7528\u6237\u7B49\u5F85\u51B3\u5B9A\u3002",
+      input: {
+        type: "object",
+        properties: {
+          session_id: { type: "string", description: "\u76EE\u6807\u4F1A\u8BDD ID\uFF08\u5FC5\u586B\uFF09" },
+          form_id: { type: "string", description: "\u8868\u5355/\u95EE\u9898 ID\uFF08\u5FC5\u586B\uFF0C\u6765\u81EA\u901A\u77E5\u6216\u72B6\u6001/\u8BE6\u60C5\u7684 form_id\uFF09" },
+          answer: {
+            type: "object",
+            additionalProperties: {
+              anyOf: [
+                { type: "string" },
+                { type: "number" },
+                { type: "boolean" },
+                { type: "array", items: { type: "string" } }
+              ]
+            },
+            description: "\u8868\u5355\u56DE\u7B54\uFF1A{ [fieldKey]: string|number|boolean|string[] }\uFF1B\u4E0E cancel=true \u4E8C\u9009\u4E00"
+          },
+          cancel: { type: "boolean", description: "true \u65F6\u53D6\u6D88\u8868\u5355\u8BF7\u6C42\uFF08\u4E0E answer \u4E8C\u9009\u4E00\uFF09" },
+          message: { type: "string", description: "\u53EF\u9009\uFF1A\u53D6\u6D88\u8BF4\u660E\uFF08\u22641000 \u5B57\u7B26\uFF0C\u4EC5 cancel=true \u65F6\u5141\u8BB8\uFF09" }
         }
       }
     },
@@ -3409,6 +3671,17 @@ function buildToolDefinitions() {
         properties: {
           automation_id: { type: "string", description: "\u8981\u67E5\u770B\u8BE6\u60C5\u7684\u5B9A\u65F6\u4EFB\u52A1 ID" },
           all: { type: "boolean", description: "true \u65F6\u5217\u51FA\u5F53\u524D\u9879\u76EE\u5168\u90E8\u5B9A\u65F6\u4EFB\u52A1\uFF1B\u9ED8\u8BA4 false \u4EC5\u81EA\u5DF1\u7684" }
+        }
+      }
+    },
+    {
+      name: "supervisor_automation_delete",
+      description: "\u5220\u9664\u5B9A\u65F6\u4EFB\u52A1\uFF08\u5BBF\u4E3B experimental automation.delete\uFF0C\u4E0D\u53EF\u6062\u590D\uFF09\u3002\u4EC5\u5141\u8BB8\u5220\u9664\u5F53\u524D supervisor \u4F1A\u8BDD\u521B\u5EFA\u7684\u4EFB\u52A1\uFF1B\u5148\u6309\u5F53\u524D\u4F1A\u8BDD\u5217\u8868\u786E\u8BA4\u5F52\u5C5E\uFF0C\u627E\u4E0D\u5230\u6216\u4E0D\u5C5E\u4E8E\u5F53\u524D supervisor \u5747\u62D2\u7EDD\uFF08\u53EF\u5148\u7528 supervisor_automation_list \u67E5\u770B\uFF09\u3002dry_run=true \u4EC5\u9884\u89C8\u4EFB\u52A1\u4FE1\u606F\u4E0E\u5C06\u5220\u9664\u63D0\u793A\uFF0C\u4E0D\u6267\u884C\u5220\u9664\uFF1B\u6267\u884C\u540E\u91CD\u65B0\u5217\u8868\u6838\u5BF9\u662F\u5426\u5DF2\u4E0D\u5B58\u5728\u5E76\u62A5\u544A\u5269\u4F59\u81EA\u6709\u4EFB\u52A1\u6570\u91CF\u3002\u4EC5\u5728\u7528\u6237\u660E\u786E\u8981\u6C42\u6216\u6E05\u7406\u81EA\u5DF1\u521B\u5EFA\u7684\u8FC7\u671F\u4EFB\u52A1\u65F6\u4F7F\u7528\u3002",
+      input: {
+        type: "object",
+        properties: {
+          automation_id: { type: "string", description: "\u8981\u5220\u9664\u7684\u5B9A\u65F6\u4EFB\u52A1 ID\uFF08\u5FC5\u586B\uFF09" },
+          dry_run: { type: "boolean", description: "true \u65F6\u53EA\u9884\u89C8\u4E0D\u5220\u9664\uFF0C\u9ED8\u8BA4 false" }
         }
       }
     }
@@ -3578,6 +3851,7 @@ function createStateTracker(ctx, _options = {}) {
   let watchManager = null;
   const running = new Set;
   const pendingPermissions = new Map;
+  const pendingForms = new Map;
   const outcomes = new Map;
   const sessions = new Map;
   const children = new Map;
@@ -3750,17 +4024,130 @@ function createStateTracker(ctx, _options = {}) {
     }
     return count;
   }
-  async function getPendingFormsCount(sessionID) {
-    if (!ctx?.session?.form || typeof ctx.session.form.list !== "function")
-      return 0;
-    try {
-      const res = await ctx.session.form.list({ sessionID });
-      const list = normalizePermissionList(res);
-      return list ? list.length : 0;
-    } catch (err) {
-      log(ctx, `\u8BFB\u53D6\u5F85\u56DE\u7B54\u8868\u5355\u5931\u8D25 ${sessionID}:`, err?.message || err);
-      return 0;
+  function normalizeFormList(result) {
+    if (Array.isArray(result))
+      return result;
+    if (!result || typeof result !== "object")
+      return null;
+    if (Array.isArray(result.data))
+      return result.data;
+    if (Array.isArray(result.items))
+      return result.items;
+    if (Array.isArray(result.forms))
+      return result.forms;
+    if (result.data && typeof result.data === "object") {
+      const dataObj = result.data;
+      if (Array.isArray(dataObj.forms))
+        return dataObj.forms;
+      if (Array.isArray(dataObj.items))
+        return dataObj.items;
+      if (Array.isArray(dataObj.entries))
+        return dataObj.entries;
+      if (dataObj.id != null || dataObj.formID != null)
+        return [dataObj];
     }
+    if (result.id != null || result.formID != null)
+      return [result];
+    return null;
+  }
+  function normalizeFormRecord(raw, fallbackSessionID = null, prev = null) {
+    if (!raw || typeof raw !== "object")
+      return null;
+    const formObj = raw.form && typeof raw.form === "object" ? raw.form : raw;
+    const rawId = formObj.id ?? formObj.formID ?? raw.formID ?? null;
+    if (rawId == null || String(rawId).trim() === "")
+      return null;
+    const sessionID = formObj.sessionID || formObj.sessionId || raw.sessionID || raw.sessionId || fallbackSessionID || prev?.sessionID || null;
+    if (!sessionID)
+      return null;
+    return {
+      ...prev || {},
+      ...formObj,
+      id: rawId,
+      sessionID,
+      title: typeof formObj.title === "string" ? formObj.title : typeof prev?.title === "string" ? prev.title : "",
+      metadata: formObj.metadata ?? prev?.metadata ?? null,
+      fields: Array.isArray(formObj.fields) ? formObj.fields : Array.isArray(prev?.fields) ? prev.fields : [],
+      createdAt: prev?.createdAt ?? formObj.createdAt ?? raw.createdAt ?? Date.now()
+    };
+  }
+  function cloneFormRecord(record) {
+    if (!record || typeof record !== "object")
+      return record;
+    return {
+      ...record,
+      fields: Array.isArray(record.fields) ? record.fields.map((field) => field && typeof field === "object" ? { ...field } : field) : []
+    };
+  }
+  function getPendingForms(sessionID = null) {
+    const out = [];
+    for (const record of pendingForms.values()) {
+      if (sessionID == null || record.sessionID === sessionID)
+        out.push(cloneFormRecord(record));
+    }
+    return out;
+  }
+  function getPendingForm(formID, sessionID = null) {
+    if (formID == null)
+      return null;
+    const record = pendingForms.get(String(formID));
+    if (!record)
+      return null;
+    if (sessionID != null && record.sessionID !== sessionID)
+      return null;
+    return cloneFormRecord(record);
+  }
+  function clearPendingForm(formID) {
+    if (formID == null)
+      return false;
+    return pendingForms.delete(String(formID));
+  }
+  function clearFormsForSession(sessionID) {
+    if (!sessionID)
+      return;
+    for (const [key, record] of Array.from(pendingForms.entries())) {
+      if (record.sessionID === sessionID)
+        pendingForms.delete(key);
+    }
+  }
+  async function refreshPendingForms(sessionID) {
+    if (!sessionID)
+      return [];
+    if (!ctx?.session?.form || typeof ctx.session.form.list !== "function") {
+      return getPendingForms(sessionID);
+    }
+    let result;
+    try {
+      result = await ctx.session.form.list({ sessionID });
+    } catch (err) {
+      log(ctx, `\u5237\u65B0\u5F85\u56DE\u7B54\u8868\u5355\u5931\u8D25 ${sessionID}:`, err?.message || err);
+      return getPendingForms(sessionID);
+    }
+    const items = normalizeFormList(result);
+    if (items == null)
+      return getPendingForms(sessionID);
+    const seen = new Set;
+    for (const item of items) {
+      if (!item || typeof item !== "object")
+        continue;
+      const idGuess = item.id ?? item.formID ?? item.form?.id ?? null;
+      const prev = idGuess != null ? pendingForms.get(String(idGuess)) || null : null;
+      const record = normalizeFormRecord(item, sessionID, prev);
+      if (!record)
+        continue;
+      if (record.sessionID === sessionID)
+        seen.add(String(record.id));
+      pendingForms.set(String(record.id), record);
+    }
+    for (const [key, record] of Array.from(pendingForms.entries())) {
+      if (record.sessionID === sessionID && !seen.has(key))
+        pendingForms.delete(key);
+    }
+    return getPendingForms(sessionID);
+  }
+  async function getPendingFormsCount(sessionID) {
+    const list = await refreshPendingForms(sessionID);
+    return Array.isArray(list) ? list.length : 0;
   }
   function resolveDirectory(info) {
     return info?.location?.directory || ctx?.location?.directory || null;
@@ -3831,6 +4218,7 @@ function createStateTracker(ctx, _options = {}) {
     fixedTitleUpdateInFlight.delete(sessionID);
     supervisorIds.delete(sessionID);
     clearPermissionsForSession(sessionID);
+    clearFormsForSession(sessionID);
     for (const job of Array.from(jobs.values())) {
       if (job.sessionID === sessionID || job.childSessionID === sessionID)
         jobs.delete(job.id);
@@ -4120,9 +4508,9 @@ function createStateTracker(ctx, _options = {}) {
     if (hasPendingInbox(sessionID)) {
       return no(`\u5B58\u5728\u672A\u6295\u9012/\u672A\u5904\u7406\u7684 inbox \u6D88\u606F\uFF08${pendingInboxCount(sessionID)} \u6761\uFF09`);
     }
-    const pendingForms = await getPendingFormsCount(sessionID);
-    if (pendingForms > 0) {
-      return no(`\u5B58\u5728\u672A\u56DE\u7B54\u7684\u8868\u5355/\u95EE\u9898\uFF08${pendingForms} \u4E2A\uFF09`);
+    const pendingFormsTotal = await getPendingFormsCount(sessionID);
+    if (pendingFormsTotal > 0) {
+      return no(`\u5B58\u5728\u672A\u56DE\u7B54\u7684\u8868\u5355/\u95EE\u9898\uFF08${pendingFormsTotal} \u4E2A\uFF09`);
     }
     const descendants = await getDescendants(sessionID, { rootInfo: fresh });
     const descendantIds = new Set(descendants.map((d) => d.id));
@@ -4180,6 +4568,11 @@ function createStateTracker(ctx, _options = {}) {
       await refreshPendingPermissions(sessionID);
     } catch (err) {
       log(ctx, `\u5237\u65B0\u5F85\u5904\u7406\u6743\u9650\u5931\u8D25 ${sessionID}:`, err?.message || err);
+    }
+    try {
+      await refreshPendingForms(sessionID);
+    } catch (err) {
+      log(ctx, `\u5237\u65B0\u5F85\u56DE\u7B54\u8868\u5355\u5931\u8D25 ${sessionID}:`, err?.message || err);
     }
     let info = await refreshSession(sessionID);
     if (!info) {
@@ -4244,6 +4637,7 @@ function createStateTracker(ctx, _options = {}) {
     const failureReason = lastErrors.get(sessionID) ?? (contextMessages ? findLatestAssistantError(contextMessages) : null) ?? null;
     const interruptReason = lastInterruptReasons.get(sessionID) ?? null;
     const pendingPermissionsForSession = getPendingPermissions(sessionID);
+    const pendingFormsForSession = getPendingForms(sessionID);
     const project = describeProject(ctx, info);
     return {
       sessionID,
@@ -4265,7 +4659,8 @@ function createStateTracker(ctx, _options = {}) {
       pendingPermissionCount: pendingPermissionCount(sessionID),
       pendingPermissions: pendingPermissionsForSession,
       pendingInboxCount: pendingInboxCount(sessionID),
-      pendingFormsCount: await getPendingFormsCount(sessionID),
+      pendingForms: pendingFormsForSession,
+      pendingFormsCount: pendingFormsForSession.length,
       createdAt: info?.time?.created ?? null,
       updatedAt: info?.time?.updated ?? null,
       busy: isTimeBusy(info?.time),
@@ -4583,6 +4978,56 @@ function createStateTracker(ctx, _options = {}) {
         }
         break;
       }
+      case "form.created": {
+        const rawForm = data.form && typeof data.form === "object" ? data.form : data;
+        const idGuess = rawForm.id ?? rawForm.formID ?? data.formID ?? data.id ?? null;
+        if (idGuess == null) {
+          log(ctx, "\u5FFD\u7565\u65E0\u6CD5\u89E3\u6790\u7684 form.created \u4E8B\u4EF6:", ev?.id);
+          break;
+        }
+        const prev = pendingForms.get(String(idGuess)) || null;
+        const record = normalizeFormRecord(data, null, prev);
+        if (!record) {
+          log(ctx, "\u5FFD\u7565\u65E0\u6CD5\u89E3\u6790\u7684 form.created \u4E8B\u4EF6:", ev?.id);
+          break;
+        }
+        pendingForms.set(String(record.id), record);
+        watchEvent = {
+          ...ev,
+          data: {
+            ...data,
+            sessionID: record.sessionID,
+            formID: record.id,
+            form: record
+          }
+        };
+        break;
+      }
+      case "form.replied":
+      case "form.cancelled": {
+        const formID = data.id ?? data.formID ?? data.form?.id ?? data.form?.formID ?? null;
+        let sessionID = data.sessionID || data.sessionId || data.form?.sessionID || data.form?.sessionId || null;
+        const record = formID != null ? pendingForms.get(String(formID)) || null : null;
+        if (!sessionID && record)
+          sessionID = record.sessionID;
+        if (formID != null)
+          pendingForms.delete(String(formID));
+        else if (sessionID)
+          clearFormsForSession(sessionID);
+        if (sessionID)
+          addSettledTarget(sessionID);
+        if (sessionID || formID != null) {
+          watchEvent = {
+            ...ev,
+            data: {
+              ...data,
+              ...sessionID ? { sessionID } : {},
+              ...formID != null ? { formID } : {}
+            }
+          };
+        }
+        break;
+      }
       case "permission.asked": {
         const sessionID = data.sessionID || data.sessionId;
         if (!sessionID)
@@ -4768,6 +5213,11 @@ function createStateTracker(ctx, _options = {}) {
     getPendingPermission,
     clearPendingPermission,
     refreshPendingPermissions,
+    getPendingForms,
+    getPendingForm,
+    clearPendingForm,
+    refreshPendingForms,
+    getPendingFormsCount,
     hasRunningJobFor,
     hasRunningShell,
     hasPendingInbox,
@@ -4784,6 +5234,7 @@ function createStateTracker(ctx, _options = {}) {
       return {
         running: new Set(running),
         pendingPermissions: new Map(pendingPermissions),
+        pendingForms: new Map(pendingForms),
         outcomes: new Map(outcomes),
         sessions: new Map(sessions),
         children: new Map(Array.from(children.entries()).map(([k, v]) => [k, new Set(v)])),
@@ -4809,8 +5260,14 @@ function ruleKey(supervisorSessionID, targetSessionID) {
 function permissionRuleKey(supervisorSessionID, targetSessionID, requestID) {
   return `${supervisorSessionID}|${targetSessionID}|${requestID}`;
 }
+function formRuleKey(supervisorSessionID, targetSessionID, formID) {
+  return `${supervisorSessionID}|${targetSessionID}|${formID}`;
+}
 function scheduledPermissionKey(targetSessionID, requestID) {
   return `${targetSessionID}|${requestID}`;
+}
+function scheduledFormKey(targetSessionID, formID) {
+  return `${targetSessionID}|${formID}`;
 }
 function keyMatchesTarget(key, targetSessionID) {
   return key.split("|")[1] === targetSessionID;
@@ -4821,29 +5278,34 @@ function keyMatchesSupervisor(key, supervisorSessionID) {
 function extractPermissionRequestId(ev, data, sessionID) {
   return getPermissionRequestId(ev, data, sessionID);
 }
+function extractFormID(data) {
+  const form = data?.form && typeof data.form === "object" ? data.form : null;
+  const raw = data?.formID ?? data?.formId ?? form?.id ?? form?.formID ?? data?.id ?? null;
+  return raw != null && String(raw).trim() !== "" ? raw : null;
+}
+function extractEventSessionID(data) {
+  const form = data?.form && typeof data.form === "object" ? data.form : null;
+  return data?.sessionID || data?.sessionId || form?.sessionID || form?.sessionId || null;
+}
 var DEFAULT_TIMINGS = {
   settledGraceMs: 2000,
-  permissionDelayMs: 1500
+  permissionDelayMs: 1500,
+  formDelayMs: 1000
 };
+var MAX_REPLIED_PERMISSION_ENTRIES = 200;
+var MAX_CLOSED_FORM_ENTRIES = 200;
 function createWatchManager(ctx, { store, stateApi, timings } = {}) {
   const timing = { ...DEFAULT_TIMINGS, ...timings || {} };
   let disposed = false;
-  const timers = new Map;
   const notifiedSettled = new Set;
   const notifiedPermission = new Set;
+  const notifiedForm = new Set;
   const settledConfirmTimers = new Map;
   const settledEpochs = new Map;
   const scheduledPermissionChecks = new Map;
   const repliedPermissions = new Set;
-  function clearTimer(key) {
-    const entry = timers.get(key);
-    if (entry?.timer != null) {
-      try {
-        clearTimeout(entry.timer);
-      } catch {}
-    }
-    timers.delete(key);
-  }
+  const scheduledFormChecks = new Map;
+  const closedForms = new Set;
   async function sendToSupervisor(supervisorSessionID, text, metadata = {}) {
     await ctx.session.synthetic({
       sessionID: supervisorSessionID,
@@ -4852,81 +5314,8 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       metadata: { source: "opencode-simple-supervisor", ...metadata }
     });
   }
-  function getTargetRules(targetSessionID, eventName) {
-    return store.listWatchesForTarget(targetSessionID).filter((r) => r.supervisor_session_id !== targetSessionID && Array.isArray(r.events) && r.events.includes(eventName));
-  }
-  function scheduleRule(rule) {
-    if (disposed)
-      return;
-    if (!rule || rule.supervisor_session_id === rule.target_session_id)
-      return;
-    const key = ruleKey(rule.supervisor_session_id, rule.target_session_id);
-    clearTimer(key);
-    const supervisorID = rule.supervisor_session_id;
-    const targetID = rule.target_session_id;
-    const intervalMinutes = Number(rule.interval_minutes);
-    if (!Number.isFinite(intervalMinutes) || intervalMinutes <= 0)
-      return;
-    const delayMs = Math.max(1, Math.round(intervalMinutes * 60000));
-    const entry = { supervisorID, targetID, timer: null, intervalMinutes };
-    timers.set(key, entry);
-    const run = async () => {
-      if (disposed)
-        return;
-      const current = timers.get(key);
-      if (!current)
-        return;
-      current.timer = null;
-      try {
-        const liveRule = store.getWatch(supervisorID, targetID);
-        if (!liveRule || !(Number(liveRule.interval_minutes) > 0)) {
-          timers.delete(key);
-          return;
-        }
-        const details = await stateApi.getStatusDetails(targetID, {
-          includeOutput: true,
-          includeDescendants: false
-        });
-        const text = formatPeriodicWatchMessage({ targetDetails: details });
-        await sendToSupervisor(supervisorID, text, {
-          kind: "watch-periodic",
-          targetSessionID: targetID
-        });
-      } catch (err) {
-        logError(ctx, `watch \u5468\u671F\u68C0\u67E5\u5931\u8D25 supervisor=${supervisorID} target=${targetID}:`, err);
-      }
-      if (disposed)
-        return;
-      const still = timers.get(key);
-      if (!still)
-        return;
-      const liveRule = store.getWatch(supervisorID, targetID);
-      if (!liveRule || !(Number(liveRule.interval_minutes) > 0)) {
-        timers.delete(key);
-        return;
-      }
-      const nextDelay = Math.max(1, Math.round(Number(liveRule.interval_minutes) * 60000));
-      const nextTimer = setTimeout(run, nextDelay);
-      if (nextTimer && typeof nextTimer.unref === "function")
-        nextTimer.unref();
-      still.timer = nextTimer;
-    };
-    const timer = setTimeout(run, delayMs);
-    if (timer && typeof timer.unref === "function")
-      timer.unref();
-    entry.timer = timer;
-  }
-  function syncTimers() {
-    const existingKeys = Array.from(timers.keys());
-    for (const key of existingKeys)
-      clearTimer(key);
-    if (disposed)
-      return;
-    const rules = store.listWatches();
-    for (const rule of rules) {
-      if (Number(rule.interval_minutes) > 0)
-        scheduleRule(rule);
-    }
+  function getTargetRules(targetSessionID) {
+    return store.listWatchesForTarget(targetSessionID).filter((r) => r && r.supervisor_session_id && r.supervisor_session_id !== targetSessionID);
   }
   function clearSettledConfirmTimer(targetSessionID) {
     const entry = settledConfirmTimers.get(targetSessionID);
@@ -4964,20 +5353,19 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       return;
     if ((settledEpochs.get(target) || 0) !== epoch)
       return;
-    const rulesNow = getTargetRules(target, "settled");
-    if (rulesNow.length === 0)
+    if (getTargetRules(target).length === 0)
       return;
     let check = null;
     try {
       check = await stateApi.isSettledDetailed(target);
     } catch (err) {
-      logError(ctx, `watch settled \u786E\u8BA4\u590D\u6838\u5F02\u5E38 ${target}:`, err);
+      logError(ctx, `\u901A\u77E5 settled \u786E\u8BA4\u590D\u6838\u5F02\u5E38 ${target}:`, err);
       return;
     }
     if (disposed || (settledEpochs.get(target) || 0) !== epoch)
       return;
     if (!check?.settled) {
-      log(ctx, `watch settled \u786E\u8BA4\u590D\u6838\u672A\u901A\u8FC7 ${target}: ${check?.reason || "unknown"}`);
+      log(ctx, `settled \u786E\u8BA4\u590D\u6838\u672A\u901A\u8FC7 ${target}: ${check?.reason || "unknown"}`);
       return;
     }
     let details = null;
@@ -4987,17 +5375,17 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         includeDescendants: false
       });
     } catch (err) {
-      logError(ctx, `watch \u8BFB\u53D6\u5DF2\u5C31\u7EEA\u4F1A\u8BDD\u8BE6\u60C5\u5931\u8D25 ${target}:`, err);
+      logError(ctx, `\u8BFB\u53D6\u5DF2\u5C31\u7EEA\u4F1A\u8BDD\u8BE6\u60C5\u5931\u8D25 ${target}:`, err);
       details = null;
     }
     if (disposed || (settledEpochs.get(target) || 0) !== epoch)
       return;
     const currentlySettled = Boolean(details && details.state === "idle" && details.outcome === "succeeded" && details.settled === true && (details.pendingInboxCount == null || details.pendingInboxCount === 0) && (details.pendingFormsCount == null || details.pendingFormsCount === 0));
     if (!currentlySettled) {
-      log(ctx, `watch settled \u53D1\u9001\u524D\u590D\u6838\u672A\u901A\u8FC7 ${target}: state=${details?.state ?? "unknown"} outcome=${details?.outcome ?? "unknown"} settled=${details?.settled} pendingInbox=${details?.pendingInboxCount ?? "?"}`);
+      log(ctx, `settled \u53D1\u9001\u524D\u590D\u6838\u672A\u901A\u8FC7 ${target}: state=${details?.state ?? "unknown"} outcome=${details?.outcome ?? "unknown"} settled=${details?.settled} pendingInbox=${details?.pendingInboxCount ?? "?"}`);
       return;
     }
-    const latestRules = getTargetRules(target, "settled");
+    const latestRules = getTargetRules(target);
     for (const rule of latestRules) {
       if (disposed)
         return;
@@ -5016,7 +5404,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
           targetSessionID: target
         });
       } catch (err) {
-        logError(ctx, `watch settled \u901A\u77E5\u53D1\u9001\u5931\u8D25 supervisor=${rule.supervisor_session_id} target=${target}:`, err);
+        logError(ctx, `settled \u901A\u77E5\u53D1\u9001\u5931\u8D25 supervisor=${rule.supervisor_session_id} target=${target}:`, err);
         notifiedSettled.delete(key);
       }
     }
@@ -5038,7 +5426,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       try {
         await confirmAndNotifySettled(target, epoch);
       } catch (err) {
-        logError(ctx, `watch settled \u786E\u8BA4\u5931\u8D25 ${target}:`, err);
+        logError(ctx, `settled \u786E\u8BA4\u5931\u8D25 ${target}:`, err);
       }
     }, delay);
     if (timer && typeof timer.unref === "function")
@@ -5049,8 +5437,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     if (disposed || !sessionID)
       return;
     const target = sessionID;
-    const rules = getTargetRules(target, "settled");
-    if (rules.length === 0) {
+    if (getTargetRules(target).length === 0) {
       clearSettledConfirmTimer(target);
       return;
     }
@@ -5059,7 +5446,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     try {
       check = await stateApi.isSettledDetailed(target);
     } catch (err) {
-      logError(ctx, `watch settled \u68C0\u67E5\u5F02\u5E38 ${target}:`, err);
+      logError(ctx, `settled \u68C0\u67E5\u5F02\u5E38 ${target}:`, err);
       return;
     }
     if (disposed || (settledEpochs.get(target) || 0) !== epoch)
@@ -5119,7 +5506,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         if (rec)
           return true;
       } catch (err) {
-        logError(ctx, `watch \u67E5\u8BE2 pending \u6743\u9650\u5931\u8D25 ${targetSessionID}:`, err);
+        logError(ctx, `\u67E5\u8BE2 pending \u6743\u9650\u5931\u8D25 ${targetSessionID}:`, err);
       }
     }
     if (typeof stateApi.getPendingPermissionIds === "function") {
@@ -5128,14 +5515,14 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         if (Array.isArray(ids))
           return ids.includes(requestID);
       } catch (err) {
-        logError(ctx, `watch \u67E5\u8BE2 pending \u6743\u9650\u5931\u8D25 ${targetSessionID}:`, err);
+        logError(ctx, `\u67E5\u8BE2 pending \u6743\u9650\u5931\u8D25 ${targetSessionID}:`, err);
       }
     }
     if (typeof stateApi.hasPendingPermissions === "function") {
       try {
         return Boolean(stateApi.hasPendingPermissions(targetSessionID));
       } catch (err) {
-        logError(ctx, `watch \u67E5\u8BE2 pending \u6743\u9650\u5931\u8D25 ${targetSessionID}:`, err);
+        logError(ctx, `\u67E5\u8BE2 pending \u6743\u9650\u5931\u8D25 ${targetSessionID}:`, err);
         return false;
       }
     }
@@ -5148,7 +5535,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         record = stateApi.getPendingPermission(requestID);
       }
     } catch (err) {
-      log(ctx, `watch \u8BFB\u53D6 pending \u6743\u9650\u8BE6\u60C5\u5931\u8D25 ${targetSessionID}:`, err?.message || err);
+      log(ctx, `\u8BFB\u53D6 pending \u6743\u9650\u8BE6\u60C5\u5931\u8D25 ${targetSessionID}:`, err?.message || err);
     }
     if (!record && typeof stateApi.getPendingPermissions === "function") {
       try {
@@ -5157,7 +5544,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
           record = list.find((r) => r && (r.id === requestID || r.requestID === requestID)) || null;
         }
       } catch (err) {
-        log(ctx, `watch \u8BFB\u53D6 pending \u6743\u9650\u5217\u8868\u5931\u8D25 ${targetSessionID}:`, err?.message || err);
+        log(ctx, `\u8BFB\u53D6 pending \u6743\u9650\u5217\u8868\u5931\u8D25 ${targetSessionID}:`, err?.message || err);
       }
     }
     const base = record || payload || {};
@@ -5178,7 +5565,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       return;
     if (!isRequestPending(targetSessionID, requestID))
       return;
-    if (getTargetRules(targetSessionID, "permission-waiting").length === 0)
+    if (getTargetRules(targetSessionID).length === 0)
       return;
     let details = null;
     try {
@@ -5187,12 +5574,12 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         includeDescendants: false
       });
     } catch (err) {
-      logError(ctx, `watch \u8BFB\u53D6\u6743\u9650\u7B49\u5F85\u4F1A\u8BDD\u72B6\u6001\u5931\u8D25 ${targetSessionID}:`, err);
+      logError(ctx, `\u8BFB\u53D6\u6743\u9650\u7B49\u5F85\u4F1A\u8BDD\u72B6\u6001\u5931\u8D25 ${targetSessionID}:`, err);
       details = null;
     }
     if (disposed || !isRequestPending(targetSessionID, requestID))
       return;
-    const latestRules = getTargetRules(targetSessionID, "permission-waiting");
+    const latestRules = getTargetRules(targetSessionID);
     if (latestRules.length === 0)
       return;
     const baseDetails = details || {};
@@ -5217,6 +5604,8 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       record
     };
     for (const rule of latestRules) {
+      if (disposed)
+        return;
       const key = permissionRuleKey(rule.supervisor_session_id, targetSessionID, requestID);
       if (notifiedPermission.has(key))
         continue;
@@ -5234,12 +5623,11 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
           requestID
         });
       } catch (err) {
-        logError(ctx, `watch \u6743\u9650\u7B49\u5F85\u901A\u77E5\u53D1\u9001\u5931\u8D25 supervisor=${rule.supervisor_session_id} target=${targetSessionID}:`, err);
+        logError(ctx, `\u6743\u9650\u7B49\u5F85\u901A\u77E5\u53D1\u9001\u5931\u8D25 supervisor=${rule.supervisor_session_id} target=${targetSessionID}:`, err);
         notifiedPermission.delete(key);
       }
     }
   }
-  const MAX_REPLIED_PERMISSION_ENTRIES = 200;
   function rememberRepliedPermission(key) {
     repliedPermissions.add(key);
     while (repliedPermissions.size > MAX_REPLIED_PERMISSION_ENTRIES) {
@@ -5257,7 +5645,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       return;
     if (hasNotifiedPermissionForRequest(targetSessionID, requestID))
       return;
-    if (getTargetRules(targetSessionID, "permission-waiting").length === 0)
+    if (getTargetRules(targetSessionID).length === 0)
       return;
     repliedPermissions.delete(sKey);
     const timer = setTimeout(async () => {
@@ -5269,17 +5657,243 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       try {
         await checkAndNotifyPermission(targetSessionID, requestID, payload);
       } catch (err) {
-        logError(ctx, `watch \u6743\u9650\u7B49\u5F85\u901A\u77E5\u5904\u7406\u5931\u8D25 target=${targetSessionID}:`, err);
+        logError(ctx, `\u6743\u9650\u7B49\u5F85\u901A\u77E5\u5904\u7406\u5931\u8D25 target=${targetSessionID}:`, err);
       }
     }, timing.permissionDelayMs);
     if (timer && typeof timer.unref === "function")
       timer.unref();
     scheduledPermissionChecks.set(sKey, { timer });
   }
+  function cancelScheduledFormCheck(scheduleKey) {
+    const entry = scheduledFormChecks.get(scheduleKey);
+    if (!entry)
+      return false;
+    if (entry.timer != null) {
+      try {
+        clearTimeout(entry.timer);
+      } catch {}
+    }
+    scheduledFormChecks.delete(scheduleKey);
+    return true;
+  }
+  function cancelAllScheduledFormsForTarget(targetSessionID) {
+    for (const key of Array.from(scheduledFormChecks.keys())) {
+      if (key.split("|")[0] === targetSessionID)
+        cancelScheduledFormCheck(key);
+    }
+  }
+  function removeNotifiedFormFor(targetSessionID, formID) {
+    const suffix = `|${targetSessionID}|${formID}`;
+    for (const key of Array.from(notifiedForm)) {
+      if (key.endsWith(suffix))
+        notifiedForm.delete(key);
+    }
+  }
+  function clearFormFlagsForTarget(targetSessionID) {
+    for (const key of Array.from(notifiedForm)) {
+      if (keyMatchesTarget(key, targetSessionID))
+        notifiedForm.delete(key);
+    }
+  }
+  function hasNotifiedFormFor(targetSessionID, formID) {
+    const suffix = `|${targetSessionID}|${formID}`;
+    for (const key of notifiedForm) {
+      if (key.endsWith(suffix))
+        return true;
+    }
+    return false;
+  }
+  function rememberClosedForm(key) {
+    closedForms.add(key);
+    while (closedForms.size > MAX_CLOSED_FORM_ENTRIES) {
+      const oldest = closedForms.values().next().value;
+      if (oldest === undefined)
+        break;
+      closedForms.delete(oldest);
+    }
+  }
+  function pickFormFromList(list, formID) {
+    if (!Array.isArray(list))
+      return null;
+    return list.find((f) => f && (String(f.id ?? f.formID ?? "") === String(formID) || String(f.formID ?? "") === String(formID))) || null;
+  }
+  async function findPendingForm(targetSessionID, formID) {
+    if (closedForms.has(scheduledFormKey(targetSessionID, formID)))
+      return null;
+    if (typeof stateApi.getPendingForm === "function") {
+      try {
+        const direct = await stateApi.getPendingForm(formID, targetSessionID);
+        if (direct)
+          return direct;
+      } catch (err) {
+        log(ctx, `\u8BFB\u53D6\u5F85\u56DE\u7B54\u8868\u5355\u5931\u8D25 ${targetSessionID}/${formID}:`, err?.message || err);
+      }
+    }
+    if (typeof stateApi.refreshPendingForms === "function") {
+      try {
+        const refreshed = await stateApi.refreshPendingForms(targetSessionID);
+        const found = pickFormFromList(refreshed, formID);
+        if (found)
+          return found;
+      } catch (err) {
+        log(ctx, `\u5237\u65B0\u5F85\u56DE\u7B54\u8868\u5355\u5931\u8D25 ${targetSessionID}:`, err?.message || err);
+      }
+    }
+    if (typeof stateApi.getPendingForms === "function") {
+      try {
+        const found = pickFormFromList(stateApi.getPendingForms(targetSessionID), formID);
+        if (found)
+          return found;
+      } catch (err) {
+        log(ctx, `\u8BFB\u53D6\u5F85\u56DE\u7B54\u8868\u5355\u5217\u8868\u5931\u8D25 ${targetSessionID}:`, err?.message || err);
+      }
+    }
+    return null;
+  }
+  async function checkAndNotifyForm(targetSessionID, formID, payload = {}) {
+    if (disposed)
+      return;
+    if (getTargetRules(targetSessionID).length === 0)
+      return;
+    if (closedForms.has(scheduledFormKey(targetSessionID, formID)))
+      return;
+    let form = await findPendingForm(targetSessionID, formID);
+    if (!form && payload?.form && typeof payload.form === "object") {
+      form = payload.form;
+    }
+    if (!form)
+      return;
+    let details = null;
+    try {
+      details = await stateApi.getStatusDetails(targetSessionID, {
+        includeOutput: false,
+        includeDescendants: false
+      });
+    } catch (err) {
+      logError(ctx, `\u8BFB\u53D6\u8868\u5355\u7B49\u5F85\u4F1A\u8BDD\u72B6\u6001\u5931\u8D25 ${targetSessionID}:`, err);
+      details = null;
+    }
+    if (disposed)
+      return;
+    if (closedForms.has(scheduledFormKey(targetSessionID, formID)))
+      return;
+    const latestRules = getTargetRules(targetSessionID);
+    if (latestRules.length === 0)
+      return;
+    if (typeof stateApi.getPendingForm === "function") {
+      let current = null;
+      try {
+        current = await stateApi.getPendingForm(formID, targetSessionID);
+      } catch (err) {
+        log(ctx, `\u590D\u6838\u5F85\u56DE\u7B54\u8868\u5355\u5931\u8D25 ${targetSessionID}/${formID}:`, err?.message || err);
+      }
+      if (!current)
+        return;
+      form = current;
+    } else if (typeof stateApi.refreshPendingForms === "function") {
+      let current = null;
+      try {
+        const refreshed = await stateApi.refreshPendingForms(targetSessionID);
+        current = pickFormFromList(refreshed, formID);
+      } catch (err) {
+        log(ctx, `\u590D\u6838\u5F85\u56DE\u7B54\u8868\u5355\u5931\u8D25 ${targetSessionID}/${formID}:`, err?.message || err);
+      }
+      if (!current)
+        return;
+      form = current;
+    }
+    const baseDetails = details || {};
+    const targetDetails = {
+      ...baseDetails,
+      sessionID: targetSessionID,
+      title: baseDetails.title || stateApi.peekSession?.(targetSessionID)?.title || "(\u65E0\u6807\u9898)",
+      state: "form-waiting"
+    };
+    const extra = {
+      sessionID: targetSessionID,
+      state: "form-waiting",
+      formID,
+      form,
+      title: form?.title ?? "",
+      fields: Array.isArray(form?.fields) ? form.fields : [],
+      metadata: form?.metadata ?? null
+    };
+    for (const rule of latestRules) {
+      if (disposed)
+        return;
+      const key = formRuleKey(rule.supervisor_session_id, targetSessionID, formID);
+      if (notifiedForm.has(key))
+        continue;
+      notifiedForm.add(key);
+      const text = formatWatchEventMessage({
+        event: "form-waiting",
+        targetDetails,
+        extra
+      });
+      try {
+        await sendToSupervisor(rule.supervisor_session_id, text, {
+          kind: "watch-event",
+          event: "form-waiting",
+          targetSessionID,
+          formID
+        });
+      } catch (err) {
+        logError(ctx, `\u8868\u5355\u7B49\u5F85\u901A\u77E5\u53D1\u9001\u5931\u8D25 supervisor=${rule.supervisor_session_id} target=${targetSessionID}:`, err);
+        notifiedForm.delete(key);
+      }
+    }
+  }
+  function scheduleFormCheck(targetSessionID, formID, payload = {}) {
+    if (disposed)
+      return;
+    const sKey = scheduledFormKey(targetSessionID, formID);
+    closedForms.delete(sKey);
+    if (scheduledFormChecks.has(sKey))
+      return;
+    if (hasNotifiedFormFor(targetSessionID, formID))
+      return;
+    if (getTargetRules(targetSessionID).length === 0)
+      return;
+    const timer = setTimeout(async () => {
+      if (disposed)
+        return;
+      if (!scheduledFormChecks.has(sKey))
+        return;
+      scheduledFormChecks.delete(sKey);
+      try {
+        await checkAndNotifyForm(targetSessionID, formID, payload);
+      } catch (err) {
+        logError(ctx, `\u8868\u5355\u7B49\u5F85\u901A\u77E5\u5904\u7406\u5931\u8D25 target=${targetSessionID}:`, err);
+      }
+    }, timing.formDelayMs);
+    if (timer && typeof timer.unref === "function")
+      timer.unref();
+    scheduledFormChecks.set(sKey, { timer });
+  }
+  function closeForm(targetSessionID, formID) {
+    if (targetSessionID && formID) {
+      const sKey = scheduledFormKey(targetSessionID, formID);
+      cancelScheduledFormCheck(sKey);
+      rememberClosedForm(sKey);
+      removeNotifiedFormFor(targetSessionID, formID);
+    } else if (targetSessionID) {
+      cancelAllScheduledFormsForTarget(targetSessionID);
+      clearFormFlagsForTarget(targetSessionID);
+    } else if (formID) {
+      for (const key of Array.from(scheduledFormChecks.keys())) {
+        if (key.endsWith(`|${formID}`))
+          cancelScheduledFormCheck(key);
+      }
+      for (const key of Array.from(notifiedForm)) {
+        if (key.endsWith(`|${formID}`))
+          notifiedForm.delete(key);
+      }
+    }
+  }
   async function notifyEvent(eventName, targetSessionID, extra = {}) {
     if (disposed || !targetSessionID)
       return;
-    let rules = getTargetRules(targetSessionID, eventName);
+    let rules = getTargetRules(targetSessionID);
     if (rules.length === 0)
       return;
     let details = null;
@@ -5289,12 +5903,12 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         includeDescendants: false
       });
     } catch (err) {
-      logError(ctx, `watch \u8BFB\u53D6\u76EE\u6807\u4F1A\u8BDD\u72B6\u6001\u5931\u8D25 ${targetSessionID}:`, err);
+      logError(ctx, `\u8BFB\u53D6\u76EE\u6807\u4F1A\u8BDD\u72B6\u6001\u5931\u8D25 ${targetSessionID}:`, err);
       details = null;
     }
     if (disposed)
       return;
-    rules = getTargetRules(targetSessionID, eventName);
+    rules = getTargetRules(targetSessionID);
     if (rules.length === 0)
       return;
     const targetDetails = details || {
@@ -5306,7 +5920,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     for (const rule of rules) {
       if (disposed)
         return;
-      const stillExists = getTargetRules(targetSessionID, eventName).some((r) => r.supervisor_session_id === rule.supervisor_session_id);
+      const stillExists = getTargetRules(targetSessionID).some((r) => r.supervisor_session_id === rule.supervisor_session_id);
       if (!stillExists)
         continue;
       const text = formatWatchEventMessage({
@@ -5321,9 +5935,12 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
           targetSessionID
         });
       } catch (err) {
-        logError(ctx, `watch \u901A\u77E5\u53D1\u9001\u5931\u8D25 supervisor=${rule.supervisor_session_id} target=${targetSessionID} event=${eventName}:`, err);
+        logError(ctx, `\u901A\u77E5\u53D1\u9001\u5931\u8D25 supervisor=${rule.supervisor_session_id} target=${targetSessionID} event=${eventName}:`, err);
       }
     }
+  }
+  function clearScheduledChecksForTarget(target) {
+    cancelAllScheduledFormsForTarget(target);
   }
   function clearFlagsForSupervisor(supervisorSessionID, targetSessionIDs) {
     const targets = new Set(targetSessionIDs || []);
@@ -5337,57 +5954,70 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
         notifiedPermission.delete(key);
       }
     }
+    for (const key of Array.from(notifiedForm)) {
+      if (keyMatchesSupervisor(key, supervisorSessionID) && targets.has(key.split("|")[1])) {
+        notifiedForm.delete(key);
+      }
+    }
     for (const target of targets) {
-      if (getTargetRules(target, "settled").length === 0)
+      if (getTargetRules(target).length === 0) {
         clearSettledConfirmTimer(target);
+        cancelAllScheduledPermissionsForTarget(target);
+        clearScheduledChecksForTarget(target);
+      }
     }
   }
   function cleanupSession(sessionID) {
     if (!sessionID)
       return;
-    for (const [key, entry] of Array.from(timers.entries())) {
-      if (entry?.supervisorID === sessionID || entry?.targetID === sessionID || keyMatchesTarget(key, sessionID) || keyMatchesSupervisor(key, sessionID)) {
-        clearTimer(key);
-      }
-    }
     clearSettledConfirmTimer(sessionID);
     settledEpochs.delete(sessionID);
-    const targetsNotifiedBySession = new Set;
+    cancelAllScheduledPermissionsForTarget(sessionID);
+    cancelAllScheduledFormsForTarget(sessionID);
+    for (const key of Array.from(repliedPermissions)) {
+      if (key.split("|")[0] === sessionID)
+        repliedPermissions.delete(key);
+    }
+    for (const key of Array.from(closedForms)) {
+      if (key.split("|")[0] === sessionID)
+        closedForms.delete(key);
+    }
+    const relatedTargets = new Set;
     for (const key of Array.from(notifiedSettled)) {
       if (keyMatchesSupervisor(key, sessionID)) {
-        targetsNotifiedBySession.add(key.split("|")[1]);
+        relatedTargets.add(key.split("|")[1]);
         notifiedSettled.delete(key);
       } else if (keyMatchesTarget(key, sessionID)) {
         notifiedSettled.delete(key);
+      }
+    }
+    for (const key of Array.from(notifiedPermission)) {
+      if (keyMatchesSupervisor(key, sessionID) || keyMatchesTarget(key, sessionID)) {
+        notifiedPermission.delete(key);
+      }
+    }
+    for (const key of Array.from(notifiedForm)) {
+      if (keyMatchesSupervisor(key, sessionID) || keyMatchesTarget(key, sessionID)) {
+        notifiedForm.delete(key);
       }
     }
     try {
       if (typeof store.listWatchesForSupervisor === "function") {
         for (const r of store.listWatchesForSupervisor(sessionID) || []) {
           if (r?.target_session_id)
-            targetsNotifiedBySession.add(r.target_session_id);
+            relatedTargets.add(r.target_session_id);
         }
       }
     } catch {}
-    for (const key of Array.from(notifiedPermission)) {
-      if (keyMatchesSupervisor(key, sessionID) || keyMatchesTarget(key, sessionID)) {
-        notifiedPermission.delete(key);
-      }
-    }
-    for (const target of targetsNotifiedBySession) {
+    for (const target of relatedTargets) {
       if (!target || target === sessionID)
         continue;
-      const remaining = getTargetRules(target, "settled").filter((r) => r.supervisor_session_id !== sessionID);
-      if (remaining.length === 0)
+      const remaining = getTargetRules(target).filter((r) => r.supervisor_session_id !== sessionID);
+      if (remaining.length === 0) {
         clearSettledConfirmTimer(target);
-    }
-    for (const key of Array.from(scheduledPermissionChecks.keys())) {
-      if (key.split("|")[0] === sessionID)
-        cancelScheduledPermissionCheck(key);
-    }
-    for (const key of Array.from(repliedPermissions)) {
-      if (key.split("|")[0] === sessionID)
-        repliedPermissions.delete(key);
+        cancelAllScheduledPermissionsForTarget(target);
+        cancelAllScheduledFormsForTarget(target);
+      }
     }
   }
   async function handleSessionEvent(_ctxArg, ev, _stateApiArg) {
@@ -5448,8 +6078,7 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     if (type === "permission.asked") {
       if (!target)
         return;
-      if (target)
-        clearSettledActivityForTarget(target);
+      clearSettledActivityForTarget(target);
       const reqData = data.request && typeof data.request === "object" ? { ...data, ...data.request } : data;
       const requestID = extractPermissionRequestId(ev, reqData, target);
       schedulePermissionCheck(target, requestID, {
@@ -5479,12 +6108,28 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       }
       return;
     }
+    if (type === "form.created") {
+      const formTarget = extractEventSessionID(data);
+      const formID = extractFormID(data);
+      if (!formTarget || formID == null)
+        return;
+      clearSettledActivityForTarget(formTarget);
+      scheduleFormCheck(formTarget, formID, {
+        form: data.form && typeof data.form === "object" ? data.form : null
+      });
+      return;
+    }
+    if (type === "form.replied" || type === "form.cancelled") {
+      const formTarget = extractEventSessionID(data);
+      const formID = extractFormID(data);
+      if (formTarget)
+        clearSettledActivityForTarget(formTarget);
+      closeForm(formTarget, formID);
+      return;
+    }
   }
   function dispose() {
     disposed = true;
-    for (const key of Array.from(timers.keys()))
-      clearTimer(key);
-    timers.clear();
     for (const target of Array.from(settledConfirmTimers.keys()))
       clearSettledConfirmTimer(target);
     settledConfirmTimers.clear();
@@ -5493,12 +6138,17 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
       cancelScheduledPermissionCheck(key);
     }
     scheduledPermissionChecks.clear();
+    for (const key of Array.from(scheduledFormChecks.keys())) {
+      cancelScheduledFormCheck(key);
+    }
+    scheduledFormChecks.clear();
+    closedForms.clear();
     notifiedSettled.clear();
     notifiedPermission.clear();
+    notifiedForm.clear();
     repliedPermissions.clear();
   }
   return {
-    syncTimers,
     handleSessionEvent,
     handleSettledCheck,
     clearFlagsForSupervisor,
@@ -5506,11 +6156,11 @@ function createWatchManager(ctx, { store, stateApi, timings } = {}) {
     clearSettledActivityForTarget,
     cleanupSession,
     dispose,
-    _getTimerCount: () => timers.size,
-    _getPendingRetryCount: () => settledConfirmTimers.size + scheduledPermissionChecks.size,
+    _getPendingRetryCount: () => settledConfirmTimers.size + scheduledPermissionChecks.size + scheduledFormChecks.size,
     _getNotifiedState: () => ({
       settled: new Set(notifiedSettled),
-      permission: new Set(notifiedPermission)
+      permission: new Set(notifiedPermission),
+      form: new Set(notifiedForm)
     })
   };
 }
@@ -5575,7 +6225,7 @@ async function applyPolicy(ctx, { input, caller, requestedAgent, policy }) {
     return;
   }
   const oldModelStr = child.model ? formatModel(child.model) : "\u672A\u77E5";
-  const e = new Error(`\u5DF2\u963B\u6B62\u590D\u7528 ${requestedAgent} \u65E7\u5B50\u4F1A\u8BDD ${reuseID}\uFF1A\u4F1A\u8BDD ${caller} \u7684 ${requestedAgent} \u5B50\u4EE3\u7406\u7B56\u7565\u5DF2\u53D8\u66F4\uFF0C` + `\u5F53\u524D\u7B56\u7565\u6A21\u578B ${modelStr}\uFF0C\u65E7\u5B50\u4F1A\u8BDD\u6A21\u578B ${oldModelStr}\u3002` + `\u8BF7\u7701\u7565 sessionID \u91CD\u65B0\u8C03\u7528 subagent(agent="${requestedAgent}", ...) \u65B0\u5EFA ${requestedAgent} \u5B50\u4EE3\u7406\uFF1B` + `\u5982\u9700\u8C03\u6574\u7B56\u7565\u8BF7\u8BA9 supervisor \u8C03\u7528 supervisor_set_subagent_model\u3002`);
+  const e = new Error(`\u5DF2\u963B\u6B62\u590D\u7528 ${requestedAgent} \u65E7\u5B50\u4F1A\u8BDD ${reuseID}\uFF1A\u4F1A\u8BDD ${caller} \u7684 ${requestedAgent} \u5B50\u4EE3\u7406\u7B56\u7565\u5DF2\u53D8\u66F4\uFF0C` + `\u5F53\u524D\u7B56\u7565\u6A21\u578B ${modelStr}\uFF0C\u65E7\u5B50\u4F1A\u8BDD\u6A21\u578B ${oldModelStr}\u3002` + `\u8BF7\u7701\u7565 sessionID \u91CD\u65B0\u8C03\u7528 subagent(agent="${requestedAgent}", ...) \u65B0\u5EFA ${requestedAgent} \u5B50\u4EE3\u7406\uFF1B` + `\u5982\u9700\u8C03\u6574\u7B56\u7565\u8BF7\u8BA9 supervisor \u8C03\u7528 supervisor_subagent_set_model\u3002`);
   e.__supervisorPolicyBlocked = true;
   throw e;
 }
@@ -5607,7 +6257,7 @@ function createSubagentBeforeHook(ctx, { store }) {
         throw err;
       const reason = err instanceof Error ? err.message : String(err);
       logError(ctx, `\u5E94\u7528\u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u5931\u8D25 caller=${caller} agent=${requestedAgent}:`, err);
-      throw new Error(`[opencode-simple-supervisor] \u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u5E94\u7528\u5931\u8D25\uFF08caller=${caller}, agent=${requestedAgent}\uFF09\uFF1A${reason}\u3002` + `\u4E3A\u907F\u514D\u7B56\u7565\u9759\u9ED8\u5931\u6548\uFF0C\u672C\u6B21 subagent \u8C03\u7528\u5DF2\u963B\u6B62\uFF1B\u8BF7\u68C0\u67E5\u7B56\u7565\u6216\u8BA9 supervisor \u91CD\u65B0\u8C03\u7528 supervisor_set_subagent_model\u3002`);
+      throw new Error(`[opencode-simple-supervisor] \u5B50\u4EE3\u7406\u6A21\u578B\u7B56\u7565\u5E94\u7528\u5931\u8D25\uFF08caller=${caller}, agent=${requestedAgent}\uFF09\uFF1A${reason}\u3002` + `\u4E3A\u907F\u514D\u7B56\u7565\u9759\u9ED8\u5931\u6548\uFF0C\u672C\u6B21 subagent \u8C03\u7528\u5DF2\u963B\u6B62\uFF1B\u8BF7\u68C0\u67E5\u7B56\u7565\u6216\u8BA9 supervisor \u91CD\u65B0\u8C03\u7528 supervisor_subagent_set_model\u3002`);
     }
   };
 }
@@ -5655,11 +6305,6 @@ var src_default = {
       if (policyReg)
         disposers.push(policyReg);
       state.start();
-      try {
-        watch.syncTimers(ctx);
-      } catch (err) {
-        logError(ctx, "\u6062\u590D watch \u5B9A\u65F6\u5668\u5931\u8D25:", err);
-      }
       state.scanSupervisorSessions().catch((err) => {
         logError(ctx, "\u626B\u63CF supervisor \u4F1A\u8BDD\u5931\u8D25:", err);
       });

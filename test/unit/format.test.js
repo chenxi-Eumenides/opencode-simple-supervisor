@@ -20,9 +20,9 @@ import {
   formatSessionList,
   filterOutSupervisorSessions,
   formatWatchEventMessage,
-  formatPeriodicWatchMessage,
   formatPolicyList,
-  formatWatchRuleList,
+  formatFormRequestLines,
+  formatFormDigestLines,
   normalizeSessionList,
   normalizeAgentList,
   normalizeMessages,
@@ -344,7 +344,7 @@ test("formatStatusDetails / formatSessionList 输出关键字段", () => {
   assert.ok(list.includes("p/m"));
 });
 
-test("watch 通知模板包含事件、会话与状态", () => {
+test("会话通知模板包含事件、会话与状态，且不暴露 watch 字样", () => {
   const details = {
     sessionID: "ses_t",
     title: "目标任务",
@@ -354,7 +354,8 @@ test("watch 通知模板包含事件、会话与状态", () => {
     lastOutput: { preview: "完成" },
   };
   const eventMsg = formatWatchEventMessage({ event: "settled", targetDetails: details });
-  assert.ok(eventMsg.startsWith("[opencode-simple-supervisor watch]\n"));
+  assert.ok(eventMsg.startsWith("[opencode-simple-supervisor] 会话通知\n"));
+  assert.ok(!eventMsg.toLowerCase().includes("watch"));
   assert.ok(eventMsg.includes("event: settled"));
   assert.ok(eventMsg.includes("目标任务 (ses_t)"));
   assert.ok(eventMsg.includes("state: idle (outcome: succeeded)"));
@@ -365,24 +366,17 @@ test("watch 通知模板包含事件、会话与状态", () => {
     extra: { action: "bash", resources: ["rm -rf /tmp/x"] },
   });
   assert.ok(permMsg.includes("permission: bash"));
-
-  const periodic = formatPeriodicWatchMessage({ targetDetails: details, now: 1700000000000 });
-  assert.ok(periodic.startsWith("[opencode-simple-supervisor periodic check]\n"));
-  assert.ok(periodic.includes("settled: true"));
-  assert.ok(periodic.includes("last_output_summary"));
+  assert.ok(!permMsg.toLowerCase().includes("watch"));
+  assert.ok(permMsg.includes("supervisor_permission_reply("), permMsg);
+  assert.ok(!permMsg.includes("supervisor_reply_permission"));
 });
 
-test("策略/watch 列表摘要与列表归一化", () => {
+test("策略摘要与列表归一化", () => {
   assert.ok(
     formatPolicyList([{ subagent: "oracle", providerID: "p", id: "m", variant: "high", set_by: "ses_s", updated_at: "t" }])
       .includes("oracle -> p/m#high"),
   );
   assert.equal(formatPolicyList([]), "（无）");
-  const rules = [
-    { target_session_id: "ses_a", events: ["settled", "failed"], interval_minutes: 5 },
-  ];
-  assert.ok(formatWatchRuleList(rules, () => "标题A").includes("events=[settled, failed]"));
-  assert.ok(formatWatchRuleList(rules, () => "标题A").includes("interval=5 分钟"));
 
   assert.equal(normalizeSessionList([1]).length, 1);
   assert.equal(normalizeSessionList({ data: [1, 2] }).length, 2);
@@ -712,7 +706,7 @@ test("formatWatchEventMessage settled/failed/interrupted/permission 新模板", 
   assert.ok(permission.includes("save: edit"), permission);
   assert.ok(permission.includes("source: tool id=t1"), permission);
   assert.ok(permission.includes("message: 修改文件"), permission);
-  assert.ok(permission.includes("supervisor_reply_permission(session_id=ses_t, request_id=req_fallback"), permission);
+  assert.ok(permission.includes("supervisor_permission_reply(session_id=ses_t, request_id=req_fallback"), permission);
 });
 
 test("formatStatusDetails 输出项目字段与权限请求详情（含 request id 与回复方式）", () => {
@@ -761,7 +755,7 @@ test("formatStatusDetails 输出项目字段与权限请求详情（含 request 
     "  message: 需要执行命令",
     "  source: tool id=t1 messageID=m1",
     "  options: once（仅本次允许）/ always（总是允许）/ reject（拒绝）",
-    'supervisor_reply_permission(session_id=ses_p, request_id=req_1, decision="once"|"always"|"reject", message="可选说明")',
+    'supervisor_permission_reply(session_id=ses_p, request_id=req_1, decision="once"|"always"|"reject", message="可选说明")',
   ]) {
     assert.ok(text.includes(expected), `缺少输出：${expected}\n实际：\n${text}`);
   }
@@ -784,4 +778,126 @@ test("formatStatusDetails 输出项目字段与权限请求详情（含 request 
   assert.ok(plain.includes("权限等待: 否"), plain);
   assert.ok(!plain.includes("项目:"), plain);
   assert.ok(!plain.includes("所属工作区:"), plain);
+});
+
+test("formatFormRequestLines / formatFormDigestLines 输出字段详情、截断与回复提示", () => {
+  const fields = Array.from({ length: 24 }, (_, i) => ({
+    key: `f${i + 1}`,
+    type: i === 0 ? "string" : i === 1 ? "multiselect" : "boolean",
+    title: `字段${i + 1}`,
+    required: i % 2 === 0,
+    custom: i === 0,
+    description: i === 0 ? "描述".repeat(200) : undefined,
+    options: i === 1 ? [{ value: "a", label: "选项A" }, { value: "b", label: "选项B" }] : undefined,
+  }));
+  const form = { id: "form_1", sessionID: "ses_t", title: "配置表单", metadata: { src: "x" }, fields };
+  const lines = formatFormRequestLines(form).join("\n");
+  assert.ok(lines.includes("form_id: form_1"), lines);
+  assert.ok(lines.includes("form_title: 配置表单"), lines);
+  assert.ok(lines.includes("fields（共 24 个，仅显示前 20 个）"), lines);
+  assert.ok(lines.includes("key=f1 | type=string | 必填 | 标题=字段1 | custom=true"), lines);
+  assert.ok(lines.includes("description: 描述"), lines);
+  assert.ok(!lines.includes("key=f21"), lines);
+  assert.ok(lines.includes("key=f2 | type=multiselect | 非必填 | 标题=字段2"), lines);
+  assert.ok(lines.includes("options: a=选项A, b=选项B"), lines);
+  assert.ok(lines.includes('metadata: {"src":"x"}'), lines);
+
+  const digest = formatFormDigestLines(form, "ses_t").join("\n");
+  assert.ok(digest.includes("- form_id=form_1 标题=配置表单；字段: "), digest);
+  assert.ok(digest.includes("f1(string,必填)"), digest);
+  assert.ok(digest.includes("f2(multiselect,非必填,可选值: a=选项A/b=选项B)"), digest);
+  assert.ok(digest.includes("supervisor_form_reply(session_id=ses_t, form_id=form_1, answer={...} 或 cancel=true"), digest);
+});
+
+test("formatWatchEventMessage form-waiting 模板包含完整字段与 supervisor_form_reply 回复方式", () => {
+  const form = {
+    id: "form_9",
+    sessionID: "ses_t",
+    title: "需要用户确认",
+    metadata: { k: 1 },
+    fields: [
+      {
+        key: "target",
+        type: "string",
+        title: "目标名称",
+        required: true,
+        custom: true,
+        description: "填写目标名称",
+        options: [{ value: "x", label: "X 值" }],
+      },
+      { key: "ok", type: "boolean", required: false },
+    ],
+  };
+  const msg = formatWatchEventMessage({
+    event: "form-waiting",
+    targetDetails: { sessionID: "ses_t", title: "目标任务", state: "form-waiting", outcome: null },
+    extra: { formID: "form_9", form },
+  });
+  assert.ok(msg.startsWith("[opencode-simple-supervisor] 会话通知\n"), msg);
+  assert.ok(!msg.toLowerCase().includes("watch"), msg);
+  assert.ok(msg.includes("event: form-waiting"), msg);
+  assert.ok(msg.includes("目标任务 (ses_t)"), msg);
+  assert.ok(msg.includes("form_id: form_9"), msg);
+  assert.ok(msg.includes("form_title: 需要用户确认"), msg);
+  assert.ok(msg.includes("key=target | type=string | 必填 | 标题=目标名称 | custom=true | options: x=X 值 | description: 填写目标名称"), msg);
+  assert.ok(msg.includes("key=ok | type=boolean | 非必填"), msg);
+  assert.ok(
+    msg.includes(
+      'supervisor_form_reply(session_id=ses_t, form_id=form_9, answer={...} 或 cancel=true, message="可选说明")',
+    ),
+    msg,
+  );
+});
+
+test("formatStatusDetails / formatSessionDetails 展示待回答表单摘要与 supervisor_form_reply 提示", () => {
+  const form = {
+    id: "form_1",
+    sessionID: "ses_f",
+    title: "配置表单",
+    fields: [
+      {
+        key: "env",
+        type: "string",
+        title: "环境",
+        required: true,
+        options: [{ value: "dev", label: "开发" }],
+      },
+      { key: "confirm", type: "boolean", required: false },
+    ],
+  };
+  const base = {
+    sessionID: "ses_f",
+    title: "表单会话",
+    state: "idle",
+    outcome: "succeeded",
+    settled: false,
+    agent: "orchestrator",
+    directory: "/tmp/demo",
+    permissionWaiting: false,
+    pendingPermissionCount: 0,
+    pendingFormsCount: 1,
+    pendingForms: [form],
+    createdAt: 1,
+    updatedAt: 2,
+    descendantCount: 0,
+    activeDescendants: [],
+    lastOutputOmitted: true,
+  };
+  for (const text of [formatStatusDetails(base), formatSessionDetails(base)]) {
+    assert.ok(text.includes("待回答表单: 1"), text);
+    assert.ok(text.includes("- form_id=form_1 标题=配置表单；字段: "), text);
+    assert.ok(text.includes("env(string,必填,可选值: dev=开发)"), text);
+    assert.ok(text.includes("confirm(boolean,非必填)"), text);
+    assert.ok(
+      text.includes(
+        'supervisor_form_reply(session_id=ses_f, form_id=form_1, answer={...} 或 cancel=true, message="可选说明")',
+      ),
+      text,
+    );
+  }
+  // 无表单时不输出额外行
+  const plainStatus = formatStatusDetails({ ...base, pendingFormsCount: 0, pendingForms: [] });
+  assert.ok(!plainStatus.includes("待回答表单"), plainStatus);
+  const plainSession = formatSessionDetails({ ...base, pendingFormsCount: 0, pendingForms: [] });
+  assert.ok(!plainSession.includes("待回答表单"), plainSession);
 });

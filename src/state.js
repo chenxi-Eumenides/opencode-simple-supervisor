@@ -178,6 +178,7 @@ export function createStateTracker(ctx, _options = {}) {
   // 运行时状态
   const running = new Set(); // sessionID
   const pendingPermissions = new Map(); // permissionID -> { id, sessionID, action, resources, save, metadata, source, message, askedAt }
+  const pendingForms = new Map(); // formID（String）-> { id, sessionID, title, fields, metadata, createdAt, ... }
   const outcomes = new Map(); // sessionID -> "succeeded" | "failed" | "interrupted"
   const sessions = new Map(); // sessionID -> 缓存的会话信息
   const children = new Map(); // parentID -> Set<childID>（来自事件缓存）
@@ -348,17 +349,140 @@ export function createStateTracker(ctx, _options = {}) {
     return count;
   }
 
-  // 读取待回答表单/问题（ctx.session.form.list 不可用时忽略，返回 0）
-  async function getPendingFormsCount(sessionID) {
-    if (!ctx?.session?.form || typeof ctx.session.form.list !== "function") return 0;
-    try {
-      const res = await ctx.session.form.list({ sessionID });
-      const list = normalizePermissionList(res);
-      return list ? list.length : 0;
-    } catch (err) {
-      log(ctx, `读取待回答表单失败 ${sessionID}:`, err?.message || err);
-      return 0;
+  /* ----------------------------- 待回答表单（Form） ----------------------------- */
+
+  // 解析 form.list 返回：兼容数组、{data:[...]}、{items:[...]}、{data:{...单个}} 等；无法解析返回 null
+  function normalizeFormList(result) {
+    if (Array.isArray(result)) return result;
+    if (!result || typeof result !== "object") return null;
+    if (Array.isArray(result.data)) return result.data;
+    if (Array.isArray(result.items)) return result.items;
+    if (Array.isArray(result.forms)) return result.forms;
+    if (result.data && typeof result.data === "object") {
+      const dataObj = result.data;
+      if (Array.isArray(dataObj.forms)) return dataObj.forms;
+      if (Array.isArray(dataObj.items)) return dataObj.items;
+      if (Array.isArray(dataObj.entries)) return dataObj.entries;
+      if (dataObj.id != null || dataObj.formID != null) return [dataObj];
     }
+    if (result.id != null || result.formID != null) return [result];
+    return null;
+  }
+
+  // 规范化为内部表单记录：{ id, sessionID, title, fields, metadata, createdAt, ... }
+  function normalizeFormRecord(raw, fallbackSessionID = null, prev = null) {
+    if (!raw || typeof raw !== "object") return null;
+    const formObj = raw.form && typeof raw.form === "object" ? raw.form : raw;
+    const rawId = formObj.id ?? formObj.formID ?? raw.formID ?? null;
+    if (rawId == null || String(rawId).trim() === "") return null;
+    const sessionID =
+      formObj.sessionID ||
+      formObj.sessionId ||
+      raw.sessionID ||
+      raw.sessionId ||
+      fallbackSessionID ||
+      prev?.sessionID ||
+      null;
+    if (!sessionID) return null;
+    return {
+      ...(prev || {}),
+      ...formObj,
+      id: rawId,
+      sessionID,
+      title:
+        typeof formObj.title === "string"
+          ? formObj.title
+          : typeof prev?.title === "string"
+            ? prev.title
+            : "",
+      metadata: formObj.metadata ?? prev?.metadata ?? null,
+      fields: Array.isArray(formObj.fields)
+        ? formObj.fields
+        : Array.isArray(prev?.fields)
+          ? prev.fields
+          : [],
+      createdAt: prev?.createdAt ?? formObj.createdAt ?? raw.createdAt ?? Date.now(),
+    };
+  }
+
+  function cloneFormRecord(record) {
+    if (!record || typeof record !== "object") return record;
+    return {
+      ...record,
+      fields: Array.isArray(record.fields)
+        ? record.fields.map((field) =>
+            field && typeof field === "object" ? { ...field } : field,
+          )
+        : [],
+    };
+  }
+
+  // 返回该会话（或全部，无参数）pending 表单记录副本
+  function getPendingForms(sessionID = null) {
+    const out = [];
+    for (const record of pendingForms.values()) {
+      if (sessionID == null || record.sessionID === sessionID) out.push(cloneFormRecord(record));
+    }
+    return out;
+  }
+
+  // 按 formID 取 pending 表单记录（可选 sessionID 校验）；无则 null
+  function getPendingForm(formID, sessionID = null) {
+    if (formID == null) return null;
+    const record = pendingForms.get(String(formID));
+    if (!record) return null;
+    if (sessionID != null && record.sessionID !== sessionID) return null;
+    return cloneFormRecord(record);
+  }
+
+  function clearPendingForm(formID) {
+    if (formID == null) return false;
+    return pendingForms.delete(String(formID));
+  }
+
+  function clearFormsForSession(sessionID) {
+    if (!sessionID) return;
+    for (const [key, record] of Array.from(pendingForms.entries())) {
+      if (record.sessionID === sessionID) pendingForms.delete(key);
+    }
+  }
+
+  // 通过 ctx.session.form.list 刷新/对账；list 不可用或失败时保留本地事件记录的待回答表单
+  async function refreshPendingForms(sessionID) {
+    if (!sessionID) return [];
+    if (!ctx?.session?.form || typeof ctx.session.form.list !== "function") {
+      return getPendingForms(sessionID);
+    }
+    let result;
+    try {
+      result = await ctx.session.form.list({ sessionID });
+    } catch (err) {
+      log(ctx, `刷新待回答表单失败 ${sessionID}:`, err?.message || err);
+      return getPendingForms(sessionID);
+    }
+    const items = normalizeFormList(result);
+    if (items == null) return getPendingForms(sessionID);
+    const seen = new Set();
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const idGuess = item.id ?? item.formID ?? item.form?.id ?? null;
+      const prev = idGuess != null ? pendingForms.get(String(idGuess)) || null : null;
+      const record = normalizeFormRecord(item, sessionID, prev);
+      if (!record) continue;
+      if (record.sessionID === sessionID) seen.add(String(record.id));
+      pendingForms.set(String(record.id), record);
+    }
+    // 移除该会话中已不在宿主列表里的记录（已回复/取消/过期）；注意不误删其他 session
+    for (const [key, record] of Array.from(pendingForms.entries())) {
+      if (record.sessionID === sessionID && !seen.has(key)) pendingForms.delete(key);
+    }
+    return getPendingForms(sessionID);
+  }
+
+  // 待回答表单数量：优先刷新宿主列表，list 不可用/失败时回退本地事件记录
+  async function getPendingFormsCount(sessionID) {
+    const list = await refreshPendingForms(sessionID);
+    return Array.isArray(list) ? list.length : 0;
   }
 
   function resolveDirectory(info) {
@@ -431,6 +555,7 @@ export function createStateTracker(ctx, _options = {}) {
     fixedTitleUpdateInFlight.delete(sessionID);
     supervisorIds.delete(sessionID);
     clearPermissionsForSession(sessionID);
+    clearFormsForSession(sessionID);
     for (const job of Array.from(jobs.values())) {
       if (job.sessionID === sessionID || job.childSessionID === sessionID) jobs.delete(job.id);
     }
@@ -520,7 +645,7 @@ export function createStateTracker(ctx, _options = {}) {
     return { model: null, source: null };
   }
 
-  // agent 默认 > 全局默认（供 supervisor_create_session 等在会话尚未创建/无 model 时解析）
+  // agent 默认 > 全局默认（供 supervisor_session_create 等在会话尚未创建/无 model 时解析）
   async function resolveDefaultModelForAgent(agentName, directory) {
     const dir = directory || ctx?.location?.directory || null;
     const agentModel = await fetchAgentDefaultModel(agentName);
@@ -730,9 +855,9 @@ export function createStateTracker(ctx, _options = {}) {
     }
 
     // 4) 待回答的表单/问题
-    const pendingForms = await getPendingFormsCount(sessionID);
-    if (pendingForms > 0) {
-      return no(`存在未回答的表单/问题（${pendingForms} 个）`);
+    const pendingFormsTotal = await getPendingFormsCount(sessionID);
+    if (pendingFormsTotal > 0) {
+      return no(`存在未回答的表单/问题（${pendingFormsTotal} 个）`);
     }
 
     // 5) 后代会话检查（递归，深度上限 5）
@@ -801,11 +926,16 @@ export function createStateTracker(ctx, _options = {}) {
 
   async function getStatusDetails(sessionID, opts = {}) {
     const { includeDescendants = false, includeOutput = true } = opts;
-    // 尽量刷新待处理权限，使 pendingPermissions 返回准确（不可用时忽略）
+    // 尽量刷新待处理权限与待回答表单，使返回准确（不可用时忽略/回退本地记录）
     try {
       await refreshPendingPermissions(sessionID);
     } catch (err) {
       log(ctx, `刷新待处理权限失败 ${sessionID}:`, err?.message || err);
+    }
+    try {
+      await refreshPendingForms(sessionID);
+    } catch (err) {
+      log(ctx, `刷新待回答表单失败 ${sessionID}:`, err?.message || err);
     }
     let info = await refreshSession(sessionID);
     if (!info) {
@@ -891,6 +1021,7 @@ export function createStateTracker(ctx, _options = {}) {
       null;
     const interruptReason = lastInterruptReasons.get(sessionID) ?? null;
     const pendingPermissionsForSession = getPendingPermissions(sessionID);
+    const pendingFormsForSession = getPendingForms(sessionID);
     const project = describeProject(ctx, info);
 
     return {
@@ -913,7 +1044,8 @@ export function createStateTracker(ctx, _options = {}) {
       pendingPermissionCount: pendingPermissionCount(sessionID),
       pendingPermissions: pendingPermissionsForSession,
       pendingInboxCount: pendingInboxCount(sessionID),
-      pendingFormsCount: await getPendingFormsCount(sessionID),
+      pendingForms: pendingFormsForSession,
+      pendingFormsCount: pendingFormsForSession.length,
       createdAt: info?.time?.created ?? null,
       updatedAt: info?.time?.updated ?? null,
       busy: isTimeBusy(info?.time),
@@ -1268,6 +1400,58 @@ export function createStateTracker(ctx, _options = {}) {
         }
         break;
       }
+      case "form.created": {
+        const rawForm = data.form && typeof data.form === "object" ? data.form : data;
+        const idGuess = rawForm.id ?? rawForm.formID ?? data.formID ?? data.id ?? null;
+        if (idGuess == null) {
+          log(ctx, "忽略无法解析的 form.created 事件:", ev?.id);
+          break;
+        }
+        const prev = pendingForms.get(String(idGuess)) || null;
+        const record = normalizeFormRecord(data, null, prev);
+        if (!record) {
+          log(ctx, "忽略无法解析的 form.created 事件:", ev?.id);
+          break;
+        }
+        pendingForms.set(String(record.id), record);
+        watchEvent = {
+          ...ev,
+          data: {
+            ...data,
+            sessionID: record.sessionID,
+            formID: record.id,
+            form: record,
+          },
+        };
+        break;
+      }
+      case "form.replied":
+      case "form.cancelled": {
+        const formID =
+          data.id ?? data.formID ?? data.form?.id ?? data.form?.formID ?? null;
+        let sessionID =
+          data.sessionID ||
+          data.sessionId ||
+          data.form?.sessionID ||
+          data.form?.sessionId ||
+          null;
+        const record = formID != null ? pendingForms.get(String(formID)) || null : null;
+        if (!sessionID && record) sessionID = record.sessionID;
+        if (formID != null) pendingForms.delete(String(formID));
+        else if (sessionID) clearFormsForSession(sessionID);
+        if (sessionID) addSettledTarget(sessionID);
+        if (sessionID || formID != null) {
+          watchEvent = {
+            ...ev,
+            data: {
+              ...data,
+              ...(sessionID ? { sessionID } : {}),
+              ...(formID != null ? { formID } : {}),
+            },
+          };
+        }
+        break;
+      }
       case "permission.asked": {
         const sessionID = data.sessionID || data.sessionId;
         if (!sessionID) break;
@@ -1468,6 +1652,12 @@ export function createStateTracker(ctx, _options = {}) {
     getPendingPermission,
     clearPendingPermission,
     refreshPendingPermissions,
+    // 待回答表单（Form）
+    getPendingForms,
+    getPendingForm,
+    clearPendingForm,
+    refreshPendingForms,
+    getPendingFormsCount,
     hasRunningJobFor,
     hasRunningShell,
     hasPendingInbox,
@@ -1487,6 +1677,7 @@ export function createStateTracker(ctx, _options = {}) {
       return {
         running: new Set(running),
         pendingPermissions: new Map(pendingPermissions),
+        pendingForms: new Map(pendingForms),
         outcomes: new Map(outcomes),
         sessions: new Map(sessions),
         children: new Map(Array.from(children.entries()).map(([k, v]) => [k, new Set(v)])),

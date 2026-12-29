@@ -36,8 +36,18 @@ function createHarness({
   automationListImpl = null,
   automationListError = null,
   statusDetailsImpl = null,
-  storeSetFails = null,
-  hasStoreSetWatchRules = true,
+  trackFails = null,
+  hasTrackTargets = true,
+  policySetFails = null,
+  pendingForms: pendingFormsOption = [],
+  refreshFormsImpl = null,
+  formReplyError = null,
+  formCancelError = null,
+  hasFormApi = true,
+  automationDeleteResults = null,
+  automationDeleteImpl = null,
+  automationDeleteError = null,
+  hasAutomationDelete = true,
   updateNoop = false,
   hasAgentApi = true,
   contextResult = null,
@@ -51,7 +61,8 @@ function createHarness({
     prompt: [],
     synthetic: [],
     list: [],
-    watchRules: [],
+    trackTargets: [],
+    policySet: [],
     removedWatches: [],
     remove: [],
     modelList: [],
@@ -59,7 +70,6 @@ function createHarness({
     agentList: [],
     forgetSessions: [],
     cacheSessions: [],
-    syncTimers: 0,
     create: [],
     update: [],
     permissionReply: [],
@@ -67,6 +77,11 @@ function createHarness({
     refreshPermissions: [],
     automationCreate: [],
     automationList: [],
+    automationDelete: [],
+    formReply: [],
+    formCancel: [],
+    formList: [],
+    refreshForms: [],
     detailsCalls: [],
     fixedTitles: [],
     releasedTitles: [],
@@ -189,6 +204,23 @@ function createHarness({
   if (!hasRemove) delete ctx.session.remove;
   if (!hasModelApi) delete ctx.model;
   if (!hasAgentApi) delete ctx.agent;
+  ctx.session.form = {
+    async reply(input) {
+      calls.formReply.push(input);
+      if (formReplyError) throw formReplyError;
+      return {};
+    },
+    async cancel(input) {
+      calls.formCancel.push(input);
+      if (formCancelError) throw formCancelError;
+      return {};
+    },
+    async list(input) {
+      calls.formList.push(input);
+      return { data: [] };
+    },
+  };
+  if (!hasFormApi) delete ctx.session.form;
   ctx.permission = {
     async reply(input) {
       calls.permissionReply.push(input);
@@ -226,8 +258,18 @@ function createHarness({
           if (typeof automationListImpl === "function") return automationListImpl(input);
           return automationListResult;
         },
+        async delete(input) {
+          calls.automationDelete.push(input);
+          if (automationDeleteError) throw automationDeleteError;
+          if (typeof automationDeleteImpl === "function") return automationDeleteImpl(input);
+          if (Array.isArray(automationDeleteResults) && automationDeleteResults.length > 0) {
+            return automationDeleteResults.shift();
+          }
+          return {};
+        },
       },
     };
+    if (!hasAutomationDelete) delete ctx.experimental.automation.delete;
   }
 
   ctx.session.remove = async function removeSession(input) {
@@ -251,6 +293,9 @@ function createHarness({
   if (!hasRemove) delete ctx.session.remove;
 
   const pendingPermissions = (pendingPermissionsOption || []).map((r) => ({ ...r }));
+  const pendingForms = new Map(
+    (pendingFormsOption || []).filter((f) => f && f.id != null).map((f) => [String(f.id), { ...f }]),
+  );
 
   const fixedTitleMap = new Map();
   if (initialFixedTitles && typeof initialFixedTitles === "object") {
@@ -311,6 +356,25 @@ function createHarness({
           }
         }
       }
+    },
+    getPendingForm(formID, sessionID = null) {
+      const record = pendingForms.get(String(formID));
+      if (!record) return null;
+      if (sessionID != null && record.sessionID !== sessionID) return null;
+      return { ...record };
+    },
+    async refreshPendingForms(sessionID) {
+      calls.refreshForms.push(sessionID);
+      if (typeof refreshFormsImpl === "function") {
+        const items = await refreshFormsImpl(sessionID);
+        if (Array.isArray(items)) {
+          for (const item of items) pendingForms.set(String(item.id), { ...item });
+        }
+      }
+      return Array.from(pendingForms.values()).filter((f) => f.sessionID === sessionID);
+    },
+    clearPendingForm(formID) {
+      return pendingForms.delete(String(formID));
     },
     cacheSession(info) {
       calls.cacheSessions.push(info);
@@ -409,60 +473,73 @@ function createHarness({
     },
   };
 
-  const watchMap = new Map();
+  const trackedMap = new Map();
+  const policyMap = new Map();
   const store = {
-    async setWatchRules(sup, targets, patch) {
-      if (storeSetFails) throw new Error(storeSetFails === true ? "store write failed" : storeSetFails);
-      const now = new Date().toISOString();
-      const rules = targets.map((target) => {
-        const key = `${sup}|${target}`;
-        const prev = watchMap.get(key) || null;
-        const rule = {
-          supervisor_session_id: sup,
-          target_session_id: target,
-          events: patch.events !== undefined ? [...patch.events] : [...(prev?.events || [])],
-          interval_minutes:
-            patch.interval_minutes !== undefined
-              ? patch.interval_minutes
-              : prev?.interval_minutes ?? null,
-          updated_at: now,
-        };
-        watchMap.set(key, rule);
-        return { ...rule, events: [...rule.events] };
-      });
-      calls.watchRules.push(...rules);
-      return rules;
+    async setPolicy(sessionID, subagentKey, modelRef, setBy) {
+      calls.policySet.push({ sessionID, subagentKey, modelRef, setBy });
+      calls.order.push("setPolicy");
+      if (policySetFails) throw new Error(policySetFails === true ? "setPolicy failed" : policySetFails);
+      const entry = {
+        providerID: modelRef.providerID,
+        id: modelRef.id,
+        ...(modelRef.variant ? { variant: modelRef.variant } : {}),
+        set_by: setBy ?? null,
+        updated_at: new Date().toISOString(),
+      };
+      policyMap.set(`${sessionID}|${subagentKey}`, { session_id: sessionID, subagent: subagentKey, ...entry });
+      return entry;
     },
-    getWatch(sup, target) {
-      const rule = watchMap.get(`${sup}|${target}`);
-      return rule ? { ...rule, events: [...rule.events] } : null;
+    async deletePolicy(sessionID, subagentKey) {
+      return policyMap.delete(`${sessionID}|${subagentKey}`);
+    },
+    listPolicies(sessionID) {
+      return Array.from(policyMap.values()).filter((p) => p.session_id === sessionID);
+    },
+    async trackTargets(sup, targets) {
+      calls.trackTargets.push({ sup, targets: [...targets] });
+      if (trackFails) throw new Error(trackFails === true ? "track write failed" : trackFails);
+      const added = [];
+      const existing = [];
+      const now = new Date().toISOString();
+      for (const target of targets) {
+        if (!target || target === sup) continue;
+        const key = `${sup}|${target}`;
+        if (trackedMap.has(key)) existing.push(target);
+        else {
+          trackedMap.set(key, {
+            supervisor_session_id: sup,
+            target_session_id: target,
+            updated_at: now,
+          });
+          added.push(target);
+        }
+      }
+      const rules = Array.from(trackedMap.values())
+        .filter((r) => r.supervisor_session_id === sup)
+        .map((r) => ({ ...r }));
+      return { added, existing, rules };
     },
     async removeWatchRules(sup, targets) {
       calls.removedWatches.push({ sup, targets });
       const removed = [];
       for (const target of targets) {
         const key = `${sup}|${target}`;
-        if (watchMap.delete(key)) {
+        if (trackedMap.delete(key)) {
           removed.push({ supervisor_session_id: sup, target_session_id: target });
         }
       }
       return removed;
     },
     listWatchesForSupervisor(sup) {
-      return Array.from(watchMap.values())
+      return Array.from(trackedMap.values())
         .filter((r) => r.supervisor_session_id === sup)
-        .map((r) => ({ ...r, events: [...r.events] }));
+        .map((r) => ({ ...r }));
     },
   };
-  if (!hasStoreSetWatchRules) {
-    delete store.setWatchRules;
-    delete store.getWatch;
-  }
+  if (!hasTrackTargets) delete store.trackTargets;
 
   const watch = {
-    syncTimers() {
-      calls.syncTimers += 1;
-    },
     clearFlagsForSupervisor(supervisorSessionID, targetSessionIDs) {
       calls.clearedFlags.push({ supervisorSessionID, targetSessionIDs });
     },
@@ -496,58 +573,80 @@ async function quiet(fn) {
 test("注册 16 个工具且 description 包含相应用法提示", async () => {
   const h = createHarness({ sessions: [{ id: "ses_a", agent: "orchestrator" }] });
   await h.register();
-  assert.equal(SUPERVISOR_TOOL_NAMES.length, 16);
-  assert.equal("supervisor_list_models" in h.tools, false);
-  assert.ok(!SUPERVISOR_TOOL_NAMES.includes("supervisor_list_models"));
+  assert.deepEqual(SUPERVISOR_TOOL_NAMES, [
+    "supervisor_session_list",
+    "supervisor_session_create",
+    "supervisor_session_status",
+    "supervisor_session_details",
+    "supervisor_session_messages",
+    "supervisor_session_send",
+    "supervisor_session_rename",
+    "supervisor_session_interrupt",
+    "supervisor_session_delete",
+    "supervisor_subagent_set_model",
+    "supervisor_capabilities_get",
+    "supervisor_permission_reply",
+    "supervisor_form_reply",
+    "supervisor_automation_create",
+    "supervisor_automation_list",
+    "supervisor_automation_delete",
+  ]);
   assert.deepEqual(Object.keys(h.tools).sort(), [...SUPERVISOR_TOOL_NAMES].sort());
+  for (const removed of ["supervisor_watch", "supervisor_list_watches", "supervisor_list_models"]) {
+    assert.equal(removed in h.tools, false);
+  }
 
   const d = (name) => h.tools[name].description;
-  assert.ok(d("supervisor_list_sessions").includes("忽略所有 agent 为 supervisor"));
-  assert.ok(d("supervisor_list_sessions").includes("反复全量列举"));
-  assert.ok(d("supervisor_get_session_status").includes("supervisor_watch"));
-  assert.ok(d("supervisor_get_session_status").includes("反复查询"));
-  const detailsDesc = d("supervisor_get_session_details");
-  for (const kw of ["缓存命中率", "累计 tokens", "上下文", "最近一次", "supervisor_read_messages", "未知"]) {
+  assert.ok(d("supervisor_session_list").includes("忽略所有 agent 为 supervisor"));
+  assert.ok(d("supervisor_session_list").includes("反复全量列举"));
+  assert.ok(d("supervisor_session_status").includes("反复查询"));
+  assert.ok(d("supervisor_session_status").includes("后台通知"));
+  const detailsDesc = d("supervisor_session_details");
+  for (const kw of ["缓存命中率", "累计 tokens", "上下文", "最近一次", "supervisor_session_messages", "未知"]) {
     assert.ok(detailsDesc.includes(kw), `details description 缺少 ${kw}`);
   }
-  assert.ok(d("supervisor_read_messages").includes("supervisor_watch"));
-  assert.ok(d("supervisor_read_messages").includes("循环读取"));
-  assert.ok(d("supervisor_send_message").includes("supervisor_watch"));
-  assert.ok(d("supervisor_send_message").includes("delivery"));
-  assert.ok(d("supervisor_send_message").includes("auto_watch"));
-  assert.ok(d("supervisor_create_session").includes("auto_watch"));
-  assert.ok(d("supervisor_create_session").includes("supervisor_get_capabilities"));
-  assert.ok(d("supervisor_interrupt_session").includes("中断后"));
-  assert.ok(d("supervisor_set_subagent_model").includes("拒绝"));
-  assert.ok(d("supervisor_watch").includes("默认已自动添加 watch"));
-  assert.ok(d("supervisor_watch").includes('events=["settled","failed"]'));
-  // 新工具 description 关键约束
-  assert.ok(d("supervisor_get_capabilities").includes("default_agent"));
-  assert.ok(d("supervisor_get_capabilities").includes("Agents"));
-  assert.ok(d("supervisor_rename_session").includes("不能重命名 supervisor 自身会话"));
-  assert.ok(d("supervisor_list_watches").includes("include_status"));
-  assert.ok(d("supervisor_reply_permission").includes("once"));
-  assert.ok(d("supervisor_reply_permission").includes("always"));
-  assert.ok(d("supervisor_reply_permission").includes("reject"));
+  assert.ok(d("supervisor_session_messages").includes("循环读取"));
+  assert.ok(d("supervisor_session_send").includes("delivery"));
+  assert.ok(d("supervisor_session_send").includes("后台通知"));
+  assert.ok(d("supervisor_session_create").includes("subagent_models"));
+  assert.ok(d("supervisor_session_create").includes("supervisor_capabilities_get"));
+  assert.ok(d("supervisor_session_interrupt").includes("中断后"));
+  assert.ok(d("supervisor_subagent_set_model").includes("拒绝"));
+  assert.ok(d("supervisor_capabilities_get").includes("default_agent"));
+  assert.ok(d("supervisor_capabilities_get").includes("Agents"));
+  assert.ok(d("supervisor_capabilities_get").includes("include_variants"));
+  assert.ok(d("supervisor_capabilities_get").includes("include_disabled"));
+  assert.ok(d("supervisor_session_rename").includes("不能重命名 supervisor 自身会话"));
+  assert.ok(d("supervisor_permission_reply").includes("once"));
+  assert.ok(d("supervisor_permission_reply").includes("always"));
+  assert.ok(d("supervisor_permission_reply").includes("reject"));
+  assert.ok(d("supervisor_form_reply").includes("external"));
+  assert.ok(d("supervisor_form_reply").includes("cancel"));
+  assert.ok(d("supervisor_form_reply").includes("用户明确授权"));
   assert.ok(d("supervisor_automation_create").includes("experimental"));
   assert.ok(d("supervisor_automation_list").includes("automation_id"));
-
-  // 新工具 description 关键约束
-  const capsDesc = d("supervisor_get_capabilities");
-  assert.ok(capsDesc.includes("provider/model#variant") || capsDesc.includes("provider/model"));
-  assert.ok(capsDesc.includes("include_variants"));
-  assert.ok(capsDesc.includes("include_disabled"));
-  assert.ok(d("supervisor_create_session").includes("title"));
-  const deleteDesc = d("supervisor_delete_session");
-  assert.ok(deleteDesc.includes("仅当用户明确要求删除某个具体会话时才可调用"));
-  assert.ok(deleteDesc.includes("不得自行"));
-  assert.ok(deleteDesc.includes("级联删除"));
-  assert.ok(deleteDesc.includes("不可恢复"));
-  assert.ok(deleteDesc.includes("supervisor 自身会话"));
-  assert.ok(deleteDesc.includes("dry_run"));
+  assert.ok(d("supervisor_automation_delete").includes("仅允许删除当前 supervisor"));
+  assert.ok(d("supervisor_automation_delete").includes("dry_run"));
+  const deleteDesc = d("supervisor_session_delete");
+  for (const kw of ["仅当用户明确要求删除某个具体会话时才可调用", "不得自行", "级联删除", "不可恢复", "supervisor 自身会话", "dry_run"]) {
+    assert.ok(deleteDesc.includes(kw), `delete description 缺少 ${kw}`);
+  }
+  // 参数 schema：无 watch/auto_watch 暴露，新增 subagent_models/form_reply/automation_delete
+  const sendProps = h.tools.supervisor_session_send.input.properties;
+  assert.equal("auto_watch" in sendProps, false);
+  assert.ok(sendProps.delivery);
+  const createProps = h.tools.supervisor_session_create.input.properties;
+  assert.equal("auto_watch" in createProps, false);
+  assert.equal(createProps.subagent_models.type, "object");
+  assert.equal(createProps.subagent_models.additionalProperties.type, "string");
+  const formProps = h.tools.supervisor_form_reply.input.properties;
+  for (const key of ["session_id", "form_id", "answer", "cancel", "message"]) {
+    assert.ok(key in formProps, `form_reply 缺少参数 ${key}`);
+  }
+  const autoDelProps = h.tools.supervisor_automation_delete.input.properties;
+  assert.ok(autoDelProps.automation_id && autoDelProps.dry_run);
 });
-
-test("supervisor_list_sessions 忽略所有 supervisor 会话并注明数量", async () => {
+test("supervisor_session_list 忽略所有 supervisor 会话并注明数量", async () => {
   const sessions = [
     { id: "ses_a", agent: "orchestrator", title: "托管A", time: { updated: 1 } },
     { id: "ses_sup", agent: "supervisor", title: "Supervisor" },
@@ -556,14 +655,14 @@ test("supervisor_list_sessions 忽略所有 supervisor 会话并注明数量", a
   ];
   const h = createHarness({ sessions });
   await h.register();
-  const res = await h.tools.supervisor_list_sessions.execute({}, supCtx);
+  const res = await h.tools.supervisor_session_list.execute({}, supCtx);
   assert.ok(res.content.includes("托管A") && res.content.includes("托管B"), res.content);
   assert.ok(!res.content.includes("ses_sup") && !res.content.includes("ses_other_sup"), res.content);
   assert.ok(res.content.includes("已忽略 2 个 supervisor 会话"), res.content);
   assert.equal(h.calls.list[0].limit, 100);
 
   // limit 在忽略 supervisor 之后生效
-  const limited = await h.tools.supervisor_list_sessions.execute({ limit: 1 }, supCtx);
+  const limited = await h.tools.supervisor_session_list.execute({ limit: 1 }, supCtx);
   assert.ok(limited.content.includes("共 1 个"), limited.content);
   assert.ok(limited.content.includes("托管A"), limited.content);
   assert.ok(!limited.content.includes("托管B"));
@@ -571,7 +670,7 @@ test("supervisor_list_sessions 忽略所有 supervisor 会话并注明数量", a
   // 全部都是 supervisor 时仍注明忽略数量
   const onlySup = createHarness({ sessions: [{ id: "ses_sup_only", agent: "supervisor" }] });
   await onlySup.register();
-  const empty = await onlySup.tools.supervisor_list_sessions.execute({}, supCtx);
+  const empty = await onlySup.tools.supervisor_session_list.execute({}, supCtx);
   assert.ok(empty.content.includes("共 0 个"), empty.content);
   assert.ok(empty.content.includes("已忽略 1 个 supervisor 会话"), empty.content);
 });
@@ -601,21 +700,21 @@ test("get_session_status 仅在存在 running 目标时追加等待提示", asyn
     },
   });
   await runningHarness.register();
-  const runningRes = await runningHarness.tools.supervisor_get_session_status.execute(
+  const runningRes = await runningHarness.tools.supervisor_session_status.execute(
     { session_id: "ses_run" },
     supCtx,
   );
   assert.ok(runningRes.content.includes("状态: running"), runningRes.content);
   assert.ok(
     runningRes.content.includes(
-      "如仍需等待结果：通过 send_message/create_session 派发的目标默认已自动 watch（settled/failed/permission-waiting），可结束回合等通知；用 supervisor_list_watches 查看监听；需要自定义/周期时再用 supervisor_watch；不必反复查询。",
+      "如仍需等待结果：通过 supervisor_session_send / supervisor_session_create 派发的目标会自动纳入后台通知（settled/failed/interrupted/permission-waiting/form-waiting），可结束回合等待通知；收到通知先核实再汇报；不必反复查询。",
     ),
     runningRes.content,
   );
 
   const idleHarness = createHarness({ sessions: [{ id: "ses_idle", agent: "orchestrator" }] });
   await idleHarness.register();
-  const idleRes = await idleHarness.tools.supervisor_get_session_status.execute(
+  const idleRes = await idleHarness.tools.supervisor_session_status.execute(
     { session_id: "ses_idle" },
     supCtx,
   );
@@ -623,59 +722,24 @@ test("get_session_status 仅在存在 running 目标时追加等待提示", asyn
   assert.ok(!idleRes.content.includes("如仍需等待结果"), idleRes.content);
 });
 
-test("send_message 默认 delivery=queue 并默认自动添加 watch", async () => {
+test("session_send 默认 delivery=queue 并自动 trackTargets（无 watch 文案）", async () => {
   const h = createHarness({ sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }] });
   await h.register();
-  const res = await h.tools.supervisor_send_message.execute(
+  const res = await h.tools.supervisor_session_send.execute(
     { session_id: "ses_a", message: "请处理任务" },
     supCtx,
   );
   assert.ok(res.content.includes("已发送"), res.content);
   assert.ok(res.content.includes("delivery=queue"), res.content);
-  assert.ok(res.content.includes("已自动开启 watch"), res.content);
-  assert.ok(res.content.includes("settled, failed, permission-waiting"), res.content);
-  assert.ok(res.content.includes("supervisor_list_watches"), res.content);
+  assert.ok(!/watch/i.test(res.content), res.content);
   assert.equal(h.calls.prompt.length, 1);
   assert.equal(h.calls.prompt[0].delivery, "queue");
-  const rule = h.calls.watchRules.at(-1);
-  assert.equal(rule.target_session_id, "ses_a");
-  assert.deepEqual(rule.events, ["settled", "failed", "permission-waiting"]);
-  assert.equal("supervisor_directory" in rule, false);
-  assert.equal(h.calls.syncTimers, 0, "ensureAutoWatch 不应调用 syncTimers（不改周期）");
+  assert.deepEqual(h.calls.trackTargets, [{ sup: "ses_sup", targets: ["ses_a"] }]);
 });
-
-test("supervisor_watch 开启成功时提示可以结束回合，且不写旧 supervisor_directory 字段", async () => {
+test("supervisor_session_details 返回用量/模型信息且校验调用方", async () => {
   const h = createHarness({ sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }] });
   await h.register();
-
-  const on = await h.tools.supervisor_watch.execute(
-    { session_ids: ["ses_a"], enabled: true, events: ["settled", "failed"] },
-    supCtx,
-  );
-  assert.ok(on.content.includes("ses_a"), on.content);
-  assert.ok(on.content.includes("已开启；可以结束回合等待通知。"), on.content);
-  assert.equal("supervisor_directory" in h.calls.watchRules.at(-1), false);
-
-  // 即使 ToolContext.directory 存在也不再写入规则字段
-  await h.tools.supervisor_watch.execute(
-    { session_ids: ["ses_a"], enabled: true, events: ["settled"] },
-    { ...supCtx, directory: "/ctx/dir/" },
-  );
-  assert.equal("supervisor_directory" in h.calls.watchRules.at(-1), false);
-  assert.deepEqual(h.calls.watchRules.at(-1).events, ["settled"]);
-
-  const off = await h.tools.supervisor_watch.execute(
-    { session_ids: ["ses_a"], enabled: false },
-    supCtx,
-  );
-  assert.ok(!off.content.includes("已开启；可以结束回合等待通知。"), off.content);
-  assert.equal(h.calls.syncTimers, 3, "watchTool 手动开启/更新/关闭仍调用 syncTimers");
-});
-
-test("supervisor_get_session_details 返回用量/模型信息且校验调用方", async () => {
-  const h = createHarness({ sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }] });
-  await h.register();
-  const res = await h.tools.supervisor_get_session_details.execute({ session_id: "ses_a" }, supCtx);
+  const res = await h.tools.supervisor_session_details.execute({ session_id: "ses_a" }, supCtx);
   assert.ok(res.content.includes("【托管A】 (ses_a)"), res.content);
   assert.ok(res.content.includes("会话累计: input=1000"), res.content);
   assert.ok(res.content.includes("total=1600"), res.content);
@@ -688,12 +752,12 @@ test("supervisor_get_session_details 返回用量/模型信息且校验调用方
   try {
     await assert.rejects(
       () =>
-        h.tools.supervisor_get_session_details.execute(
+        h.tools.supervisor_session_details.execute(
           { session_id: "ses_a" },
           { agent: "orchestrator", sessionID: "ses_a" },
         ),
       (err) => {
-        assert.ok(err.message.includes("supervisor_get_session_details"), err.message);
+        assert.ok(err.message.includes("supervisor_session_details"), err.message);
         assert.ok(err.message.includes("仅 supervisor agent 可调用"), err.message);
         return true;
       },
@@ -703,7 +767,7 @@ test("supervisor_get_session_details 返回用量/模型信息且校验调用方
   }
 });
 
-test("supervisor_get_capabilities 完整覆盖模型/变体/禁用/过滤（原 list_models 能力）", async () => {
+test("supervisor_capabilities_get 完整覆盖模型/变体/禁用/过滤（原 list_models 能力）", async () => {
   const modelListResult = {
     location: {},
     data: [
@@ -742,7 +806,7 @@ test("supervisor_get_capabilities 完整覆盖模型/变体/禁用/过滤（原 
   const h = createHarness({ modelListResult });
   await h.register();
 
-  const all = await h.tools.supervisor_get_capabilities.execute({}, supCtx);
+  const all = await h.tools.supervisor_capabilities_get.execute({}, supCtx);
   assert.deepEqual(h.calls.modelList[0], { location: { directory: "/tmp/demo" } });
   assert.ok(all.content.includes("provA/m1 | 名称: Model One | 变体: #low, #high | 状态: active"), all.content);
   assert.ok(all.content.includes("provB/m3 | 名称: Beta Model | 变体: #max | 状态: beta"), all.content);
@@ -754,13 +818,13 @@ test("supervisor_get_capabilities 完整覆盖模型/变体/禁用/过滤（原 
   assert.ok(all.content.includes("model 写法: provider/model 或 provider/model#variant"), all.content);
 
   // provider 精确、不区分大小写；禁用仍隐藏
-  const byProvider = await h.tools.supervisor_get_capabilities.execute({ provider: "PROVA" }, supCtx);
+  const byProvider = await h.tools.supervisor_capabilities_get.execute({ provider: "PROVA" }, supCtx);
   assert.ok(byProvider.content.includes("provA/m1"), byProvider.content);
   assert.ok(!byProvider.content.includes("provB/m3"), byProvider.content);
   assert.ok(byProvider.content.includes("已隐藏 1 个禁用模型"), byProvider.content);
 
   // include_disabled=true 显示禁用模型
-  const withDisabled = await h.tools.supervisor_get_capabilities.execute(
+  const withDisabled = await h.tools.supervisor_capabilities_get.execute(
     { provider: "prova", include_disabled: true },
     supCtx,
   );
@@ -771,15 +835,15 @@ test("supervisor_get_capabilities 完整覆盖模型/变体/禁用/过滤（原 
   assert.ok(!withDisabled.content.includes("已隐藏"), withDisabled.content);
 
   // filter 对 provider/model 与名称子串匹配（不区分大小写）
-  const byName = await h.tools.supervisor_get_capabilities.execute({ filter: "beta" }, supCtx);
+  const byName = await h.tools.supervisor_capabilities_get.execute({ filter: "beta" }, supCtx);
   assert.ok(byName.content.includes("provB/m3"), byName.content);
   assert.ok(!byName.content.includes("provA/m1"), byName.content);
-  const byId = await h.tools.supervisor_get_capabilities.execute({ filter: "PROVA/M1" }, supCtx);
+  const byId = await h.tools.supervisor_capabilities_get.execute({ filter: "PROVA/M1" }, supCtx);
   assert.ok(byId.content.includes("provA/m1"), byId.content);
   assert.ok(!byId.content.includes("provB/m3"), byId.content);
 
   // include_variants=false 省略变体段
-  const noVariants = await h.tools.supervisor_get_capabilities.execute(
+  const noVariants = await h.tools.supervisor_capabilities_get.execute(
     { filter: "Model One", include_variants: false },
     supCtx,
   );
@@ -787,15 +851,15 @@ test("supervisor_get_capabilities 完整覆盖模型/变体/禁用/过滤（原 
   assert.ok(!noVariants.content.includes("变体:"), noVariants.content);
 
   // 过滤后为空
-  const empty = await h.tools.supervisor_get_capabilities.execute({ filter: "no-such-model" }, supCtx);
+  const empty = await h.tools.supervisor_capabilities_get.execute({ filter: "no-such-model" }, supCtx);
   assert.ok(empty.content.includes("没有匹配的模型"), empty.content);
 
   // 指定 directory 传递
-  await h.tools.supervisor_get_capabilities.execute({ directory: "/other" }, supCtx);
+  await h.tools.supervisor_capabilities_get.execute({ directory: "/other" }, supCtx);
   assert.deepEqual(h.calls.modelList.at(-1), { location: { directory: "/other" } });
 });
 
-test("supervisor_get_capabilities 目录调用失败/为空回退无参调用；全失败时降级标注不可用", async () => {
+test("supervisor_capabilities_get 目录调用失败/为空回退无参调用；全失败时降级标注不可用", async () => {
   let call = 0;
   const h = createHarness({
     modelListImpl() {
@@ -810,7 +874,7 @@ test("supervisor_get_capabilities 目录调用失败/为空回退无参调用；
   });
   await h.register();
   await quiet(async () => {
-    const res = await h.tools.supervisor_get_capabilities.execute({}, supCtx);
+    const res = await h.tools.supervisor_capabilities_get.execute({}, supCtx);
     assert.ok(res.content.includes("p/m"), res.content);
     assert.equal(h.calls.modelList.length, 2);
     assert.equal(h.calls.modelList[1], undefined);
@@ -824,12 +888,12 @@ test("supervisor_get_capabilities 目录调用失败/为空回退无参调用；
   });
   await allFail.register();
   await quiet(async () => {
-    const degraded = await allFail.tools.supervisor_get_capabilities.execute({}, supCtx);
+    const degraded = await allFail.tools.supervisor_capabilities_get.execute({}, supCtx);
     assert.ok(degraded.content.includes("模型: 不可用（all list failed）"), degraded.content);
   });
 });
 
-test("supervisor_delete_session：拒绝 self/不存在，dry_run 预览子会话不删除", async () => {
+test("supervisor_session_delete：拒绝 self/不存在，dry_run 预览子会话不删除", async () => {
   const sessions = [
     { id: "ses_target", title: "目标会话", agent: "orchestrator", model: { providerID: "p", id: "m" }, location: { directory: "/tmp/demo" } },
     { id: "ses_child", parentID: "ses_target", title: "子会话", agent: "oracle" },
@@ -839,15 +903,15 @@ test("supervisor_delete_session：拒绝 self/不存在，dry_run 预览子会�
   await h.register();
 
   await assert.rejects(
-    () => h.tools.supervisor_delete_session.execute({ session_id: "ses_sup" }, supCtx),
+    () => h.tools.supervisor_session_delete.execute({ session_id: "ses_sup" }, supCtx),
     /自身会话/,
   );
   await assert.rejects(
-    () => h.tools.supervisor_delete_session.execute({ session_id: "ses_missing" }, supCtx),
+    () => h.tools.supervisor_session_delete.execute({ session_id: "ses_missing" }, supCtx),
     /不存在|无法读取/,
   );
 
-  const preview = await h.tools.supervisor_delete_session.execute(
+  const preview = await h.tools.supervisor_session_delete.execute(
     { session_id: "ses_target", dry_run: true },
     supCtx,
   );
@@ -861,14 +925,14 @@ test("supervisor_delete_session：拒绝 self/不存在，dry_run 预览子会�
   assert.ok(h.sessionMap.has("ses_target"));
 
   // 目标是 supervisor 会话时给出警告
-  const supPreview = await h.tools.supervisor_delete_session.execute(
+  const supPreview = await h.tools.supervisor_session_delete.execute(
     { session_id: "ses_sup_child", dry_run: true },
     supCtx,
   );
   assert.ok(supPreview.content.includes("警告"), supPreview.content);
 });
 
-test("supervisor_delete_session：实际删除调用 remove、清理缓存/watch 并核对级联子会话", async () => {
+test("supervisor_session_delete：实际删除调用 remove、清理缓存/通知归属并核对级联子会话", async () => {
   const sessions = [
     { id: "ses_target", title: "目标会话", agent: "orchestrator", location: { directory: "/tmp/demo" } },
     { id: "ses_child", parentID: "ses_target", title: "子会话", agent: "oracle" },
@@ -876,7 +940,7 @@ test("supervisor_delete_session：实际删除调用 remove、清理缓存/watch
   ];
   const h = createHarness({ sessions });
   await h.register();
-  const res = await h.tools.supervisor_delete_session.execute(
+  const res = await h.tools.supervisor_session_delete.execute(
     { session_id: "ses_target" },
     supCtx,
   );
@@ -889,7 +953,6 @@ test("supervisor_delete_session：实际删除调用 remove、清理缓存/watch
   assert.deepEqual(h.calls.removedWatches, [
     { sup: "ses_sup", targets: ["ses_target", "ses_child"] },
   ]);
-  assert.equal(h.calls.syncTimers, 1);
   assert.deepEqual(h.calls.clearedFlags, [
     { supervisorSessionID: "ses_sup", targetSessionIDs: ["ses_target", "ses_child"] },
   ]);
@@ -906,7 +969,7 @@ test("supervisor_delete_session：实际删除调用 remove、清理缓存/watch
     removeNoop: true,
   });
   await noop.register();
-  const still = await noop.tools.supervisor_delete_session.execute(
+  const still = await noop.tools.supervisor_session_delete.execute(
     { session_id: "ses_target" },
     supCtx,
   );
@@ -920,7 +983,7 @@ test("supervisor_delete_session：实际删除调用 remove、清理缓存/watch
   console.error = () => {};
   try {
     await assert.rejects(
-      () => noRemove.tools.supervisor_delete_session.execute({ session_id: "ses_x" }, supCtx),
+      () => noRemove.tools.supervisor_session_delete.execute({ session_id: "ses_x" }, supCtx),
       /ctx\.session\.remove/,
     );
   } finally {
@@ -932,18 +995,18 @@ test("supervisor_delete_session：实际删除调用 remove、清理缓存/watch
   try {
     await assert.rejects(
       () =>
-        h.tools.supervisor_delete_session.execute(
+        h.tools.supervisor_session_delete.execute(
           { session_id: "ses_keep" },
           { agent: "orchestrator", sessionID: "ses_keep" },
         ),
-      /supervisor_delete_session/,
+      /supervisor_session_delete/,
     );
   } finally {
     console.error = originalError;
   }
 });
 
-test("supervisor_create_session：省略 model 时回读并用 agent 默认模型解析，输出模型 ID", async () => {
+test("supervisor_session_create：省略 model 时回读并用 agent 默认模型解析，输出模型 ID", async () => {
   const h = createHarness({
     defaultModelResult: { model: { providerID: "p", id: "agent-m" }, source: "agent_default" },
     modelListResult: {
@@ -960,7 +1023,7 @@ test("supervisor_create_session：省略 model 时回读并用 agent 默认模�
     },
   });
   await h.register();
-  const res = await h.tools.supervisor_create_session.execute({ title: "新任务" }, supCtx);
+  const res = await h.tools.supervisor_session_create.execute({ title: "新任务" }, supCtx);
   assert.ok(res.content.includes("- 模型 ID: p/agent-m"), res.content);
   assert.ok(res.content.includes("来源: agent_default"), res.content);
   assert.ok(res.content.includes("模型名: Agent Model"), res.content);
@@ -973,29 +1036,29 @@ test("supervisor_create_session：省略 model 时回读并用 agent 默认模�
   assert.equal(cached.model.id, "agent-m");
 });
 
-test("supervisor_create_session：显式 model 且创建结果无 model 时标注 requested；解析不到显示未知并提示 capabilities", async () => {
+test("supervisor_session_create：显式 model 且创建结果无 model 时标注 requested；解析不到显示未知并提示 capabilities", async () => {
   const h = createHarness({ createPersistModel: false });
   await h.register();
-  const explicit = await h.tools.supervisor_create_session.execute(
+  const explicit = await h.tools.supervisor_session_create.execute(
     { title: "显式模型", model: "prov/x#high" },
     supCtx,
   );
   assert.ok(explicit.content.includes("- 模型 ID: prov/x#high"), explicit.content);
   assert.ok(explicit.content.includes("来源: requested"), explicit.content);
 
-  const unknown = await h.tools.supervisor_create_session.execute(
+  const unknown = await h.tools.supervisor_session_create.execute(
     { title: "无模型" },
     supCtx,
   );
   assert.ok(unknown.content.includes("- 模型 ID: 未知"), unknown.content);
-  assert.ok(unknown.content.includes("supervisor_get_capabilities"), unknown.content);
+  assert.ok(unknown.content.includes("supervisor_capabilities_get"), unknown.content);
   assert.ok(!unknown.content.includes("（未指定）"), unknown.content);
 });
 
 test("create_session(title)：标题匹配时 payload 带 title、不 update、固定标题后发送 prompt", async () => {
   const h = createHarness();
   await h.register();
-  const res = await h.tools.supervisor_create_session.execute(
+  const res = await h.tools.supervisor_session_create.execute(
     { title: "  固定标题  ", prompt: "开始工作" },
     supCtx,
   );
@@ -1003,7 +1066,7 @@ test("create_session(title)：标题匹配时 payload 带 title、不 update、�
   assert.equal(h.calls.create[0].title, "固定标题");
   assert.equal(h.calls.update.length, 0);
   assert.ok(res.content.includes("- title: 固定标题"), res.content);
-  assert.ok(res.content.includes("已自动开启 watch"), res.content);
+  assert.deepEqual(h.calls.trackTargets, [{ sup: "ses_sup", targets: ["ses_created_1"] }]);
   assert.equal(h.calls.prompt.length, 1);
   assert.equal(h.calls.prompt[0].sessionID, "ses_created_1");
   assert.ok(h.calls.order.indexOf("create") < h.calls.order.indexOf("prompt"));
@@ -1012,7 +1075,7 @@ test("create_session(title)：标题匹配时 payload 带 title、不 update、�
 
   await quiet(async () => {
     await assert.rejects(
-      () => h.tools.supervisor_create_session.execute({ title: "x".repeat(201) }, supCtx),
+      () => h.tools.supervisor_session_create.execute({ title: "x".repeat(201) }, supCtx),
       /title 过长/,
     );
   });
@@ -1025,7 +1088,7 @@ test("create_session(title)：create 返回标题缺失/不同时先 update 修�
       createTitleValue: "自动生成标题",
     });
     await h.register();
-    const res = await h.tools.supervisor_create_session.execute(
+    const res = await h.tools.supervisor_session_create.execute(
       { title: "我的托管标题", prompt: "执行任务" },
       supCtx,
     );
@@ -1045,7 +1108,7 @@ test("create_session(title)：create 返回标题缺失/不同时先 update 修�
   }
 });
 
-test("create_session(title)：update 失败或回读仍不符时 reject，且不发 prompt/不 watch/不固定", async () => {
+test("create_session(title)：update 失败或回读仍不符时 reject，且不发 prompt/不注册追踪/不固定", async () => {
   const updateFail = createHarness({
     createTitleMode: "different",
     updateError: new Error("update boom"),
@@ -1054,7 +1117,7 @@ test("create_session(title)：update 失败或回读仍不符时 reject，且不
   await quiet(async () => {
     await assert.rejects(
       () =>
-        updateFail.tools.supervisor_create_session.execute(
+        updateFail.tools.supervisor_session_create.execute(
           { title: "期望标题", prompt: "不应发送" },
           supCtx,
         ),
@@ -1068,8 +1131,7 @@ test("create_session(title)：update 失败或回读仍不符时 reject，且不
     );
   });
   assert.equal(updateFail.calls.prompt.length, 0);
-  assert.equal(updateFail.calls.watchRules.length, 0);
-  assert.equal(updateFail.calls.syncTimers, 0);
+  assert.equal(updateFail.calls.trackTargets.length, 0);
   assert.deepEqual(updateFail.calls.fixedTitles, []);
 
   const mismatch = createHarness({
@@ -1081,7 +1143,7 @@ test("create_session(title)：update 失败或回读仍不符时 reject，且不
   await quiet(async () => {
     await assert.rejects(
       () =>
-        mismatch.tools.supervisor_create_session.execute(
+        mismatch.tools.supervisor_session_create.execute(
           { title: "期望标题", prompt: "不应发送" },
           supCtx,
         ),
@@ -1097,15 +1159,14 @@ test("create_session(title)：update 失败或回读仍不符时 reject，且不
   });
   assert.equal(mismatch.calls.update.length, 1);
   assert.equal(mismatch.calls.prompt.length, 0);
-  assert.equal(mismatch.calls.watchRules.length, 0);
-  assert.equal(mismatch.calls.syncTimers, 0);
+  assert.equal(mismatch.calls.trackTargets.length, 0);
   assert.deepEqual(mismatch.calls.fixedTitles, []);
 });
 
 test("create_session 不传 title：不改标题、不 update、不固定，prompt 正常发送", async () => {
   const h = createHarness();
   await h.register();
-  const res = await h.tools.supervisor_create_session.execute({ prompt: "自动命名任务" }, supCtx);
+  const res = await h.tools.supervisor_session_create.execute({ prompt: "自动命名任务" }, supCtx);
   assert.equal("title" in h.calls.create[0], false);
   assert.equal(h.calls.update.length, 0);
   assert.equal(h.calls.prompt.length, 1);
@@ -1114,7 +1175,7 @@ test("create_session 不传 title：不改标题、不 update、不固定，prom
 
   const autoNamed = createHarness({ createTitleMode: () => "宿主自动标题" });
   await autoNamed.register();
-  const res2 = await autoNamed.tools.supervisor_create_session.execute({}, supCtx);
+  const res2 = await autoNamed.tools.supervisor_session_create.execute({}, supCtx);
   assert.ok(res2.content.includes("- title: 宿主自动标题"), res2.content);
   assert.equal(autoNamed.calls.update.length, 0);
 });
@@ -1135,8 +1196,8 @@ test("工具可见性 hook：supervisor 保留 supervisor_* 与 read/glob/grep�
   assert.equal(typeof hook, "function");
 
   const allTools = [
-    "supervisor_list_sessions",
-    "supervisor_watch",
+    "supervisor_session_list",
+    "supervisor_form_reply",
     "read",
     "glob",
     "grep",
@@ -1157,7 +1218,7 @@ test("工具可见性 hook：supervisor 保留 supervisor_* 与 read/glob/grep�
   await hook({ agent: "supervisor", sessionID: "ses_sup", tools: supTools });
   assert.deepEqual(
     Object.keys(supTools).sort(),
-    ["glob", "grep", "read", "supervisor_list_sessions", "supervisor_watch"].sort(),
+    ["glob", "grep", "read", "supervisor_session_list", "supervisor_form_reply"].sort(),
   );
   for (const blocked of ["bash", "shell", "edit", "write", "apply_patch", "subagent", "task", "question", "webfetch", "execute"]) {
     assert.ok(!(blocked in supTools), `supervisor 不应保留 ${blocked}`);
@@ -1166,8 +1227,8 @@ test("工具可见性 hook：supervisor 保留 supervisor_* 与 read/glob/grep�
   // 非 supervisor：只删除 supervisor_*，其他工具（含 read/glob/grep/bash）保持不变
   const normalTools = Object.fromEntries(allTools.map((name) => [name, { description: name, input: {} }]));
   await hook({ agent: "orchestrator", sessionID: "ses_work", tools: normalTools });
-  assert.ok(!("supervisor_list_sessions" in normalTools));
-  assert.ok(!("supervisor_watch" in normalTools));
+  assert.ok(!("supervisor_session_list" in normalTools));
+  assert.ok(!("supervisor_form_reply" in normalTools));
   for (const kept of ["read", "glob", "grep", "bash", "edit", "write", "subagent"]) {
     assert.ok(kept in normalTools, `非 supervisor 应保留 ${kept}`);
   }
@@ -1178,130 +1239,41 @@ test("工具可见性 hook：supervisor 保留 supervisor_* 与 read/glob/grep�
   await hook(null);
 });
 
-test("send_message delivery 校验与 steer 透传；auto_watch=false 不添加规则", async () => {
+test("session_send delivery 校验与 steer 透传；不再暴露 auto_watch 参数且自动追踪不受影响", async () => {
   const h = createHarness({ sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }] });
   await h.register();
-  const steer = await h.tools.supervisor_send_message.execute(
+  const steer = await h.tools.supervisor_session_send.execute(
     { session_id: "ses_a", message: "紧急纠偏", delivery: "steer", auto_watch: false },
     supCtx,
   );
   assert.ok(steer.content.includes("delivery=steer"), steer.content);
-  assert.ok(steer.content.includes("auto_watch=false"), steer.content);
+  assert.ok(!steer.content.includes("auto_watch"), steer.content);
   assert.equal(h.calls.prompt.at(-1).delivery, "steer");
-  assert.equal(h.calls.watchRules.length, 0);
-  assert.equal(h.calls.syncTimers, 0);
+  assert.equal(h.calls.trackTargets.length, 1, "忽略未知 auto_watch 输入，仍自动追踪成功目标");
 
   await quiet(async () => {
     await assert.rejects(
-      () => h.tools.supervisor_send_message.execute({ session_id: "ses_a", message: "x", delivery: "now" }, supCtx),
+      () => h.tools.supervisor_session_send.execute({ session_id: "ses_a", message: "x", delivery: "now" }, supCtx),
       /不支持的 delivery/,
     );
-    await assert.rejects(
-      () => h.tools.supervisor_send_message.execute({ session_id: "ses_a", message: "x", auto_watch: "yes" }, supCtx),
-      /auto_watch 必须是布尔值/,
-    );
   });
 });
-
-test("send_message 已有 watch 规则补齐缺失默认事件、完整时不更新、store 失败降级提示", async () => {
-  const h = createHarness({ sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }] });
-  await h.register();
-  // 预先自定义一条规则（仅 settled + 周期 7 分钟）
-  await h.tools.supervisor_watch.execute(
-    { session_ids: ["ses_a"], enabled: true, events: ["settled"], interval_minutes: 7 },
-    supCtx,
-  );
-  const rulesBefore = h.calls.watchRules.length;
-  const res = await h.tools.supervisor_send_message.execute(
-    { session_id: "ses_a", message: "补齐默认事件" },
-    supCtx,
-  );
-  assert.ok(res.content.includes("已为已有 watch 规则补齐默认事件：ses_a"), res.content);
-  assert.ok(res.content.includes("新增 failed, permission-waiting"), res.content);
-  assert.ok(res.content.includes("现 events=[settled, failed, permission-waiting]"), res.content);
-  assert.ok(res.content.includes("保留既有周期/其他事件"), res.content);
-  assert.equal(h.calls.watchRules.length, rulesBefore + 1);
-  const mergedRule = h.calls.watchRules.at(-1);
-  assert.deepEqual(mergedRule.events, ["settled", "failed", "permission-waiting"]);
-  assert.equal(mergedRule.interval_minutes, 7, "补齐事件不应清除既有周期");
-  assert.equal("supervisor_directory" in mergedRule, false);
-
-  // 已包含全部默认事件（另含 interrupted）：不更新，保留原样
-  await h.tools.supervisor_watch.execute(
-    {
-      session_ids: ["ses_a"],
-      enabled: true,
-      events: ["settled", "failed", "permission-waiting", "interrupted"],
-    },
-    supCtx,
-  );
-  const rulesBefore2 = h.calls.watchRules.length;
-  const res2 = await h.tools.supervisor_send_message.execute(
-    { session_id: "ses_a", message: "无需补齐" },
-    supCtx,
-  );
-  assert.ok(res2.content.includes("已有 watch 规则（保留，无需补齐）：ses_a"), res2.content);
-  assert.equal(h.calls.watchRules.length, rulesBefore2);
-  const unchanged = await h.tools.supervisor_list_watches.execute(
-    { include_status: false },
-    supCtx,
-  );
-  assert.ok(unchanged.content.includes("events=[settled, failed, permission-waiting, interrupted]"), unchanged.content);
-
-  const failing = createHarness({
-    sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }],
-    storeSetFails: true,
-  });
-  await failing.register();
-  await quiet(async () => {
-    const degrade = await failing.tools.supervisor_send_message.execute(
-      { session_id: "ses_a", message: "任务" },
-      supCtx,
-    );
-    assert.ok(degrade.content.includes("已发送"), degrade.content);
-    assert.ok(degrade.content.includes("自动开启 watch 失败"), degrade.content);
-    assert.ok(degrade.content.includes("store write failed"), degrade.content);
-  });
-
-  const missing = createHarness({
-    sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }],
-    hasStoreSetWatchRules: false,
-  });
-  await missing.register();
-  await quiet(async () => {
-    const degrade = await missing.tools.supervisor_send_message.execute(
-      { session_id: "ses_a", message: "任务" },
-      supCtx,
-    );
-    assert.ok(degrade.content.includes("store.setWatchRules 不可用"), degrade.content);
-  });
-});
-
-test("create_session 默认自动 watch，auto_watch=false 不添加", async () => {
+test("session_create 创建成功自动 trackTargets（无 auto_watch 参数）", async () => {
   const h = createHarness();
   await h.register();
-  const created = await h.tools.supervisor_create_session.execute({ title: "新任务" }, supCtx);
-  assert.ok(created.content.includes("已自动开启 watch"), created.content);
-  assert.equal(h.calls.watchRules.at(-1).target_session_id, "ses_created_1");
-  assert.deepEqual(h.calls.watchRules.at(-1).events, ["settled", "failed", "permission-waiting"]);
-
-  const before = h.calls.watchRules.length;
-  const off = await h.tools.supervisor_create_session.execute(
-    { title: "不自动", auto_watch: false },
+  const created = await h.tools.supervisor_session_create.execute(
+    { title: "新任务", auto_watch: false },
     supCtx,
   );
-  assert.ok(off.content.includes("auto_watch=false"), off.content);
-  assert.equal(h.calls.watchRules.length, before);
+  assert.ok(created.content.includes("已创建会话"), created.content);
+  assert.ok(!/watch/i.test(created.content), created.content);
+  assert.deepEqual(h.calls.trackTargets, [{ sup: "ses_sup", targets: ["ses_created_1"] }]);
 
-  await quiet(async () => {
-    await assert.rejects(
-      () => h.tools.supervisor_create_session.execute({ title: "x", auto_watch: 1 }, supCtx),
-      /auto_watch 必须是布尔值/,
-    );
-  });
+  const before = h.calls.trackTargets.length;
+  await h.tools.supervisor_session_create.execute({ title: "第二个" }, supCtx);
+  assert.equal(h.calls.trackTargets.length, before + 1);
 });
-
-test("supervisor_list_sessions 显示项目/状态/模型默认并支持 projectID/projectName 过滤", async () => {
+test("supervisor_session_list 显示项目/状态/模型默认并支持 projectID/projectName 过滤", async () => {
   const sessions = [
     {
       id: "ses_a",
@@ -1328,7 +1300,7 @@ test("supervisor_list_sessions 显示项目/状态/模型默认并支持 project
     },
   });
   await h.register();
-  const res = await h.tools.supervisor_list_sessions.execute({}, supCtx);
+  const res = await h.tools.supervisor_session_list.execute({}, supCtx);
   assert.ok(res.content.includes("任务A (ses_a)"), res.content);
   assert.ok(res.content.includes("outcome=succeeded"), res.content);
   assert.ok(res.content.includes("model=prov/agent-default（默认: agent_default）"), res.content);
@@ -1337,15 +1309,15 @@ test("supervisor_list_sessions 显示项目/状态/模型默认并支持 project
   assert.ok(res.content.includes("project=beta (proj_2)"), res.content);
   assert.ok(!res.content.includes("（未指定）"), res.content);
 
-  const byProjectId = await h.tools.supervisor_list_sessions.execute({ filter: "proj_2" }, supCtx);
+  const byProjectId = await h.tools.supervisor_session_list.execute({ filter: "proj_2" }, supCtx);
   assert.ok(byProjectId.content.includes("ses_b"), byProjectId.content);
   assert.ok(!byProjectId.content.includes("ses_a"), byProjectId.content);
-  const byProjectName = await h.tools.supervisor_list_sessions.execute({ filter: "ALPHA" }, supCtx);
+  const byProjectName = await h.tools.supervisor_session_list.execute({ filter: "ALPHA" }, supCtx);
   assert.ok(byProjectName.content.includes("ses_a"), byProjectName.content);
   assert.ok(!byProjectName.content.includes("ses_b"), byProjectName.content);
 });
 
-test("supervisor_get_capabilities 返回默认模型/agents/模型并支持过滤与不可用降级", async () => {
+test("supervisor_capabilities_get 返回默认模型/agents/模型并支持过滤与不可用降级", async () => {
   const agents = [
     { id: "orchestrator", name: "Orchestrator", mode: "primary", model: { providerID: "p", id: "am" }, description: "主代理", hidden: false },
     { id: "oracle", name: "Oracle", mode: "subagent", description: "顾问", hidden: true },
@@ -1362,7 +1334,7 @@ test("supervisor_get_capabilities 返回默认模型/agents/模型并支持过�
     modelDefaultResult: { data: { providerID: "provA", id: "m1", modelID: "m1" } },
   });
   await h.register();
-  const res = await h.tools.supervisor_get_capabilities.execute({}, supCtx);
+  const res = await h.tools.supervisor_capabilities_get.execute({}, supCtx);
   assert.ok(res.content.includes("配置 default_agent: orchestrator"), res.content);
   assert.ok(res.content.includes("全局默认模型: provA/m1"), res.content);
   assert.ok(res.content.includes("Agents（共 2 个）"), res.content);
@@ -1372,7 +1344,7 @@ test("supervisor_get_capabilities 返回默认模型/agents/模型并支持过�
   assert.ok(res.content.includes("已隐藏 1 个禁用模型"), res.content);
   assert.deepEqual(h.calls.modelDefault[0], { location: { directory: "/tmp/demo" } });
 
-  const filtered = await h.tools.supervisor_get_capabilities.execute(
+  const filtered = await h.tools.supervisor_capabilities_get.execute(
     { provider: "provb", include_disabled: true, include_variants: false },
     supCtx,
   );
@@ -1384,14 +1356,14 @@ test("supervisor_get_capabilities 返回默认模型/agents/模型并支持过�
   const noApi = createHarness({ hasModelApi: false, hasAgentApi: false });
   await noApi.register();
   await quiet(async () => {
-    const degraded = await noApi.tools.supervisor_get_capabilities.execute({}, supCtx);
+    const degraded = await noApi.tools.supervisor_capabilities_get.execute({}, supCtx);
     assert.ok(degraded.content.includes("全局默认模型: 不可用"), degraded.content);
     assert.ok(degraded.content.includes("Agents: 不可用（宿主未提供 ctx.agent.list）"), degraded.content);
     assert.ok(degraded.content.includes("模型: 不可用"), degraded.content);
   });
 });
 
-test("supervisor_rename_session 成功/校验/自身拒绝/回读不一致/缺失 update", async () => {
+test("supervisor_session_rename 成功/校验/自身拒绝/回读不一致/缺失 update", async () => {
   const h = createHarness({
     sessions: [
       { id: "ses_a", agent: "orchestrator", title: "旧标题" },
@@ -1399,7 +1371,7 @@ test("supervisor_rename_session 成功/校验/自身拒绝/回读不一致/缺�
     ],
   });
   await h.register();
-  const ok = await h.tools.supervisor_rename_session.execute(
+  const ok = await h.tools.supervisor_session_rename.execute(
     { session_id: "ses_a", title: "  新标题  " },
     supCtx,
   );
@@ -1408,19 +1380,19 @@ test("supervisor_rename_session 成功/校验/自身拒绝/回读不一致/缺�
 
   await quiet(async () => {
     await assert.rejects(
-      () => h.tools.supervisor_rename_session.execute({ session_id: "ses_a", title: "   " }, supCtx),
+      () => h.tools.supervisor_session_rename.execute({ session_id: "ses_a", title: "   " }, supCtx),
       /title|缺少/,
     );
     await assert.rejects(
-      () => h.tools.supervisor_rename_session.execute({ session_id: "ses_a", title: "x".repeat(201) }, supCtx),
+      () => h.tools.supervisor_session_rename.execute({ session_id: "ses_a", title: "x".repeat(201) }, supCtx),
       /title 过长/,
     );
     await assert.rejects(
-      () => h.tools.supervisor_rename_session.execute({ session_id: "ses_sup", title: "改自己" }, supCtx),
+      () => h.tools.supervisor_session_rename.execute({ session_id: "ses_sup", title: "改自己" }, supCtx),
       /不能重命名 supervisor 自身会话/,
     );
     await assert.rejects(
-      () => h.tools.supervisor_rename_session.execute({ session_id: "ses_missing", title: "x" }, supCtx),
+      () => h.tools.supervisor_session_rename.execute({ session_id: "ses_missing", title: "x" }, supCtx),
       /目标会话不存在/,
     );
   });
@@ -1431,7 +1403,7 @@ test("supervisor_rename_session 成功/校验/自身拒绝/回读不一致/缺�
     updateNoop: true,
   });
   await mismatch.register();
-  const res = await mismatch.tools.supervisor_rename_session.execute(
+  const res = await mismatch.tools.supervisor_session_rename.execute(
     { session_id: "ses_a", title: "新" },
     supCtx,
   );
@@ -1439,64 +1411,7 @@ test("supervisor_rename_session 成功/校验/自身拒绝/回读不一致/缺�
   assert.ok(res.content.includes("已调用更新但回读标题为"), res.content);
 });
 
-test("supervisor_list_watches 列出规则/状态/过滤/无规则/读取失败降级", async () => {
-  const h = createHarness({
-    sessions: [
-      { id: "ses_a", agent: "orchestrator", title: "托管A" },
-      { id: "ses_b", agent: "orchestrator", title: "托管B" },
-    ],
-  });
-  await h.register();
-  const empty = await h.tools.supervisor_list_watches.execute({}, supCtx);
-  assert.ok(empty.content.includes("（当前没有 watch 规则）"), empty.content);
-
-  await h.tools.supervisor_watch.execute(
-    { session_ids: ["ses_a", "ses_b"], enabled: true, events: ["settled", "failed"], interval_minutes: 5 },
-    supCtx,
-  );
-  const res = await h.tools.supervisor_list_watches.execute({}, supCtx);
-  assert.ok(res.content.includes("共 2 条"), res.content);
-  assert.ok(res.content.includes("目标 托管A (ses_a)"), res.content);
-  assert.ok(res.content.includes("events=[settled, failed]"), res.content);
-  assert.ok(res.content.includes("interval=5 分钟"), res.content);
-  assert.ok(res.content.includes("状态: state=idle | outcome=succeeded | settled=true | 权限等待=0"), res.content);
-  assert.ok(h.calls.detailsCalls.at(-1).opts.includeOutput === false);
-
-  const filtered = await h.tools.supervisor_list_watches.execute(
-    { target_session_id: "ses_b", include_status: false },
-    supCtx,
-  );
-  assert.ok(filtered.content.includes("ses_b"), filtered.content);
-  assert.ok(!filtered.content.includes("ses_a"), filtered.content);
-  assert.ok(!filtered.content.includes("状态: state="), filtered.content);
-
-  await quiet(async () => {
-    await assert.rejects(
-      () => h.tools.supervisor_list_watches.execute({ include_status: "yes" }, supCtx),
-      /include_status 必须是布尔值/,
-    );
-  });
-
-  h.calls.detailsCalls.length = 0;
-  const failing = createHarness({
-    sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }],
-    statusDetailsImpl() {
-      throw new Error("details boom");
-    },
-  });
-  await failing.register();
-  await failing.tools.supervisor_watch.execute(
-    { session_ids: ["ses_a"], enabled: true, events: ["settled"] },
-    supCtx,
-  );
-  await quiet(async () => {
-    const degraded = await failing.tools.supervisor_list_watches.execute({}, supCtx);
-    assert.ok(degraded.content.includes("状态读取失败：details boom"), degraded.content);
-    assert.ok(degraded.content.includes("目标 托管A (ses_a)"), degraded.content);
-  });
-});
-
-test("supervisor_reply_permission 校验 pending、透传 decision/message 并清理记录", async () => {
+test("supervisor_permission_reply 校验 pending、透传 decision/message 并清理记录", async () => {
   const pending = [
     {
       id: "perm_1",
@@ -1516,7 +1431,7 @@ test("supervisor_reply_permission 校验 pending、透传 decision/message 并�
   });
   await h.register();
 
-  const once = await h.tools.supervisor_reply_permission.execute(
+  const once = await h.tools.supervisor_permission_reply.execute(
     { session_id: "ses_a", request_id: "perm_1", decision: "once", message: "  仅此一次  " },
     supCtx,
   );
@@ -1532,7 +1447,7 @@ test("supervisor_reply_permission 校验 pending、透传 decision/message 并�
     message: "仅此一次",
   });
 
-  const always = await h.tools.supervisor_reply_permission.execute(
+  const always = await h.tools.supervisor_permission_reply.execute(
     { session_id: "ses_a", request_id: "perm_2", decision: "always" },
     supCtx,
   );
@@ -1543,7 +1458,7 @@ test("supervisor_reply_permission 校验 pending、透传 decision/message 并�
     decision: "always",
   });
 
-  const reject = await h.tools.supervisor_reply_permission.execute(
+  const reject = await h.tools.supervisor_permission_reply.execute(
     { session_id: "ses_a", request_id: "perm_3", decision: "reject", message: "改用只读方案" },
     supCtx,
   );
@@ -1552,21 +1467,21 @@ test("supervisor_reply_permission 校验 pending、透传 decision/message 并�
   // 已清理：再次回复同一 request 应报未找到
   await quiet(async () => {
     await assert.rejects(
-      () => h.tools.supervisor_reply_permission.execute(
+      () => h.tools.supervisor_permission_reply.execute(
         { session_id: "ses_a", request_id: "perm_1", decision: "once" },
         supCtx,
       ),
       /未找到待处理权限请求/,
     );
     await assert.rejects(
-      () => h.tools.supervisor_reply_permission.execute(
+      () => h.tools.supervisor_permission_reply.execute(
         { session_id: "ses_a", request_id: "perm_x", decision: "maybe" },
         supCtx,
       ),
       /不支持的 decision/,
     );
     await assert.rejects(
-      () => h.tools.supervisor_reply_permission.execute(
+      () => h.tools.supervisor_permission_reply.execute(
         { session_id: "ses_a", request_id: "perm_x", decision: "once", message: "x".repeat(1001) },
         supCtx,
       ),
@@ -1582,7 +1497,7 @@ test("supervisor_reply_permission 校验 pending、透传 decision/message 并�
     },
   });
   await refreshed.register();
-  const res2 = await refreshed.tools.supervisor_reply_permission.execute(
+  const res2 = await refreshed.tools.supervisor_permission_reply.execute(
     { session_id: "ses_a", request_id: "perm_live", decision: "once" },
     supCtx,
   );
@@ -1598,7 +1513,7 @@ test("supervisor_reply_permission 校验 pending、透传 decision/message 并�
   await noApi.register();
   await quiet(async () => {
     await assert.rejects(
-      () => noApi.tools.supervisor_reply_permission.execute(
+      () => noApi.tools.supervisor_permission_reply.execute(
         { session_id: "ses_a", request_id: "perm_1", decision: "once" },
         supCtx,
       ),
@@ -1615,7 +1530,7 @@ test("supervisor_reply_permission 校验 pending、透传 decision/message 并�
   await failing.register();
   await quiet(async () => {
     await assert.rejects(
-      () => failing.tools.supervisor_reply_permission.execute(
+      () => failing.tools.supervisor_permission_reply.execute(
         { session_id: "ses_a", request_id: "perm_1", decision: "once" },
         supCtx,
       ),
@@ -1857,7 +1772,7 @@ test("supervisor_automation_list 默认只列自己的、all 列项目全部、�
   });
 });
 
-test("supervisor_read_messages last_assistant_only 展示 assistant 错误（无文本/有文本）", async () => {
+test("supervisor_session_messages last_assistant_only 展示 assistant 错误（无文本/有文本）", async () => {
   const sessions = [{ id: "ses_a", agent: "orchestrator", title: "托管A" }];
   const errOnly = createHarness({
     sessions,
@@ -1869,7 +1784,7 @@ test("supervisor_read_messages last_assistant_only 展示 assistant 错误（无
     ],
   });
   await errOnly.register();
-  const res1 = await errOnly.tools.supervisor_read_messages.execute(
+  const res1 = await errOnly.tools.supervisor_session_messages.execute(
     { session_id: "ses_a", last_assistant_only: true },
     supCtx,
   );
@@ -1887,7 +1802,7 @@ test("supervisor_read_messages last_assistant_only 展示 assistant 错误（无
     ],
   });
   await textAndErr.register();
-  const res2 = await textAndErr.tools.supervisor_read_messages.execute(
+  const res2 = await textAndErr.tools.supervisor_session_messages.execute(
     { session_id: "ses_a", last_assistant_only: true },
     supCtx,
   );
@@ -1899,18 +1814,18 @@ test("supervisor_read_messages last_assistant_only 展示 assistant 错误（无
     contextResult: [{ type: "user", text: "hi" }],
   });
   await noText.register();
-  const res3 = await noText.tools.supervisor_read_messages.execute(
+  const res3 = await noText.tools.supervisor_session_messages.execute(
     { session_id: "ses_a", last_assistant_only: true },
     supCtx,
   );
   assert.ok(res3.content.includes("暂无 assistant 文本输出"), res3.content);
 });
 
-test("supervisor_rename_session：已有固定标题时先更新固定标题；update 失败恢复旧固定标题", async () => {
+test("supervisor_session_rename：已有固定标题时先更新固定标题；update 失败恢复旧固定标题", async () => {
   const sessions = [{ id: "ses_a", agent: "orchestrator", title: "旧标题" }];
   const h = createHarness({ sessions, initialFixedTitles: { ses_a: "旧标题" } });
   await h.register();
-  const res = await h.tools.supervisor_rename_session.execute(
+  const res = await h.tools.supervisor_session_rename.execute(
     { session_id: "ses_a", title: "新固定标题" },
     supCtx,
   );
@@ -1926,7 +1841,7 @@ test("supervisor_rename_session：已有固定标题时先更新固定标题；u
   await failing.register();
   await quiet(async () => {
     await assert.rejects(
-      () => failing.tools.supervisor_rename_session.execute(
+      () => failing.tools.supervisor_session_rename.execute(
         { session_id: "ses_a", title: "新固定标题" },
         supCtx,
       ),
@@ -1941,14 +1856,14 @@ test("supervisor_rename_session：已有固定标题时先更新固定标题；u
   assert.equal(failing.sessionMap.get("ses_a").title, "旧标题");
 });
 
-test("supervisor_rename_session 拒绝重命名任何 supervisor 会话", async () => {
+test("supervisor_session_rename 拒绝重命名任何 supervisor 会话", async () => {
   const h = createHarness({
     sessions: [{ id: "ses_other_sup", agent: "supervisor", title: "其他 supervisor" }],
   });
   await h.register();
   await quiet(async () => {
     await assert.rejects(
-      () => h.tools.supervisor_rename_session.execute(
+      () => h.tools.supervisor_session_rename.execute(
         { session_id: "ses_other_sup", title: "改名" },
         supCtx,
       ),
@@ -1958,20 +1873,485 @@ test("supervisor_rename_session 拒绝重命名任何 supervisor 会话", async 
   assert.equal(h.calls.update.length, 0);
 });
 
-test("supervisor_create_session 拒绝 agent=supervisor（大小写不敏感）", async () => {
+test("supervisor_session_create 拒绝 agent=supervisor（大小写不敏感）", async () => {
   const h = createHarness();
   await h.register();
   await quiet(async () => {
     await assert.rejects(
-      () => h.tools.supervisor_create_session.execute({ agent: "supervisor" }, supCtx),
-      /不能通过 supervisor_create_session 创建 agent=supervisor/,
+      () => h.tools.supervisor_session_create.execute({ agent: "supervisor" }, supCtx),
+      /不能通过 supervisor_session_create 创建 agent=supervisor/,
     );
     await assert.rejects(
-      () => h.tools.supervisor_create_session.execute({ agent: "Supervisor", title: "x" }, supCtx),
-      /不能通过 supervisor_create_session 创建 agent=supervisor/,
+      () => h.tools.supervisor_session_create.execute({ agent: "Supervisor", title: "x" }, supCtx),
+      /不能通过 supervisor_session_create 创建 agent=supervisor/,
     );
   });
   assert.equal(h.calls.create.length, 0);
+});
+
+test("session_send / session_create 自动 trackTargets 失败时仅提示、不影响操作（无 watch 文案）", async () => {
+  const sendH = createHarness({
+    sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }],
+    trackFails: "track store down",
+  });
+  await sendH.register();
+  await quiet(async () => {
+    const res = await sendH.tools.supervisor_session_send.execute(
+      { session_id: "ses_a", message: "任务" },
+      supCtx,
+    );
+    assert.ok(res.content.includes("已发送"), res.content);
+    assert.ok(res.content.includes("后台自动通知注册失败（不影响操作）：track store down"), res.content);
+    assert.ok(!/watch/i.test(res.content), res.content);
+  });
+
+  const createH = createHarness({ trackFails: true });
+  await createH.register();
+  await quiet(async () => {
+    const res = await createH.tools.supervisor_session_create.execute({ title: "任务" }, supCtx);
+    assert.ok(res.content.includes("已创建会话"), res.content);
+    assert.ok(res.content.includes("后台自动通知注册失败（不影响操作）"), res.content);
+    assert.ok(!/watch/i.test(res.content), res.content);
+  });
+
+  const missing = createHarness({
+    sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }],
+    hasTrackTargets: false,
+  });
+  await missing.register();
+  await quiet(async () => {
+    const res = await missing.tools.supervisor_session_send.execute(
+      { session_id: "ses_a", message: "任务" },
+      supCtx,
+    );
+    assert.ok(res.content.includes("已发送"), res.content);
+    assert.ok(res.content.includes("store.trackTargets 不可用"), res.content);
+  });
+});
+
+test("session_create(subagent_models)：创建后/发送 prompt 前批量写入策略并返回摘要", async () => {
+  const h = createHarness({ agents: [{ id: "oracle", name: "Oracle" }] });
+  await h.register();
+  const res = await h.tools.supervisor_session_create.execute(
+    {
+      title: "策略任务",
+      prompt: "开始工作",
+      subagent_models: { oracle: "prov/m#high", "My-Agent": "p2/m2" },
+    },
+    supCtx,
+  );
+  assert.ok(res.content.includes("- 子代理模型策略:"), res.content);
+  assert.ok(res.content.includes("- oracle: prov/m#high"), res.content);
+  assert.ok(res.content.includes("- My-Agent: p2/m2"), res.content);
+  assert.deepEqual(
+    h.calls.policySet.map((p) => ({
+      sessionID: p.sessionID,
+      subagentKey: p.subagentKey,
+      modelRef: p.modelRef,
+      setBy: p.setBy,
+    })),
+    [
+      { sessionID: "ses_created_1", subagentKey: "oracle", modelRef: { providerID: "prov", id: "m", variant: "high" }, setBy: "ses_sup" },
+      { sessionID: "ses_created_1", subagentKey: "my-agent", modelRef: { providerID: "p2", id: "m2" }, setBy: "ses_sup" },
+    ],
+  );
+  const order = h.calls.order.filter((x) => ["create", "setPolicy", "prompt"].includes(x));
+  assert.deepEqual(order, ["create", "setPolicy", "setPolicy", "prompt"]);
+  assert.equal(h.calls.trackTargets.length, 1);
+
+  // 空对象允许为 no-op，不写策略
+  const empty = createHarness({ agents: [] });
+  await empty.register();
+  const res2 = await empty.tools.supervisor_session_create.execute(
+    { prompt: "x", subagent_models: {} },
+    supCtx,
+  );
+  assert.ok(!res2.content.includes("子代理模型策略"), res2.content);
+  assert.equal(empty.calls.policySet.length, 0);
+  assert.equal(empty.calls.prompt.length, 1);
+});
+
+test("session_create(subagent_models)：非法输入在创建前报错、策略写入失败不发 prompt/不追踪", async () => {
+  const h = createHarness();
+  await h.register();
+  await quiet(async () => {
+    for (const [subagent_models, pattern] of [
+      [["oracle", "p/m"], /subagent_models 必须是对象/],
+      ["bad", /subagent_models 必须是对象/],
+      [{ "": "p/m" }, /key（agent）不能为空/],
+      [{ oracle: "" }, /必须是非空模型字符串/],
+      [{ oracle: 123 }, /必须是非空模型字符串/],
+      [{ oracle: "bad-model" }, /模型无效/],
+    ]) {
+      await assert.rejects(
+        () =>
+          h.tools.supervisor_session_create.execute(
+            { title: "x", prompt: "不应发送", subagent_models },
+            supCtx,
+          ),
+        pattern,
+      );
+    }
+  });
+  assert.equal(h.calls.create.length, 0);
+  assert.equal(h.calls.prompt.length, 0);
+  assert.equal(h.calls.trackTargets.length, 0);
+
+  const failing = createHarness({
+    agents: [{ id: "oracle" }],
+    policySetFails: "policy write boom",
+  });
+  await failing.register();
+  await quiet(async () => {
+    await assert.rejects(
+      () =>
+        failing.tools.supervisor_session_create.execute(
+          { title: "x", prompt: "不应发送", subagent_models: { oracle: "p/m" } },
+          supCtx,
+        ),
+      (err) => {
+        assert.ok(err.message.includes("ses_created_1"), err.message);
+        assert.ok(err.message.includes("子代理模型策略写入失败"), err.message);
+        assert.ok(err.message.includes("oracle: p/m"), err.message);
+        assert.ok(err.message.includes("policy write boom"), err.message);
+        assert.ok(err.message.includes("未发送初始消息"), err.message);
+        return true;
+      },
+    );
+  });
+  assert.equal(failing.calls.create.length, 1);
+  assert.equal(failing.calls.prompt.length, 0);
+  assert.equal(failing.calls.trackTargets.length, 0);
+});
+
+const FORM_FIELDS = [
+  { key: "name", type: "string", required: true },
+  {
+    key: "role",
+    type: "string",
+    required: true,
+    options: [{ value: "dev", label: "Dev" }, { value: "ops" }],
+  },
+  { key: "count", type: "integer", required: true },
+  { key: "ratio", type: "number" },
+  { key: "confirm", type: "boolean", required: true },
+  {
+    key: "tags",
+    type: "multiselect",
+    options: [{ value: "a" }, { value: "b" }, { value: "c" }],
+    minItems: 1,
+    maxItems: 2,
+  },
+  { key: "secret", type: "string", external: true },
+  { key: "note", type: "string", hidden: true },
+  { key: "cond", type: "string", required: true, when: { field: "role", equals: "ops" } },
+];
+
+function pendingFormHarness(extra = {}) {
+  return createHarness({
+    sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }],
+    pendingForms: [
+      { id: "form_1", sessionID: "ses_a", title: "配置表单", fields: FORM_FIELDS },
+      { id: "form_other", sessionID: "ses_other", title: "别人的表单", fields: [] },
+    ],
+    ...extra,
+  });
+}
+
+test("supervisor_form_reply：回答校验通过并透传 answer，成功后清理表单", async () => {
+  const h = pendingFormHarness();
+  await h.register();
+  const answer = { name: "n", role: "dev", count: 2, confirm: true, tags: ["a", "b"] };
+  const res = await h.tools.supervisor_form_reply.execute(
+    { session_id: "ses_a", form_id: "form_1", answer },
+    supCtx,
+  );
+  assert.ok(res.content.includes("已回复表单请求"), res.content);
+  assert.ok(res.content.includes("form_id: form_1"), res.content);
+  assert.ok(res.content.includes("已回答（表单已处理）"), res.content);
+  assert.deepEqual(h.calls.refreshForms, ["ses_a"]);
+  assert.deepEqual(h.calls.formReply, [{ sessionID: "ses_a", formID: "form_1", answer }]);
+
+  // 已清理：再次回复同一表单报错
+  await quiet(async () => {
+    await assert.rejects(
+      () =>
+        h.tools.supervisor_form_reply.execute(
+          { session_id: "ses_a", form_id: "form_1", answer },
+          supCtx,
+        ),
+      /表单不存在、不属于该会话或已处理/,
+    );
+  });
+});
+
+test("supervisor_form_reply：取消表单（message 透传）与参数二选一校验", async () => {
+  const h = pendingFormHarness();
+  await h.register();
+  const res = await h.tools.supervisor_form_reply.execute(
+    { session_id: "ses_a", form_id: "form_1", cancel: true, message: "  暂不处理  " },
+    supCtx,
+  );
+  assert.ok(res.content.includes("已取消表单请求"), res.content);
+  assert.ok(res.content.includes("message: 暂不处理"), res.content);
+  assert.ok(res.content.includes("已取消（表单已处理）"), res.content);
+  assert.deepEqual(h.calls.formCancel, [
+    { sessionID: "ses_a", formID: "form_1", message: "暂不处理" },
+  ]);
+  assert.equal(h.calls.formReply.length, 0);
+
+  const h2 = pendingFormHarness();
+  await h2.register();
+  await quiet(async () => {
+    for (const [input, pattern] of [
+      [{ session_id: "ses_a", form_id: "form_1", cancel: true, answer: { name: "n" } }, /只能二选一/],
+      [{ session_id: "ses_a", form_id: "form_1" }, /必须提供 answer/],
+      [{ session_id: "ses_a", form_id: "form_1", answer: {}, message: "x" }, /message 仅在 cancel=true/],
+      [{ session_id: "ses_a", form_id: "form_1", cancel: true, message: "x".repeat(1001) }, /message 过长/],
+      [{ session_id: "ses_a", form_id: "form_1", answer: [] }, /answer 必须是对象/],
+      [{ session_id: "ses_a", form_id: "form_other", cancel: true }, /表单不存在、不属于该会话或已处理/],
+      [{ session_id: "ses_a", form_id: "form_missing", cancel: true }, /表单不存在、不属于该会话或已处理/],
+    ]) {
+      await assert.rejects(
+        () => h2.tools.supervisor_form_reply.execute(input, supCtx),
+        pattern,
+      );
+    }
+  });
+  assert.equal(h2.calls.formCancel.length, 0);
+});
+
+test("supervisor_form_reply：字段必填/未知 key/external/类型/options/multiselect 校验不调用宿主", async () => {
+  const h = pendingFormHarness();
+  await h.register();
+  const base = { name: "n", role: "dev", count: 2, confirm: true };
+  const cases = [
+    [{ role: "dev", count: 2, confirm: true }, /缺少必填字段 "name"/],
+    [{ ...base, extra: "x" }, /未知字段 "extra"/],
+    [{ ...base, secret: "s" }, /external 字段，不允许提交值/],
+    [{ ...base, name: 123 }, /字段 "name" 必须是字符串/],
+    [{ ...base, role: "bad" }, /字段 "role" 的值不在可选项中/],
+    [{ ...base, count: "2" }, /字段 "count" 必须是整数/],
+    [{ ...base, count: 2.5 }, /字段 "count" 必须是整数/],
+    [{ ...base, ratio: "1.5" }, /字段 "ratio" 必须是有限数字/],
+    [{ ...base, confirm: "true" }, /字段 "confirm" 必须是布尔值/],
+    [{ ...base, tags: "a" }, /字段 "tags" 必须是字符串数组/],
+    [{ ...base, tags: ["z"] }, /字段 "tags" 包含不在可选项中的值/],
+    [{ ...base, tags: [] }, /字段 "tags" 至少需要选择 1 项/],
+    [{ ...base, tags: ["a", "b", "c"] }, /字段 "tags" 最多只能选择 2 项/],
+  ];
+  await quiet(async () => {
+    for (const [answer, pattern] of cases) {
+      await assert.rejects(
+        () => h.tools.supervisor_form_reply.execute(
+          { session_id: "ses_a", form_id: "form_1", answer },
+          supCtx,
+        ),
+        pattern,
+      );
+    }
+  });
+  assert.equal(h.calls.formReply.length, 0);
+  assert.equal(h.calls.formCancel.length, 0);
+});
+
+test("supervisor_form_reply：缺 API / 宿主抛错 / refresh 校验后可用", async () => {
+  const noApi = pendingFormHarness({ hasFormApi: false });
+  await noApi.register();
+  await quiet(async () => {
+    await assert.rejects(
+      () =>
+        noApi.tools.supervisor_form_reply.execute(
+          { session_id: "ses_a", form_id: "form_1", cancel: true },
+          supCtx,
+        ),
+      /宿主未提供 ctx\.session\.form/,
+    );
+  });
+
+  const failReply = pendingFormHarness({ formReplyError: new Error("reply boom") });
+  await failReply.register();
+  await quiet(async () => {
+    await assert.rejects(
+      () =>
+        failReply.tools.supervisor_form_reply.execute(
+          { session_id: "ses_a", form_id: "form_1", answer: { name: "n", role: "dev", count: 2, confirm: true } },
+          supCtx,
+        ),
+      /回复表单失败：reply boom/,
+    );
+  });
+
+  const failCancel = pendingFormHarness({ formCancelError: new Error("cancel boom") });
+  await failCancel.register();
+  await quiet(async () => {
+    await assert.rejects(
+      () =>
+        failCancel.tools.supervisor_form_reply.execute(
+          { session_id: "ses_a", form_id: "form_1", cancel: true },
+          supCtx,
+        ),
+      /取消表单失败：cancel boom/,
+    );
+  });
+
+  // 初始 state 无表单，但 refreshPendingForms 后出现
+  const refreshed = createHarness({
+    sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }],
+    refreshFormsImpl(sessionID) {
+      return [{ id: "form_live", sessionID, title: "实时表单", fields: [] }];
+    },
+  });
+  await refreshed.register();
+  const res = await refreshed.tools.supervisor_form_reply.execute(
+    { session_id: "ses_a", form_id: "form_live", cancel: true },
+    supCtx,
+  );
+  assert.ok(res.content.includes("已取消表单请求"), res.content);
+  assert.deepEqual(refreshed.calls.formCancel, [{ sessionID: "ses_a", formID: "form_live" }]);
+});
+
+test("supervisor_automation_delete：dry_run 预览 / 删除成功并核对 / 仍存在提示", async () => {
+  const item = {
+    id: "auto_1",
+    name: "我的定时任务",
+    sessionID: "ses_sup",
+    status: "active",
+    trigger: { type: "every", every: 1000 },
+    action: { type: "prompt", prompt: "hi" },
+  };
+  let deleted = false;
+  const h = createHarness({
+    automationListImpl(input) {
+      if (input.sessionID === "ses_sup") return { items: deleted ? [] : [item] };
+      return [item];
+    },
+    automationDeleteImpl() {
+      deleted = true;
+      return {};
+    },
+  });
+  await h.register();
+  const preview = await h.tools.supervisor_automation_delete.execute(
+    { automation_id: "auto_1", dry_run: true },
+    supCtx,
+  );
+  assert.ok(preview.content.includes("dry_run 预览"), preview.content);
+  assert.ok(preview.content.includes("将删除定时任务"), preview.content);
+  assert.ok(preview.content.includes("我的定时任务"), preview.content);
+  assert.equal(h.calls.automationDelete.length, 0);
+
+  const res = await h.tools.supervisor_automation_delete.execute(
+    { automation_id: "auto_1" },
+    supCtx,
+  );
+  assert.ok(res.content.includes("已删除定时任务"), res.content);
+  assert.ok(res.content.includes("id: auto_1"), res.content);
+  assert.ok(res.content.includes("name: 我的定时任务"), res.content);
+  assert.ok(res.content.includes("核对: 已不存在"), res.content);
+  assert.ok(res.content.includes("当前自有定时任务剩余：0 个"), res.content);
+  assert.ok(res.content.includes("不可恢复"), res.content);
+  assert.deepEqual(h.calls.automationDelete, [{ automationID: "auto_1" }]);
+
+  // 删除后仍可读取（宿主未真正删除）
+  const still = createHarness({
+    automationListImpl(input) {
+      if (input.sessionID === "ses_sup") return { items: [item] };
+      return [];
+    },
+  });
+  await still.register();
+  const stillRes = await still.tools.supervisor_automation_delete.execute(
+    { automation_id: "auto_1" },
+    supCtx,
+  );
+  assert.ok(stillRes.content.includes("核对: 仍可读取（需检查）"), stillRes.content);
+  assert.ok(stillRes.content.includes("当前自有定时任务剩余：1 个"), stillRes.content);
+});
+
+test("supervisor_automation_delete：非自有/找不到/列表失败/缺 API/删除抛错", async () => {
+  const ownItem = {
+    id: "auto_1",
+    name: "我的",
+    sessionID: "ses_sup",
+    trigger: { type: "every", every: 1000 },
+    action: { type: "shell", command: "ls" },
+  };
+  const notFound = createHarness({ automationListImpl: () => ({ data: [] }) });
+  await notFound.register();
+  await quiet(async () => {
+    await assert.rejects(
+      () =>
+        notFound.tools.supervisor_automation_delete.execute({ automation_id: "auto_x" }, supCtx),
+      /未找到定时任务：auto_x.*仅能删除当前 supervisor/,
+    );
+  });
+  assert.equal(notFound.calls.automationDelete.length, 0);
+
+  const foreign = createHarness({
+    automationListImpl: () => [{ ...ownItem, sessionID: "ses_other" }],
+  });
+  await foreign.register();
+  await quiet(async () => {
+    await assert.rejects(
+      () =>
+        foreign.tools.supervisor_automation_delete.execute({ automation_id: "auto_1" }, supCtx),
+      /拒绝删除定时任务 auto_1：该任务属于会话 ses_other/,
+    );
+  });
+  assert.equal(foreign.calls.automationDelete.length, 0);
+
+  const listFail = createHarness({ automationListError: new Error("list boom") });
+  await listFail.register();
+  await quiet(async () => {
+    await assert.rejects(
+      () =>
+        listFail.tools.supervisor_automation_delete.execute({ automation_id: "auto_1" }, supCtx),
+      /读取当前 supervisor 定时任务失败.*list boom/,
+    );
+  });
+
+  const noDelete = createHarness({
+    automationListImpl: () => ({ data: [ownItem] }),
+    hasAutomationDelete: false,
+  });
+  await noDelete.register();
+  await quiet(async () => {
+    await assert.rejects(
+      () =>
+        noDelete.tools.supervisor_automation_delete.execute({ automation_id: "auto_1" }, supCtx),
+      /ctx\.experimental\.automation\.delete/,
+    );
+  });
+
+  const deleteFails = createHarness({
+    automationListImpl: () => ({ data: [ownItem] }),
+    automationDeleteError: new Error("delete boom"),
+  });
+  await deleteFails.register();
+  await quiet(async () => {
+    await assert.rejects(
+      () =>
+        deleteFails.tools.supervisor_automation_delete.execute(
+          { automation_id: "auto_1" },
+          supCtx,
+        ),
+      /删除定时任务失败 auto_1：delete boom/,
+    );
+  });
+
+  const badDry = createHarness();
+  await badDry.register();
+  await quiet(async () => {
+    await assert.rejects(
+      () =>
+        badDry.tools.supervisor_automation_delete.execute(
+          { automation_id: "auto_1", dry_run: "yes" },
+          supCtx,
+        ),
+      /dry_run 必须是布尔值/,
+    );
+  });
 });
 
 test("非 supervisor 调用工具被拒绝且错误包含工具名", async () => {
@@ -1981,9 +2361,9 @@ test("非 supervisor 调用工具被拒绝且错误包含工具名", async () =>
   console.error = () => {};
   try {
     await assert.rejects(
-      () => h.tools.supervisor_list_sessions.execute({}, { agent: "orchestrator", sessionID: "ses_a" }),
+      () => h.tools.supervisor_session_list.execute({}, { agent: "orchestrator", sessionID: "ses_a" }),
       (err) => {
-        assert.ok(err.message.includes("supervisor_list_sessions"), err.message);
+        assert.ok(err.message.includes("supervisor_session_list"), err.message);
         assert.ok(err.message.includes("仅 supervisor agent 可调用"), err.message);
         return true;
       },

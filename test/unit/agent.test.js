@@ -19,24 +19,23 @@ import {
 } from "../../src/agent.js";
 
 const TOOL_NAMES = [
-  "supervisor_list_sessions",
-  "supervisor_get_session_status",
-  "supervisor_get_session_details",
-  "supervisor_read_messages",
-  "supervisor_send_message",
-  "supervisor_create_session",
-  "supervisor_interrupt_session",
-  "supervisor_set_subagent_model",
-  "supervisor_delete_session",
-  "supervisor_watch",
-  "supervisor_get_capabilities",
-  "supervisor_rename_session",
-  "supervisor_list_watches",
-  "supervisor_reply_permission",
+  "supervisor_session_list",
+  "supervisor_session_create",
+  "supervisor_session_status",
+  "supervisor_session_details",
+  "supervisor_session_messages",
+  "supervisor_session_send",
+  "supervisor_session_rename",
+  "supervisor_session_interrupt",
+  "supervisor_session_delete",
+  "supervisor_subagent_set_model",
+  "supervisor_capabilities_get",
+  "supervisor_permission_reply",
+  "supervisor_form_reply",
   "supervisor_automation_create",
   "supervisor_automation_list",
+  "supervisor_automation_delete",
 ];
-
 function withEnv(key, value, fn) {
   const prev = process.env[key];
   if (value === undefined) delete process.env[key];
@@ -65,7 +64,7 @@ function writeAppendFile(rootDir, content, kind = "project") {
 
 test("buildSupervisorPrompt 包含 XML 分段、16 个工具与关键规则", () => {
   const prompt = buildSupervisorPrompt();
-  for (const tag of ["Role", "Tools", "Workflow", "StateAndCompletion", "Watch", "Reporting"]) {
+  for (const tag of ["Role", "Tools", "Workflow", "StateAndCompletion", "AutoNotifications", "Reporting"]) {
     assert.ok(prompt.includes(`<${tag}>`), `缺少 <${tag}>`);
     assert.ok(prompt.includes(`</${tag}>`), `缺少 </${tag}>`);
   }
@@ -80,14 +79,12 @@ test("buildSupervisorPrompt 包含 XML 分段、16 个工具与关键规则", ()
   assert.ok(prompt.includes("不要编造"), "包含不得编造事实");
   assert.ok(prompt.includes("settled") && prompt.includes("候选信号"), "settled 只是候选信号");
   assert.ok(prompt.includes("不要报告完成"), "无法确认不报完成");
-  assert.ok(prompt.includes("自动添加 watch"), "发送/新建默认自动 watch");
-  assert.ok(prompt.includes("auto_watch=false"), "可关闭自动 watch");
-  assert.ok(prompt.includes("补齐缺失默认事件"), "已有 watch 规则补齐缺失默认事件");
-  assert.ok(prompt.includes("不删其他事件"), "保留其他事件/周期");
-  assert.ok(prompt.includes("supervisor_list_watches"), "列出 watch 工具");
+  assert.ok(!/watch/i.test(prompt), "提示词不应出现 watch 概念/工具/参数");
+  assert.ok(prompt.includes("自动纳入后台通知追踪"), "发送/新建后自动后台通知追踪");
+  assert.ok(prompt.includes("无需手动订阅"), "无需手动订阅");
   assert.ok(prompt.includes("推荐做法 > 告知用户你的决定"), "原则：推荐 > 告知 > 限制");
   assert.ok(prompt.includes("由你自行判断"), "工具使用/等待方式由 supervisor 判断");
-  assert.ok(prompt.includes("结束回合等待通知"), "推荐开启 watch 并结束回合");
+  assert.ok(prompt.includes("结束回合等待通知"), "结束回合等待通知");
   assert.ok(prompt.includes("反复轮询"), "提示反复轮询通常不推进进度");
   assert.ok(prompt.includes("自动忽略所有") && prompt.includes("supervisor 会话"), "list_sessions 自动忽略 supervisor");
   assert.ok(prompt.includes("read / glob / grep"), "提示可使用只读文件工具 read/glob/grep");
@@ -98,19 +95,20 @@ test("buildSupervisorPrompt 包含 XML 分段、16 个工具与关键规则", ()
     prompt.includes("不得用它们直接完成用户请求") || prompt.includes("不得用它们直接回答用户的项目问题"),
     "不以只读工具替 worker 完成请求/调研",
   );
-  assert.ok(prompt.includes("[opencode-simple-supervisor watch]"), "watch 内部消息标记");
-  assert.ok(prompt.includes("[opencode-simple-supervisor periodic check]"), "periodic 内部消息标记");
+  assert.ok(prompt.includes("[opencode-simple-supervisor] 会话通知"), "会话通知头");
   assert.ok(prompt.includes("默认使用中文"), "默认中文");
-  assert.ok(prompt.includes("permission-waiting"), "状态语义");
-  assert.ok(prompt.includes("supervisor_list_sessions") && prompt.includes("supervisor_watch"));
-  assert.ok(prompt.includes("supervisor_get_session_details"), "包含用量详情工具");
+  assert.ok(prompt.includes("permission-waiting") && prompt.includes("form-waiting"), "状态/通知语义");
+  assert.ok(prompt.includes("上下文"));
+  assert.ok(prompt.includes("supervisor_session_details"), "包含用量详情工具");
   assert.ok(!prompt.includes("supervisor_list_models"), "不应包含已删除的模型列表工具");
-  assert.ok(prompt.includes("supervisor_delete_session"), "包含删除会话工具");
+  assert.ok(prompt.includes("supervisor_session_delete"), "包含删除会话工具");
   assert.ok(prompt.includes("16 个 supervisor_* 工具"), "工具数量描述为 16");
-  assert.ok(prompt.includes("supervisor_get_capabilities"), "包含能力查询工具");
-  assert.ok(prompt.includes("supervisor_rename_session"), "包含重命名工具");
-  assert.ok(prompt.includes("supervisor_list_watches"), "包含列出 watch 工具");
-  assert.ok(prompt.includes("supervisor_reply_permission"), "包含权限回复工具");
+  assert.ok(prompt.includes("supervisor_capabilities_get"), "包含能力查询工具");
+  assert.ok(prompt.includes("supervisor_session_rename"), "包含重命名工具");
+  assert.ok(prompt.includes("supervisor_form_reply"), "包含表单回复工具");
+  assert.ok(prompt.includes("supervisor_automation_delete"), "包含删除定时任务工具");
+  assert.ok(prompt.includes("subagent_models"), "包含 subagent_models 说明");
+  assert.ok(prompt.includes("supervisor_permission_reply"), "包含权限回复工具");
   assert.ok(prompt.includes("supervisor_automation_create"), "包含创建定时任务工具");
   assert.ok(prompt.includes("supervisor_automation_list"), "包含列出定时任务工具");
   assert.ok(prompt.includes("delivery"), "包含 delivery 说明");
@@ -130,10 +128,8 @@ test("buildSupervisorPrompt 包含 XML 分段、16 个工具与关键规则", ()
     "limit=20",
     "include_variants=true",
     "include_disabled=false",
-    "include_status=true",
     "dry_run=false",
     "all=false",
-    "auto_watch=true",
     "delivery=\"queue\"",
     "include_descendants=false",
     "last_assistant_only=false",
@@ -144,10 +140,18 @@ test("buildSupervisorPrompt 包含 XML 分段、16 个工具与关键规则", ()
   assert.ok(prompt.includes("只有用户明确要求"), "包含只有用户明确要求才可删除");
   assert.ok(prompt.includes("不得自行"), "包含不得自行清理/删除");
   assert.ok(prompt.includes("永远不删除 supervisor 自身会话"), "包含不删除自身会话");
-  assert.ok(prompt.includes("supervisor_get_capabilities"), "模型 ID 查询提示统一为 capabilities");
+  assert.ok(prompt.includes("supervisor_capabilities_get"), "模型 ID 查询提示统一为 capabilities");
   assert.ok(prompt.includes("传 title") || prompt.includes("传 `title`") || prompt.includes("title（trim 非空"), "create_session title 固定说明");
   assert.ok(prompt.includes("自动命名"), "title 避免宿主自动命名说明");
   assert.ok(prompt.includes("不传 title") || prompt.includes("不传则由宿主自动取名"), "不传 title 默认自动取名说明");
+  assert.ok(!prompt.includes("auto_watch"), "不应包含 auto_watch");
+  assert.ok(!prompt.includes("supervisor_watch") && !prompt.includes("supervisor_list_watches"), "不应包含旧 watch 工具名");
+  assert.ok(prompt.includes("仅为用户明确授权") || prompt.includes("只有用户明确授权") || prompt.includes("用户明确授权"), "表单代填边界");
+  assert.ok(prompt.includes("supervisor_form_reply"), "表单回复工具名");
+  assert.ok(prompt.includes("supervisor_permission_reply"), "权限回复工具名");
+  assert.ok(prompt.includes("form-waiting"), "表单等待通知");
+  assert.ok(prompt.includes("supervisor_automation_delete"), "automation delete 说明");
+  assert.ok(prompt.includes("supervisor_subagent_set_model"), "子代理模型工具名");
   assert.equal(SUPERVISOR_SYSTEM_PROMPT, prompt);
 });
 

@@ -166,80 +166,91 @@ test("store 坏数据容错：只接受 {version?,entries} 结构，无效结构
   assert.ok(directCalls.length >= 2);
 });
 
-test("watch 规则按 supervisor 隔离，更新合并字段，关闭只删自己的", async () => {
+test("trackTargets 幂等追加追踪目标，按 supervisor 隔离，remove 只删自己的持久化", async () => {
   const storage = createFakeStorage();
   const store = createStore(fakeCtx(storage));
   await store.load();
 
-  const updated = await store.setWatchRules("sup1", ["t1", "t2"], {
-    events: ["settled", "failed"],
-    interval_minutes: 5,
-  });
-  assert.equal(updated.length, 2);
-  assert.deepEqual(updated[0].events, ["settled", "failed"]);
-  assert.equal(updated[0].interval_minutes, 5);
+  const first = await store.trackTargets("sup1", ["t1", "t2"]);
+  assert.deepEqual(first.added, ["t1", "t2"]);
+  assert.deepEqual(first.existing, []);
+  assert.deepEqual(
+    first.rules.map((r) => r.target_session_id),
+    ["t1", "t2"],
+  );
+  for (const rule of first.rules) {
+    assert.equal(rule.supervisor_session_id, "sup1");
+    assert.equal(typeof rule.updated_at, "string");
+    assert.equal("events" in rule, false);
+    assert.equal("interval_minutes" in rule, false);
+    assert.equal("supervisor_directory" in rule, false);
+  }
 
-  // 只更新 interval：events 保留
-  await store.setWatchRules("sup1", ["t1"], { interval_minutes: 10 });
-  assert.deepEqual(store.getWatch("sup1", "t1").events, ["settled", "failed"]);
-  assert.equal(store.getWatch("sup1", "t1").interval_minutes, 10);
+  // 幂等重复：忽略已存在、重复项、自身与空值
+  const second = await store.trackTargets("sup1", ["t2", "t3", "t1", "sup1", "", " t3 "]);
+  assert.deepEqual(second.added, ["t3"]);
+  assert.deepEqual(second.existing.sort(), ["t1", "t2"]);
+  assert.equal(second.rules.length, 3);
+  assert.equal(store.getWatch("sup1", "sup1"), null);
 
-  // 另一个 supervisor 对同一目标的规则独立存在
-  await store.setWatchRules("sup2", ["t1"], { events: ["permission-waiting"] });
+  // 另一个 supervisor 对同一目标的追踪独立存在
+  await store.trackTargets("sup2", ["t1"]);
   assert.equal(store.listWatchesForTarget("t1").length, 2);
-  assert.equal(store.listWatchesForSupervisor("sup1").length, 2);
+  assert.equal(store.listWatchesForSupervisor("sup1").length, 3);
   assert.equal(store.listWatchesForSupervisor("sup2").length, 1);
 
-  // sup1 关闭 t1，只删 sup1 的规则
+  // sup1 移除 t1，只删 sup1 的追踪
   const removed = await store.removeWatchRules("sup1", ["t1"]);
   assert.equal(removed.length, 1);
+  assert.deepEqual(removed[0], { supervisor_session_id: "sup1", target_session_id: "t1" });
   assert.equal(store.getWatch("sup1", "t1"), null);
-  assert.equal(store.getWatch("sup1", "t2").interval_minutes, 5);
   assert.ok(store.getWatch("sup2", "t1"));
+  assert.ok(store.getWatch("sup1", "t2"));
+  assert.deepEqual(await store.removeWatchRules("sup1", ["missing"]), []);
 
   // 重载持久化
   const reloaded = createStore(fakeCtx(storage));
   await reloaded.load();
-  assert.equal(reloaded.listWatches().length, 2);
-});
+  assert.equal(reloaded.listWatches().length, 3);
+  assert.ok(reloaded.getWatch("sup1", "t3"));
+  assert.ok(reloaded.getWatch("sup2", "t1"));
 
-test("watch 规则不再保存 supervisor_directory（存储按 location 隔离）", async () => {
-  const storage = createFakeStorage();
-  const store = createStore(fakeCtx(storage));
-  await store.load();
-
-  const updated = await store.setWatchRules("sup1", ["t1"], {
-    events: ["settled"],
-    interval_minutes: 5,
-    // 旧调用方仍可能传入该字段：应被忽略
-    supervisor_directory: "/tmp/project-a/",
-  });
-  assert.equal("supervisor_directory" in updated[0], false);
-  const rule = store.getWatch("sup1", "t1");
-  assert.equal("supervisor_directory" in rule, false);
-  assert.equal("supervisor_directory" in store.listWatchesForTarget("t1")[0], false);
-
-  await store.setWatchRules("sup1", ["t1"], { interval_minutes: 10 });
-  assert.equal(store.getWatch("sup1", "t1").interval_minutes, 10);
-  assert.equal("supervisor_directory" in store.getWatch("sup1", "t1"), false);
-
-  // 持久化内容也不含该字段
+  // 持久化条目只保留内部追踪字段
   const raw = storage.map.get(getScopedStorageKey(WATCH_BASE, "/tmp/demo"));
-  assert.equal("supervisor_directory" in raw.entries["sup1|t1"], false);
-  const reloaded = createStore(fakeCtx(storage));
-  await reloaded.load();
-  assert.equal(reloaded.getWatch("sup1", "t1").interval_minutes, 10);
-  assert.equal("supervisor_directory" in reloaded.getWatch("sup1", "t1"), false);
+  for (const entry of Object.values(raw.entries)) {
+    assert.equal("supervisor_directory" in entry, false);
+    assert.equal("events" in entry, false);
+    assert.equal("interval_minutes" in entry, false);
+  }
 });
 
-test("watch 规则不会为 supervisor 自身建立", async () => {
-  const storage = createFakeStorage();
+test("trackTargets 归一化旧持久化条目（去掉 events/interval 等旧字段）", async () => {
+  const watchKey = getScopedStorageKey(WATCH_BASE, "/tmp/demo");
+  const storage = createFakeStorage({
+    [watchKey]: {
+      version: 1,
+      entries: {
+        "sup1|t1": {
+          supervisor_session_id: "sup1",
+          target_session_id: "t1",
+          events: ["settled"],
+          interval_minutes: 5,
+          supervisor_directory: "/tmp/demo",
+          updated_at: "2026-01-01T00:00:00.000Z",
+        },
+        "sup1|sup1": { supervisor_session_id: "sup1", target_session_id: "sup1" },
+      },
+    },
+  });
   const store = createStore(fakeCtx(storage));
   await store.load();
-  const updated = await store.setWatchRules("sup1", ["sup1", "t1"], { events: ["settled"] });
-  assert.equal(updated.length, 1);
-  assert.equal(updated[0].target_session_id, "t1");
-  assert.equal(store.getWatch("sup1", "sup1"), null);
+  const rules = store.listWatches();
+  assert.equal(rules.length, 1);
+  assert.deepEqual(rules[0], {
+    supervisor_session_id: "sup1",
+    target_session_id: "t1",
+    updated_at: "2026-01-01T00:00:00.000Z",
+  });
 });
 
 test("多 location 隔离：两个 location 的 store 交替写 watches/policies 互不覆盖", async () => {
@@ -256,16 +267,10 @@ test("多 location 隔离：两个 location 的 store 交替写 watches/policies
   await storeA.load();
   await storeB.load();
 
-  await storeA.setWatchRules("supA", ["tA"], {
-    events: ["settled"],
-  });
-  await storeB.setWatchRules("supB", ["tB"], {
-    events: ["failed"],
-  });
+  await storeA.trackTargets("supA", ["tA"]);
+  await storeB.trackTargets("supB", ["tB"]);
   // A 再写一次，不覆盖 B
-  await storeA.setWatchRules("supA", ["tA2"], {
-    events: ["interrupted"],
-  });
+  await storeA.trackTargets("supA", ["tA2"]);
   assert.equal(storeA.listWatches().length, 2);
   assert.equal(storeB.listWatches().length, 1);
   assert.equal(storeB.getWatch("supA", "tA"), null);

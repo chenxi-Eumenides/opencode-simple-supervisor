@@ -16,7 +16,7 @@ Lightweight supervisor plugin for [OpenCode](https://opencode.ai) V2. It adds a 
 - **子代理模型策略**：为某个会话的某个子代理（如 `oracle`）固定模型；新子代理从创建时生效，旧模型子会话会被拒绝复用并给出原因与正确做法，不会中途切换模型。
 - **按需 watch**：默认关闭；可选事件通知（`settled` / `failed` / `interrupted` / `permission-waiting`）与周期反馈；多 location 只通知一次。
 - **提示词可扩展**：`supervisor_append.md` 追加自定义规则，**下一次模型请求生效、不唤醒会话**。
-- **清晰的边界**：工具仅对 `supervisor` 可见；`supervisor_list_sessions` 自动忽略所有 supervisor 会话；supervisor 会话标题固定为 `Supervisor`。
+- **清晰的边界**：工具仅对 `supervisor` 可见；`supervisor_list_sessions` 自动忽略所有 supervisor 会话；supervisor 会话标题固定为 `<项目目录名> supervisor`（如 `bilibili鱼灾屏蔽 supervisor`、`Agent supervisor`；无项目名时为 `supervisor`）。
 - **不替你做决定**：不自动创建 supervisor、不自动开启提醒、不自动判断“卡住”或“任务完成”；`settled` 只是候选信号，是否完成由 supervisor 阅读输出判断。
 
 ## 安装
@@ -101,7 +101,7 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 
 - **supervisor agent**：`id = supervisor`，`mode: primary`，只拥有 `supervisor_*` 工具与只读文件工具 `read/glob/grep`。其他 agent 看不到 `supervisor_*` 工具（通过 `session.hook("context")` 过滤 + 工具内再校验）。
 - **托管会话（managed session）**：普通的顶层会话（通常是 omo-slim 的 `orchestrator` 会话），保持自己的完整工具与上下文。插件不会改写它们的 agent、模型或标题。
-- **supervisor 会话标题固定为 `Supervisor`**，便于在列表中识别。自动置顶（pin）不实现：OpenCode 的 pin 是客户端本地状态（TUI 存在 `~/.local/state/opencode/session.json`），没有服务端 API；需要置顶请在客户端手动 pin。
+- **supervisor 会话标题固定为 `<项目目录名> supervisor`**，便于在列表中识别且可预期（例：项目目录 `.../bilibili鱼灾屏蔽` → `bilibili鱼灾屏蔽 supervisor`；`.../Agent` → `Agent supervisor`；无项目名时为 `supervisor`）。项目名取目标会话 `location.directory` 的目录名（basename），会话无 location 时回退 `ctx.location.project.directory`，再回退 `ctx.location.directory`；不依赖 `project.name`。标题在创建、更新、执行开始/结束及启动扫描时纠偏，**不受首条用户消息或自动起名影响**。自动置顶（pin）不实现：OpenCode 的 pin 是客户端本地状态（TUI 存在 `~/.local/state/opencode/session.json`），没有服务端 API；需要置顶请在客户端手动 pin。
 - **自动读取项目说明**：supervisor 是标准宿主会话，OpenCode 会自动把 `AGENTS.md` 等 instructions 注入它的上下文并自动更新。
 - **不抢工作**：supervisor 不执行代码；只读工具用于写清任务简报、核验输出，不用于代替 worker 实现。
 
@@ -216,7 +216,7 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 
 - 在 OpenCode `v2.6.7` 隔离环境中测试；需要 V2 插件 API（`ctx.session.hook("context")`、`ctx.tool.transform` 等）。
 - 与 `oh-my-opencode-slim` 2.2.x 兼容：无 agent/工具重名；新建托管会话默认 `orchestrator` 并继承其模型；`supervisor` 不调用 `subagent`，避免被 omo-slim 的 task-session-manager 纳入。
-- 自动置顶（pin）不可用：无服务端 pin API；固定标题为 `Supervisor`，需要置顶请手动操作。
+- 自动置顶（pin）不可用：无服务端 pin API；固定标题为 `<项目目录名> supervisor`（无项目名时 `supervisor`），需要置顶请手动操作。
 - 不做“卡住”自动判定、不自动催办、不自动判定完成。
 
 ## 开发
@@ -232,7 +232,7 @@ npm run build
 node --check dist/opencode-simple-supervisor.js
 ```
 
-- 单元测试：96 项通过。
+- 单元测试：100 项通过。
 - 构建需要 `bun`（`bun build`）。
 - 源码结构：
 

@@ -66,6 +66,10 @@ test("buildSupervisorPrompt 包含 XML 分段、9 个工具与关键规则", () 
     assert.ok(prompt.includes(name), `缺少工具名 ${name}`);
   }
   assert.ok(prompt.includes("只做协调"), "包含只协调不执行");
+  assert.ok(prompt.includes("角色边界是硬规则"), "角色边界为硬规则");
+  assert.ok(prompt.includes("必须委派给托管会话"), "需要产出的任务必须委派");
+  assert.ok(prompt.includes("不得自己用 read/glob/grep 查完或直接回答"), "不得自己用只读工具完成调研/回答");
+  assert.ok(prompt.includes("即使工具列表因宿主/配置出现这些工具，也不得调用"), "即使出现执行工具也不得调用");
   assert.ok(prompt.includes("不要编造"), "包含不得编造事实");
   assert.ok(prompt.includes("settled") && prompt.includes("候选信号"), "settled 只是候选信号");
   assert.ok(prompt.includes("不要报告完成"), "无法确认不报完成");
@@ -79,7 +83,10 @@ test("buildSupervisorPrompt 包含 XML 分段、9 个工具与关键规则", () 
   assert.ok(prompt.includes("不可使用 shell / edit / write / subagent"), "提示不可使用执行/修改类工具");
   assert.ok(prompt.includes("待 worker 核实"), "写简报前查证提示");
   assert.ok(prompt.includes("已核实") && prompt.includes("未核实"), "区分已核实与未核实");
-  assert.ok(prompt.includes("不要用只读工具") || prompt.includes("不要用它们替 worker"), "不以只读工具替 worker 实现");
+  assert.ok(
+    prompt.includes("不得用它们直接完成用户请求") || prompt.includes("不得用它们直接回答用户的项目问题"),
+    "不以只读工具替 worker 完成请求/调研",
+  );
   assert.ok(prompt.includes("[opencode-simple-supervisor watch]"), "watch 内部消息标记");
   assert.ok(prompt.includes("[opencode-simple-supervisor periodic check]"), "periodic 内部消息标记");
   assert.ok(prompt.includes("默认使用中文"), "默认中文");

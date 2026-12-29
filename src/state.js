@@ -56,12 +56,55 @@ export function computeDerivedState({ running = false, permissionWaiting = false
   return { state, outcome: finalOutcome };
 }
 
-export const SUPERVISOR_SESSION_TITLE = "Supervisor";
+export const SUPERVISOR_TITLE_SUFFIX = "supervisor";
 const titleFixInFlight = new Set();
 
 /**
- * 将持续 supervisor 会话的标题固定为 "Supervisor"。
- * sessionIdOrInfo 可以是会话 ID（需 options.agent === "supervisor"）或含 { id/sessionID, agent, title } 的会话信息对象。
+ * 从目录路径取项目名（basename）：同时支持 / 与 \ 分隔符，忽略末尾斜杠与空段。
+ * 根路径/空值/纯盘符根（如 C:\）返回 ""。
+ */
+export function getProjectNameFromDirectory(directory) {
+  if (typeof directory !== "string") return "";
+  const trimmed = directory.trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split(/[\\/]+/).filter((seg) => seg.length > 0);
+  if (parts.length === 0) return "";
+  // Windows 盘符根（C:\ 或 C:/）没有项目名
+  if (parts.length === 1 && /^[A-Za-z]:$/.test(parts[0])) return "";
+  return parts[parts.length - 1];
+}
+
+/**
+ * 解析 supervisor 会话对应项目名：
+ * 会话 location.directory（或测试对象的 directory）的目录名 >
+ * ctx.location.project.directory 的目录名 > ctx.location.directory 的目录名 > ""。
+ */
+export function resolveSupervisorProjectName(ctx, info) {
+  const candidates = [
+    info?.location?.directory,
+    info?.directory,
+    ctx?.location?.project?.directory,
+    ctx?.location?.directory,
+  ];
+  for (const dir of candidates) {
+    const name = getProjectNameFromDirectory(dir);
+    if (name) return name;
+  }
+  return "";
+}
+
+/**
+ * supervisor 会话标题：`<项目名> supervisor`；无项目名时回退为 `supervisor`。
+ */
+export function buildSupervisorSessionTitle(ctx, info) {
+  const projectName = resolveSupervisorProjectName(ctx, info);
+  return projectName ? `${projectName} ${SUPERVISOR_TITLE_SUFFIX}` : SUPERVISOR_TITLE_SUFFIX;
+}
+
+/**
+ * 将持续 supervisor 会话的标题固定为 `<项目名> supervisor`（无项目名时为 `supervisor`）。
+ * sessionIdOrInfo 可以是会话 ID（需 options.agent === "supervisor"）或含 { id/sessionID, agent, title, location } 的会话信息对象。
+ * options.title 可显式指定目标标题；否则按 info（缺失时回退 ctx.location）计算。
  * 使用模块级 in-flight Set 防止并发/事件循环重复调用；失败记录错误并返回 false，不抛出。
  */
 export async function ensureSupervisorTitle(ctx, sessionIdOrInfo, options = {}) {
@@ -71,7 +114,11 @@ export async function ensureSupervisorTitle(ctx, sessionIdOrInfo, options = {}) 
   if (!sessionID) return false;
   const agent = info ? info.agent ?? options.agent ?? null : options.agent ?? null;
   if (agent !== "supervisor") return false;
-  if (info && info.title === SUPERVISOR_SESSION_TITLE) return false;
+  const targetTitle =
+    typeof options.title === "string" && options.title
+      ? options.title
+      : buildSupervisorSessionTitle(ctx, info);
+  if (info && info.title === targetTitle) return false;
   if (titleFixInFlight.has(sessionID)) return false;
   if (!ctx?.session || typeof ctx.session.update !== "function") {
     logError(ctx, `固定 supervisor 会话标题失败 ${sessionID}: ctx.session.update 不可用`);
@@ -79,8 +126,8 @@ export async function ensureSupervisorTitle(ctx, sessionIdOrInfo, options = {}) 
   }
   titleFixInFlight.add(sessionID);
   try {
-    await ctx.session.update({ sessionID, title: SUPERVISOR_SESSION_TITLE });
-    if (info) info.title = SUPERVISOR_SESSION_TITLE;
+    await ctx.session.update({ sessionID, title: targetTitle });
+    if (info) info.title = targetTitle;
     return true;
   } catch (err) {
     logError(ctx, `固定 supervisor 会话标题失败 ${sessionID}:`, err);
@@ -241,12 +288,13 @@ export function createStateTracker(ctx, _options = {}) {
       if (fresh) info = fresh;
     }
     if (!info || info.agent !== "supervisor") return false;
-    if (info.title === SUPERVISOR_SESSION_TITLE) return false;
-    const changed = await ensureSupervisorTitle(ctx, info);
+    const targetTitle = buildSupervisorSessionTitle(ctx, info);
+    if (info.title === targetTitle) return false;
+    const changed = await ensureSupervisorTitle(ctx, info, { title: targetTitle });
     if (changed) {
       const cached = sessions.get(id);
-      if (cached) cached.title = SUPERVISOR_SESSION_TITLE;
-      info.title = SUPERVISOR_SESSION_TITLE;
+      if (cached) cached.title = targetTitle;
+      info.title = targetTitle;
     }
     return changed;
   }
@@ -260,16 +308,18 @@ export function createStateTracker(ctx, _options = {}) {
     supervisorIds.add(sessionID);
     const fresh = await refreshSession(sessionID);
     if (!fresh || fresh.agent !== "supervisor") return false;
-    if (fresh.title === SUPERVISOR_SESSION_TITLE) return false;
-    const changed = await ensureSupervisorTitle(ctx, fresh);
+    const targetTitle = buildSupervisorSessionTitle(ctx, fresh);
+    if (fresh.title === targetTitle) return false;
+    const changed = await ensureSupervisorTitle(ctx, fresh, { title: targetTitle });
     if (changed) {
       const cachedNow = sessions.get(sessionID);
-      if (cachedNow) cachedNow.title = SUPERVISOR_SESSION_TITLE;
+      if (cachedNow) cachedNow.title = targetTitle;
     }
     return changed;
   }
 
   // setup 时扫描当前会话列表，补齐已存在的 supervisor 会话（历史会话或插件重启前创建）
+  // 列表项若带各自 location，会按各自项目名得到不同标题（可跨项目）
   async function scanSupervisorSessions() {
     try {
       const res = await ctx.session.list({ limit: 100 });
@@ -281,9 +331,7 @@ export function createStateTracker(ctx, _options = {}) {
         if (!id) continue;
         supervisorIds.add(id);
         cacheSession(s);
-        if (s.title !== SUPERVISOR_SESSION_TITLE) {
-          if (await enforceSupervisorTitleFor(id)) fixed += 1;
-        }
+        if (await enforceSupervisorTitleFor(s)) fixed += 1;
       }
       if (fixed > 0) log(ctx, `已固定 ${fixed} 个 supervisor 会话标题`);
       return fixed;
@@ -634,7 +682,9 @@ export function createStateTracker(ctx, _options = {}) {
           title: data.title,
           agent: data.agent,
           model: data.model,
-          location: data.location || (ev.location ? { directory: ev.location.directory } : undefined),
+          location:
+            data.location ||
+            (ev.location?.directory ? { directory: ev.location.directory } : undefined),
           metadata: data.metadata,
           time: data.time || { created: ev.created, updated: ev.created },
           outcome: data.outcome,
@@ -661,7 +711,8 @@ export function createStateTracker(ctx, _options = {}) {
           supervisorIds.has(id);
         if (isSupervisor) {
           supervisorIds.add(id);
-          if (merged?.title !== SUPERVISOR_SESSION_TITLE) {
+          const targetTitle = buildSupervisorSessionTitle(ctx, merged);
+          if (merged?.title !== targetTitle) {
             await enforceSupervisorTitleFor(id);
           }
         }

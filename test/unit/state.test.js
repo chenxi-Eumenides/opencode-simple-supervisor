@@ -5,7 +5,10 @@ import {
   createStateTracker,
   isTimeBusy,
   ensureSupervisorTitle,
-  SUPERVISOR_SESSION_TITLE,
+  SUPERVISOR_TITLE_SUFFIX,
+  getProjectNameFromDirectory,
+  resolveSupervisorProjectName,
+  buildSupervisorSessionTitle,
 } from "../../src/state.js";
 
 function createFakeCtx({
@@ -488,27 +491,123 @@ test("permission.replied 只带权限 id 时也能清理权限并让 watch 得�
   assert.equal(repliedEvent.sessionID, "ses_parent");
 });
 
-test("ensureSupervisorTitle 基础行为与并发去重", async () => {
-  assert.equal(SUPERVISOR_SESSION_TITLE, "Supervisor");
+test("getProjectNameFromDirectory：提取目录名（支持 / 与 \\，忽略末尾斜杠）", () => {
+  assert.equal(getProjectNameFromDirectory("/a/b/项目"), "项目");
+  assert.equal(getProjectNameFromDirectory("/a/b/项目/"), "项目");
+  assert.equal(getProjectNameFromDirectory("C:\\work\\proj\\"), "proj");
+  assert.equal(getProjectNameFromDirectory("C:/work/proj"), "proj");
+  assert.equal(getProjectNameFromDirectory("/home/me/archives/bilibili鱼灾屏蔽"), "bilibili鱼灾屏蔽");
+  assert.equal(getProjectNameFromDirectory("/"), "");
+  assert.equal(getProjectNameFromDirectory("///"), "");
+  assert.equal(getProjectNameFromDirectory(""), "");
+  assert.equal(getProjectNameFromDirectory("   "), "");
+  assert.equal(getProjectNameFromDirectory(null), "");
+  assert.equal(getProjectNameFromDirectory(undefined), "");
+  assert.equal(getProjectNameFromDirectory("C:\\"), "");
+  assert.equal(getProjectNameFromDirectory("C:/"), "");
+});
 
-  const ctx = createFakeCtx();
+test("resolveSupervisorProjectName：info.location > ctx.location.project > ctx.location > 空", () => {
+  const ctx = {
+    location: {
+      directory: "/ctx/projCtx",
+      project: { id: "p1", directory: "/project/projProject" },
+    },
+  };
+  assert.equal(
+    resolveSupervisorProjectName(ctx, { location: { directory: "/sess/projSess" }, directory: "/direct" }),
+    "projSess",
+  );
+  // 测试对象支持顶层 directory
+  assert.equal(resolveSupervisorProjectName(ctx, { directory: "/direct/projDirect" }), "projDirect");
+  // 无会话 location -> ctx.location.project.directory
+  assert.equal(resolveSupervisorProjectName(ctx, {}), "projProject");
+  assert.equal(resolveSupervisorProjectName(ctx, { location: {} }), "projProject");
+  // 无 project.directory -> ctx.location.directory
+  assert.equal(
+    resolveSupervisorProjectName({ location: { directory: "/ctx/projCtx" } }, {}),
+    "projCtx",
+  );
+  assert.equal(resolveSupervisorProjectName({ location: {} }, {}), "");
+  assert.equal(resolveSupervisorProjectName({}, null), "");
+  assert.equal(resolveSupervisorProjectName(null, null), "");
+});
+
+test("buildSupervisorSessionTitle：<项目名> supervisor 或无项目名回退 supervisor", () => {
+  assert.equal(SUPERVISOR_TITLE_SUFFIX, "supervisor");
+  const ctx = { location: { directory: "/home/me/archives/bilibili鱼灾屏蔽" } };
+  assert.equal(
+    buildSupervisorSessionTitle(ctx, null),
+    "bilibili鱼灾屏蔽 supervisor",
+  );
+  assert.equal(
+    buildSupervisorSessionTitle(ctx, { location: { directory: "/a/b/Agent" } }),
+    "Agent supervisor",
+  );
+  assert.equal(
+    buildSupervisorSessionTitle(ctx, { location: { directory: "C:\\work\\proj\\" } }),
+    "proj supervisor",
+  );
+  assert.equal(buildSupervisorSessionTitle({}, null), "supervisor");
+  assert.equal(buildSupervisorSessionTitle(null, { location: { directory: "/" } }), "supervisor");
+  assert.equal(
+    buildSupervisorSessionTitle({ location: { directory: "/" } }, {}),
+    "supervisor",
+  );
+});
+
+test("ensureSupervisorTitle 基础行为与并发去重", async () => {
+  const ctx = createFakeCtx(); // ctx.location.directory = "/tmp/demo"
+
   // 非 supervisor 会话不处理
   const nonSup = { id: "ses_non_sup", agent: "orchestrator", title: "普通" };
   assert.equal(await ensureSupervisorTitle(ctx, nonSup), false);
   assert.equal(ctx.calls.update.length, 0);
 
-  // 标题已是固定值时不重复 update
-  const already = { id: "ses_sup_done", agent: "supervisor", title: "Supervisor" };
+  // 标题已是目标值（按 ctx 回退为 demo supervisor）时不重复 update
+  const already = { id: "ses_sup_done", agent: "supervisor", title: "demo supervisor" };
   assert.equal(await ensureSupervisorTitle(ctx, already), false);
   assert.equal(ctx.calls.update.length, 0);
 
-  // 其他标题 -> 固定为 Supervisor
+  // 其他标题 -> 按项目名固定为 "<项目名> supervisor"（无 info.location 时回退 ctx.location）
   const info = { id: "ses_sup_fix", agent: "supervisor", title: "模型起的名字" };
   assert.equal(await ensureSupervisorTitle(ctx, info), true);
-  assert.deepEqual(ctx.calls.update[0], { sessionID: "ses_sup_fix", title: "Supervisor" });
-  assert.equal(info.title, "Supervisor");
+  assert.deepEqual(ctx.calls.update[0], { sessionID: "ses_sup_fix", title: "demo supervisor" });
+  assert.equal(info.title, "demo supervisor");
 
-  // 字符串 ID 形式需要显式告知 agent
+  // 不同项目 location 生成不同标题
+  const infoA = {
+    id: "ses_sup_a",
+    agent: "supervisor",
+    title: "auto",
+    location: { directory: "/work/projA" },
+  };
+  assert.equal(await ensureSupervisorTitle(ctx, infoA), true);
+  assert.equal(ctx.calls.update.at(-1).title, "projA supervisor");
+  const infoB = {
+    id: "ses_sup_b",
+    agent: "supervisor",
+    title: "auto",
+    location: { directory: "/work/projB/" },
+  };
+  assert.equal(await ensureSupervisorTitle(ctx, infoB), true);
+  assert.equal(ctx.calls.update.at(-1).title, "projB supervisor");
+
+  // 已是目标标题（含项目名）不重复 update
+  const updatesBefore = ctx.calls.update.length;
+  assert.equal(
+    await ensureSupervisorTitle(ctx, { id: "ses_sup_b", agent: "supervisor", title: "projB supervisor", location: { directory: "/work/projB" } }),
+    false,
+  );
+  assert.equal(ctx.calls.update.length, updatesBefore);
+
+  // options.title 显式覆盖
+  const explicit = { id: "ses_sup_explicit", agent: "supervisor", title: "old" };
+  assert.equal(await ensureSupervisorTitle(ctx, explicit, { title: "custom title" }), true);
+  assert.equal(ctx.calls.update.at(-1).title, "custom title");
+  assert.equal(explicit.title, "custom title");
+
+  // 字符串 ID 形式需要显式告知 agent；无 location 时回退 ctx.location
   assert.equal(
     await ensureSupervisorTitle(ctx, "ses_sup_str", { agent: "orchestrator" }),
     false,
@@ -518,15 +617,23 @@ test("ensureSupervisorTitle 基础行为与并发去重", async () => {
     true,
   );
   assert.equal(ctx.calls.update.at(-1).sessionID, "ses_sup_str");
+  assert.equal(ctx.calls.update.at(-1).title, "demo supervisor");
+
+  // 没有项目名（ctx 无 location）时回退为 supervisor
+  const bareCtx = { session: { async update() {} } };
+  const bareInfo = { id: "ses_sup_bare", agent: "supervisor", title: "auto" };
+  assert.equal(await ensureSupervisorTitle(bareCtx, bareInfo), true);
+  assert.equal(bareInfo.title, "supervisor");
 
   // 并发调用只发起一次 update（in-flight Set）
   let updateCount = 0;
   const slowCtx = {
+    location: { directory: "/tmp/demo" },
     session: {
       async update(input) {
         updateCount += 1;
         await new Promise((r) => setTimeout(r, 10));
-        assert.equal(input.title, "Supervisor");
+        assert.equal(input.title, "demo supervisor");
         return undefined;
       },
     },
@@ -563,52 +670,70 @@ test("ensureSupervisorTitle 基础行为与并发去重", async () => {
   assert.ok(errors.some((args) => String(args.join(" ")).includes("update boom")));
 });
 
-test("session.created / session.updated 固定 supervisor 会话标题", async () => {
+test("session.created / session.updated 按项目名固定 supervisor 会话标题", async () => {
   const ctx = createFakeCtx({
-    sessions: { ses_sup_1: { id: "ses_sup_1", agent: "supervisor", title: "自动标题" } },
+    sessions: {
+      ses_sup_1: { id: "ses_sup_1", agent: "supervisor", title: "自动标题" },
+      ses_sup_2: { id: "ses_sup_2", agent: "supervisor", title: "新名字" },
+    },
   });
   const state = createStateTracker(ctx);
 
-  // session.created：agent=supervisor -> 记入 supervisorIds 并固定标题
+  // session.created：无 location -> 回退 ctx.location.directory -> demo supervisor
   await state.handleEvent({
     type: "session.created",
     data: { sessionID: "ses_sup_1", agent: "supervisor", title: "自动标题" },
   });
   assert.equal(state.isSupervisorSession("ses_sup_1"), true);
-  assert.deepEqual(ctx.calls.update, [{ sessionID: "ses_sup_1", title: "Supervisor" }]);
-  assert.equal(state.peekSession("ses_sup_1").title, "Supervisor");
+  assert.deepEqual(ctx.calls.update, [{ sessionID: "ses_sup_1", title: "demo supervisor" }]);
+  assert.equal(state.peekSession("ses_sup_1").title, "demo supervisor");
 
-  // 新 supervisor 会话（未在 sessions map）
+  // session.created：带各自 location -> 按会话项目名命名
   await state.handleEvent({
     type: "session.created",
-    data: { sessionID: "ses_sup_2", agent: "supervisor", title: "新名字" },
+    data: {
+      sessionID: "ses_sup_2",
+      agent: "supervisor",
+      title: "新名字",
+      location: { directory: "/home/me/archives/bilibili鱼灾屏蔽" },
+    },
   });
   assert.equal(state.getSupervisorIds().has("ses_sup_2"), true);
   assert.equal(ctx.calls.update.at(-1).sessionID, "ses_sup_2");
+  assert.equal(ctx.calls.update.at(-1).title, "bilibili鱼灾屏蔽 supervisor");
 
-  // session.updated 平铺形状：自动起名覆盖 -> 重新固定
+  // session.created：ev.location 回退（data.location 缺失）
+  await state.handleEvent({
+    type: "session.created",
+    created: 1700000000000,
+    location: { directory: "/work/projFromEvent" },
+    data: { sessionID: "ses_sup_3", agent: "supervisor", title: "自动" },
+  });
+  assert.equal(ctx.calls.update.at(-1).title, "projFromEvent supervisor");
+
+  // session.updated 平铺形状：自动起名覆盖 -> 重新固定为该项目名
   await state.handleEvent({
     type: "session.updated",
     data: { sessionID: "ses_sup_1", agent: "supervisor", title: "模型又起名了" },
   });
   assert.equal(ctx.calls.update.at(-1).sessionID, "ses_sup_1");
-  assert.equal(ctx.calls.update.at(-1).title, "Supervisor");
+  assert.equal(ctx.calls.update.at(-1).title, "demo supervisor");
   const updatesAfterFlat = ctx.calls.update.length;
 
-  // session.updated 已是固定标题 -> 不重复 update
+  // session.updated 已是目标标题 -> 不重复 update
   await state.handleEvent({
     type: "session.updated",
-    data: { sessionID: "ses_sup_1", agent: "supervisor", title: "Supervisor" },
+    data: { sessionID: "ses_sup_1", agent: "supervisor", title: "demo supervisor" },
   });
   assert.equal(ctx.calls.update.length, updatesAfterFlat);
 
-  // session.updated 嵌套 info 形状（已知 supervisor） -> 重新固定
+  // session.updated 嵌套 info 形状（已知 supervisor，location 来自缓存） -> 重新按项目名固定
   await state.handleEvent({
     type: "session.updated",
     data: { sessionID: "ses_sup_2", info: { agent: "supervisor", title: "又变了" } },
   });
   assert.equal(ctx.calls.update.at(-1).sessionID, "ses_sup_2");
-  assert.equal(ctx.calls.update.at(-1).title, "Supervisor");
+  assert.equal(ctx.calls.update.at(-1).title, "bilibili鱼灾屏蔽 supervisor");
 
   // 非 supervisor 会话更新不处理
   const before = ctx.calls.update.length;
@@ -619,16 +744,26 @@ test("session.created / session.updated 固定 supervisor 会话标题", async (
   assert.equal(ctx.calls.update.length, before);
 });
 
-test("execution.started / succeeded 会检查已知 supervisor 会话标题是否被覆盖", async () => {
+test("execution.started / succeeded 会检查并恢复 supervisor 项目标题", async () => {
   const ctx = createFakeCtx({
     sessions: {
-      ses_sup_1: { id: "ses_sup_1", agent: "supervisor", title: "Supervisor" },
+      ses_sup_1: {
+        id: "ses_sup_1",
+        agent: "supervisor",
+        title: "projX supervisor",
+        location: { directory: "/work/projX" },
+      },
     },
   });
   const state = createStateTracker(ctx);
   await state.handleEvent({
     type: "session.created",
-    data: { sessionID: "ses_sup_1", agent: "supervisor", title: "Supervisor" },
+    data: {
+      sessionID: "ses_sup_1",
+      agent: "supervisor",
+      title: "projX supervisor",
+      location: { directory: "/work/projX" },
+    },
   });
   assert.equal(ctx.calls.update.length, 0);
 
@@ -639,35 +774,48 @@ test("execution.started / succeeded 会检查已知 supervisor 会话标题是�
     data: { sessionID: "ses_sup_1" },
   });
   assert.equal(ctx.calls.update.length, 1);
-  assert.equal(ctx.calls.update[0].sessionID, "ses_sup_1");
+  assert.deepEqual(ctx.calls.update[0], { sessionID: "ses_sup_1", title: "projX supervisor" });
 
-  // 再次被覆盖，在 succeeded 时再次修复
+  // 再次被覆盖（首条消息后自动起名），在 succeeded 时再次修复
   ctx.sessionMap.get("ses_sup_1").title = "又一次覆盖";
   await state.handleEvent({
     type: "session.execution.succeeded",
     data: { sessionID: "ses_sup_1" },
   });
   assert.equal(ctx.calls.update.length, 2);
-  assert.equal(ctx.sessionMap.get("ses_sup_1").title, "Supervisor");
+  assert.equal(ctx.calls.update[1].title, "projX supervisor");
+  assert.equal(ctx.sessionMap.get("ses_sup_1").title, "projX supervisor");
 });
 
-test("scanSupervisorSessions 扫描当前列表并固定 supervisor 标题", async () => {
+test("scanSupervisorSessions 按各自项目名固定列表中的 supervisor 标题", async () => {
   const listResult = {
     data: [
-      { id: "ses_sup_a", agent: "supervisor", title: "自动A" },
-      { id: "ses_sup_b", agent: "supervisor", title: "Supervisor" },
+      { id: "ses_sup_a", agent: "supervisor", title: "自动A", location: { directory: "/work/projA" } },
+      {
+        id: "ses_sup_b",
+        agent: "supervisor",
+        title: "projB supervisor",
+        location: { directory: "/work/projB" },
+      },
+      { id: "ses_sup_c", agent: "supervisor", title: "自动C" }, // 无 location -> ctx 回退 "demo supervisor"
       { id: "ses_work", agent: "orchestrator", title: "工作会话" },
     ],
   };
   const ctx = createFakeCtx({ listResult });
   const state = createStateTracker(ctx);
   const fixed = await state.scanSupervisorSessions();
-  assert.equal(fixed, 1);
-  assert.deepEqual(ctx.calls.update, [{ sessionID: "ses_sup_a", title: "Supervisor" }]);
+  assert.equal(fixed, 2);
+  assert.deepEqual(ctx.calls.update, [
+    { sessionID: "ses_sup_a", title: "projA supervisor" },
+    { sessionID: "ses_sup_c", title: "demo supervisor" },
+  ]);
   assert.equal(state.isSupervisorSession("ses_sup_a"), true);
   assert.equal(state.isSupervisorSession("ses_sup_b"), true);
+  assert.equal(state.isSupervisorSession("ses_sup_c"), true);
   assert.equal(state.isSupervisorSession("ses_work"), false);
-  assert.equal(state.peekSession("ses_sup_a").title, "Supervisor");
+  assert.equal(state.peekSession("ses_sup_a").title, "projA supervisor");
+  assert.equal(state.peekSession("ses_sup_b").title, "projB supervisor");
+  assert.equal(state.peekSession("ses_sup_c").title, "demo supervisor");
   assert.ok(ctx.calls.list.some((input) => input.limit === 100));
 
   // 扫描异常不抛出

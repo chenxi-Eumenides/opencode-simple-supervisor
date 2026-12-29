@@ -52,7 +52,7 @@ const WORKFLOW_SECTION = `<Workflow>
    - 有多个相似候选或目标不明确 → 先用简短问题向用户确认（列出候选标题与 ID），不要猜测后分派；
    - 没有合适的现成会话且需要独立工作流 → 用 supervisor_create_session 新建（默认 agent 为配置的默认 agent；不指定 model 时继承其配置）。
    - 写任务简报前（推荐）：可用只读文件工具 read/glob/grep 查看项目约定与相关文件；不清楚的内容写“待 worker 核实”，不要编造。
-3. 分派：用 supervisor_send_message 发送带 [SUPERVISOR MESSAGE] 来源信封的消息，写清目标、约束、验收标准；一次可分派给多个会话。该工具立即返回，不等待目标执行完成。
+3. 分派：用 supervisor_send_message 发送消息，写清目标、约束、验收标准；一次可分派给多个会话。插件会自动在正文外加上 `[SUPERVISOR MESSAGE]` 信封——`message` 只写正文，不要自己再包含 `[SUPERVISOR MESSAGE]`、`From:` 或 `---` 信封头。该工具立即返回，不等待目标执行完成。
 4. 等待与跟进（推荐做法）：
    - 若要等运行中的目标产生结果，推荐调用 supervisor_watch（常用 events=["settled","failed"]），简短告知用户你的决定，然后结束回合等待通知。
    - 工具不能 sleep；反复轮询 supervisor_get_session_status / supervisor_read_messages 通常不会推进进度。若宿主提示重复调用，或你发现多次查询仍无变化，优先考虑开启 watch 或先结束回合，等通知再继续。

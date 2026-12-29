@@ -112,6 +112,26 @@ test("buildSupervisorEnvelope 生成固定来源信封", () => {
   );
 });
 
+test("buildSupervisorEnvelope 去除模型误加的重复信封头", () => {
+  const sameLine = buildSupervisorEnvelope("[SUPERVISOR MESSAGE] 用户要求：处理任务");
+  assert.equal(
+    sameLine,
+    ["[SUPERVISOR MESSAGE]", "From: supervisor agent", "---", "用户要求：处理任务"].join("\n"),
+  );
+  const fullHeader = buildSupervisorEnvelope(
+    "[SUPERVISOR MESSAGE]\nFrom: supervisor agent\n---\n用户要求：处理任务",
+  );
+  assert.equal(
+    fullHeader,
+    ["[SUPERVISOR MESSAGE]", "From: supervisor agent", "---", "用户要求：处理任务"].join("\n"),
+  );
+  const repeated = buildSupervisorEnvelope("[SUPERVISOR MESSAGE] [SUPERVISOR MESSAGE] 正文");
+  assert.equal(
+    repeated,
+    ["[SUPERVISOR MESSAGE]", "From: supervisor agent", "---", "正文"].join("\n"),
+  );
+});
+
 test("extractAssistantText 只取 text，跳过 reasoning/tool", () => {
   const msg = {
     type: "assistant",

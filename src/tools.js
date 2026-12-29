@@ -651,7 +651,7 @@ function buildToolDefinitions() {
     {
       name: "supervisor_send_message",
       description:
-        "向一个或多个托管会话发送带来源信封的消息（[SUPERVISOR MESSAGE]），作为分派/追问/催办。立即返回，不等待目标执行完成；如需等结果，推荐随后开启 supervisor_watch 观察 settled/failed 并结束回合，等通知再汇总。interrupt=true 时先中断目标会话再发送。不能发送给 supervisor 自身会话。",
+        "向一个或多个托管会话发送消息作为分派/追问/催办。插件会自动添加 `[SUPERVISOR MESSAGE]` 信封；`message` 只传正文，不要自行包含 `[SUPERVISOR MESSAGE]`、`From:` 或 `---` 信封头。立即返回，不等待目标执行完成；如需等结果，推荐随后开启 supervisor_watch 观察 settled/failed 并结束回合，等通知再汇总。interrupt=true 时先中断目标会话再发送。不能发送给 supervisor 自身会话。",
       input: {
         type: "object",
         properties: {

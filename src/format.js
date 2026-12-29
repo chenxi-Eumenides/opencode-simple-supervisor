@@ -421,8 +421,27 @@ export function formatRecentMessages({ sessionID, title, messages, limit = 10, m
 }
 
 /** 给托管会话的消息加来源信封，避免被误认为用户直发消息 */
+const SUPERVISOR_ENVELOPE_MARKER = "[SUPERVISOR MESSAGE]";
+
+export function stripDuplicateSupervisorEnvelope(text) {
+  let body = typeof text === "string" ? text : String(text ?? "");
+  while (true) {
+    const trimmed = body.replace(/^\s+/, "");
+    if (!trimmed.startsWith(SUPERVISOR_ENVELOPE_MARKER)) {
+      body = trimmed;
+      break;
+    }
+    let rest = trimmed.slice(SUPERVISOR_ENVELOPE_MARKER.length).replace(/^\s+/, "");
+    rest = rest.replace(/^From:\s*[^\n]*\n?/i, "");
+    rest = rest.replace(/^Provenance:\s*[^\n]*\n?/i, "");
+    rest = rest.replace(/^---\s*\n?/, "").replace(/^\s+/, "");
+    body = rest;
+  }
+  return body;
+}
+
 export function buildSupervisorEnvelope(message) {
-  const body = typeof message === "string" ? message : String(message ?? "");
+  const body = stripDuplicateSupervisorEnvelope(message);
   return ["[SUPERVISOR MESSAGE]", "From: supervisor agent", "---", body].join("\n");
 }
 

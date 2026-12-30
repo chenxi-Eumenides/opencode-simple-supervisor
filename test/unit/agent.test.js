@@ -234,24 +234,41 @@ test("loadSupervisorAppendPrompt：仅用户文件存在时返回用户内容", 
   }
 });
 
-test("loadSupervisorAppendPrompt：项目文件优先于用户文件，且只读第一个存在的文件", () => {
+test("loadSupervisorAppendPrompt：用户级与项目级都存在时按用户→项目叠加（空文件忽略）", () => {
   const tmpXdg = makeTempDir();
   const tmpProject = makeTempDir();
   try {
-    writeAppendFile(tmpXdg, "USER_RULE", "user");
-    writeAppendFile(tmpProject, "PROJECT_RULE", "project");
+    writeAppendFile(tmpXdg, "  USER_RULE  \n", "user");
+    writeAppendFile(tmpProject, "PROJECT_RULE\n", "project");
     withEnv("XDG_CONFIG_HOME", tmpXdg, () => {
-      assert.equal(loadSupervisorAppendPrompt({ location: { directory: tmpProject } }), "PROJECT_RULE");
+      assert.equal(
+        loadSupervisorAppendPrompt({ location: { directory: tmpProject } }),
+        "USER_RULE\n\nPROJECT_RULE",
+      );
     });
 
-    // 项目文件为空时返回 ""，不继续读取用户文件
+    // 项目文件为空白时只返回用户内容
     writeAppendFile(tmpProject, "   \n", "project");
     withEnv("XDG_CONFIG_HOME", tmpXdg, () => {
-      assert.equal(loadSupervisorAppendPrompt({ location: { directory: tmpProject } }), "");
+      assert.equal(
+        loadSupervisorAppendPrompt({ location: { directory: tmpProject } }),
+        "USER_RULE",
+      );
     });
 
-    // 完全空的文件
-    writeAppendFile(tmpProject, "", "project");
+    // 用户文件为空白/空时只返回项目内容
+    writeAppendFile(tmpXdg, " \n", "user");
+    writeAppendFile(tmpProject, "PROJECT_RULE", "project");
+    withEnv("XDG_CONFIG_HOME", tmpXdg, () => {
+      assert.equal(
+        loadSupervisorAppendPrompt({ location: { directory: tmpProject } }),
+        "PROJECT_RULE",
+      );
+    });
+
+    // 两者都空白时返回空字符串
+    writeAppendFile(tmpXdg, "", "user");
+    writeAppendFile(tmpProject, "  \n", "project");
     withEnv("XDG_CONFIG_HOME", tmpXdg, () => {
       assert.equal(loadSupervisorAppendPrompt({ location: { directory: tmpProject } }), "");
     });
@@ -285,6 +302,37 @@ test("loadSupervisorAppendPrompt：读取失败记录错误并返回空字符串
       console.error = originalError;
     }
     assert.equal(result, "");
+    assert.ok(errors.some((args) => String(args.join(" ")).includes("append 提示词")));
+  } finally {
+    fs.rmSync(tmpXdg, { recursive: true, force: true });
+    fs.rmSync(tmpProject, { recursive: true, force: true });
+  }
+});
+
+test("loadSupervisorAppendPrompt：单个文件读取失败时仍返回另一个文件的内容", () => {
+  const tmpXdg = makeTempDir();
+  const tmpProject = makeTempDir();
+  try {
+    writeAppendFile(tmpXdg, "USER_RULE_OK", "user");
+    const badProjectPath = path.join(
+      tmpProject,
+      ".opencode",
+      "opencode-simple-supervisor",
+      "supervisor_append.md",
+    );
+    fs.mkdirSync(badProjectPath, { recursive: true });
+    const originalError = console.error;
+    const errors = [];
+    console.error = (...args) => errors.push(args);
+    let result;
+    try {
+      withEnv("XDG_CONFIG_HOME", tmpXdg, () => {
+        result = loadSupervisorAppendPrompt({ location: { directory: tmpProject } });
+      });
+    } finally {
+      console.error = originalError;
+    }
+    assert.equal(result, "USER_RULE_OK");
     assert.ok(errors.some((args) => String(args.join(" ")).includes("append 提示词")));
   } finally {
     fs.rmSync(tmpXdg, { recursive: true, force: true });

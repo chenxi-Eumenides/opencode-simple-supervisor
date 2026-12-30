@@ -1673,33 +1673,38 @@ function getProjectAppendPromptPath(directory) {
     return null;
   return path3.join(directory, ".opencode", APPEND_PROMPT_DIR, APPEND_PROMPT_FILE);
 }
-function loadSupervisorAppendPrompt(ctx) {
-  const candidates = [];
-  const projectPath = getProjectAppendPromptPath(ctx?.location?.directory);
-  if (projectPath)
-    candidates.push(projectPath);
-  candidates.push(getUserAppendPromptPath());
-  let target = null;
-  for (const filePath of candidates) {
-    try {
-      if (fs2.existsSync(filePath)) {
-        target = filePath;
-        break;
-      }
-    } catch (err) {
-      logError(ctx, `\u68C0\u67E5 append \u63D0\u793A\u8BCD\u6587\u4EF6\u5931\u8D25 ${filePath}:`, err);
-      return "";
-    }
-  }
-  if (!target)
+function readAppendPromptFile(filePath, ctx) {
+  if (!filePath)
     return "";
   try {
-    const content = fs2.readFileSync(target, "utf8");
-    return content.trim() === "" ? "" : content.trim();
+    if (!fs2.existsSync(filePath))
+      return "";
   } catch (err) {
-    logError(ctx, `\u8BFB\u53D6 append \u63D0\u793A\u8BCD\u6587\u4EF6\u5931\u8D25 ${target}:`, err);
+    logError(ctx, `\u68C0\u67E5 append \u63D0\u793A\u8BCD\u6587\u4EF6\u5931\u8D25 ${filePath}:`, err);
     return "";
   }
+  try {
+    return fs2.readFileSync(filePath, "utf8").trim();
+  } catch (err) {
+    logError(ctx, `\u8BFB\u53D6 append \u63D0\u793A\u8BCD\u6587\u4EF6\u5931\u8D25 ${filePath}:`, err);
+    return "";
+  }
+}
+function loadSupervisorAppendPrompt(ctx) {
+  const userPath = getUserAppendPromptPath();
+  const projectPath = getProjectAppendPromptPath(ctx?.location?.directory);
+  const parts = [];
+  const userContent = readAppendPromptFile(userPath, ctx);
+  if (userContent)
+    parts.push(userContent);
+  if (projectPath && projectPath !== userPath) {
+    const projectContent = readAppendPromptFile(projectPath, ctx);
+    if (projectContent)
+      parts.push(projectContent);
+  }
+  return parts.join(`
+
+`);
 }
 var SUPERVISOR_SYSTEM_PROMPT = buildSupervisorPrompt();
 var promptStates = new WeakMap;

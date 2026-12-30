@@ -22,7 +22,7 @@ Lightweight supervisor plugin for [OpenCode](https://opencode.ai) V2. It adds a 
 - **表单/问题回复**：`supervisor_form_reply` 按 `form_id` 回答或取消待处理表单（OpenCode question/表单）；先刷新并校验归属/仍 pending，按字段校验必填、类型、options、multiselect、external；仅用户明确授权或规则明确时代填，否则转述用户等待决定。
 - **定时任务（experimental）**：`supervisor_automation_create` / `supervisor_automation_list` / `supervisor_automation_delete` 封装宿主 `ctx.experimental.automation`（触发 at/every/cron/event，动作 prompt/shell/code）；仅在用户明确要求或约定时创建/删除；delete 只能删除当前 supervisor 创建的任务。
 - **精简的默认提示词**：六段各有唯一权威——`<Role>` 硬边界与决策权限、`<Tools>` 16 个工具参数/效果、`<Workflow>` 步骤顺序、`<StateAndCompletion>` 状态与 settled 判定、`<AutoNotifications>` 通知协议与权限/表单口径、`<Reporting>` 最低汇报结构与内容；跨段重复与冲突已收敛。
-- **提示词可扩展**：`supervisor_append.md` 追加自定义规则，**下一次模型请求生效、不唤醒会话**。
+- **提示词可扩展**：`supervisor_append.md` 追加自定义规则（用户级 + 项目级叠加，项目级在后），**下一次模型请求生效、不唤醒会话**。
 - **清晰的边界**：工具仅对 `supervisor` 可见；`supervisor_session_list` 自动忽略所有 supervisor 会话；supervisor 会话标题固定为 `<项目目录名> supervisor`（如 `bilibili鱼灾屏蔽 supervisor`、`Agent supervisor`；无项目名时为 `supervisor`）。
 - **克制啰嗦**：复杂任务/需求的简报可提醒托管会话不要长篇大论地回复、直接给出结论与重点；supervisor 自己的汇报在复杂需求下同样简洁突出重点；不设字符数/字数之类的硬性上限。
 - **不替你做决定**：不自动创建 supervisor、不自动创建定时任务、不自动回复权限请求、不自动判断“卡住”或“任务完成”；`settled` 只是候选信号（输出就绪，带摘要），是否完成由 supervisor 阅读输出判断。
@@ -218,13 +218,13 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 
 向 supervisor 系统提示词末尾追加自定义 Markdown（例如项目约定或“传声筒/改写”规则）：
 
-- 项目级（优先）：`<项目目录>/.opencode/opencode-simple-supervisor/supervisor_append.md`
-- 用户级：`$XDG_CONFIG_HOME/opencode/opencode-simple-supervisor/supervisor_append.md`
+- 用户级（全局）：`$XDG_CONFIG_HOME/opencode/opencode-simple-supervisor/supervisor_append.md`
+- 项目级：`<项目目录>/.opencode/opencode-simple-supervisor/supervisor_append.md`
 
 行为：
 
-- 按“项目级 → 用户级”查找，只读取**第一个存在的文件**；不存在或为空白时不追加。
-- 注意：项目级文件存在时**不会合并**用户级文件；若需要用户级规则，必须把所需内容也写入项目级 `supervisor_append.md`。
+- **叠加顺序：用户级（全局）在前，项目级在后**；两处都存在且非空时用空行拼接后追加到基础提示词末尾；只存在一个时使用该文件；空白文件忽略。
+- 读取失败记录错误日志，并继续使用另一处可用内容；不会因为一个文件失败而丢失另一处规则。
 - **热更新**：每次 supervisor 模型请求时重新读取；内容变化后仅替换本次请求的 system 提示词部分，**下一次请求生效、不唤醒会话**。
 - 宿主对 `AGENTS.md` 等 instructions 的更新由 OpenCode 自动处理，与本机制并行不冲突。
 
@@ -295,8 +295,8 @@ npm run build
 node --check dist/opencode-simple-supervisor.js
 ```
 
-- 单元/集成测试：208 项通过。
-- 构建需要 `bun`（`bun build`）；当前构建产物约 0.30 MB（302111 字节）。
+- 单元/集成测试：209 项通过。
+- 构建需要 `bun`（`bun build`）；当前构建产物约 0.30 MB（302252 字节）。
 - 源码结构：
 
 ```text

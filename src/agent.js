@@ -143,37 +143,37 @@ export function getProjectAppendPromptPath(directory) {
   return path.join(directory, ".opencode", APPEND_PROMPT_DIR, APPEND_PROMPT_FILE);
 }
 
-/**
- * 读取用户自定义 append 提示词：项目路径优先于用户路径，只读取第一个存在的文件。
- * 不存在/为空返回 ""；读取失败记录错误并返回 ""，不阻塞启动。
- */
-export function loadSupervisorAppendPrompt(ctx) {
-  const candidates = [];
-  const projectPath = getProjectAppendPromptPath(ctx?.location?.directory);
-  if (projectPath) candidates.push(projectPath);
-  candidates.push(getUserAppendPromptPath());
-
-  let target = null;
-  for (const filePath of candidates) {
-    try {
-      if (fs.existsSync(filePath)) {
-        target = filePath;
-        break;
-      }
-    } catch (err) {
-      logError(ctx, `检查 append 提示词文件失败 ${filePath}:`, err);
-      return "";
-    }
-  }
-  if (!target) return "";
-
+function readAppendPromptFile(filePath, ctx) {
+  if (!filePath) return "";
   try {
-    const content = fs.readFileSync(target, "utf8");
-    return content.trim() === "" ? "" : content.trim();
+    if (!fs.existsSync(filePath)) return "";
   } catch (err) {
-    logError(ctx, `读取 append 提示词文件失败 ${target}:`, err);
+    logError(ctx, `检查 append 提示词文件失败 ${filePath}:`, err);
     return "";
   }
+  try {
+    return fs.readFileSync(filePath, "utf8").trim();
+  } catch (err) {
+    logError(ctx, `读取 append 提示词文件失败 ${filePath}:`, err);
+    return "";
+  }
+}
+
+/**
+ * 读取自定义 append 提示词：用户级（全局）在前，项目级在后，空行拼接叠加。
+ * 只存在一个时返回该文件内容；空白文件忽略；读取失败记录错误并继续使用另一文件。
+ */
+export function loadSupervisorAppendPrompt(ctx) {
+  const userPath = getUserAppendPromptPath();
+  const projectPath = getProjectAppendPromptPath(ctx?.location?.directory);
+  const parts = [];
+  const userContent = readAppendPromptFile(userPath, ctx);
+  if (userContent) parts.push(userContent);
+  if (projectPath && projectPath !== userPath) {
+    const projectContent = readAppendPromptFile(projectPath, ctx);
+    if (projectContent) parts.push(projectContent);
+  }
+  return parts.join("\n\n");
 }
 
 export const SUPERVISOR_SYSTEM_PROMPT = buildSupervisorPrompt();

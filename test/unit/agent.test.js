@@ -116,9 +116,11 @@ test("buildSupervisorPrompt 包含 XML 分段、16 个工具与关键规则", ()
   assert.ok(prompt.includes("permission-waiting") && prompt.includes("decision"), "包含权限回复策略");
   assert.ok(prompt.includes("不要擅自扩大权限") && prompt.includes("always"), "不擅自 always 提示");
   assert.ok(prompt.includes("once") && prompt.includes("reject"), "权限决定选项");
-  assert.ok(prompt.includes("subagent"), "包含子代理委派提醒");
-  assert.ok(prompt.includes("大/可拆分任务"), "大任务提醒多委派子代理");
-  assert.ok(prompt.includes("小任务"), "小任务不强行提醒");
+  assert.ok(prompt.includes("不要限制托管会话使用子代理"), "明确不限制托管会话使用子代理");
+  assert.ok(prompt.includes("任务复杂或困难时"), "复杂任务可适当提醒多使用子代理");
+  assert.ok(prompt.includes("任务简单时不用提子代理"), "简单任务不提子代理");
+  assert.ok(prompt.includes("让它自由选择"), "让托管会话自由选择是否使用子代理");
+  assert.ok(!prompt.includes("不要强行提醒") && !prompt.includes("大/可拆分任务"), "不保留限制/强行提醒旧口径");
   assert.ok(prompt.includes("不能重命名 supervisor 自身"), "不能重命名自身");
   assert.ok(prompt.includes("定时任务是硬规则"), "定时任务硬规则");
   assert.ok(prompt.includes("只有用户明确要求") || prompt.includes("用户明确要求或约定"), "automation 仅用户要求");

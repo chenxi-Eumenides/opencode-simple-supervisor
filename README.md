@@ -10,7 +10,8 @@ Lightweight supervisor plugin for [OpenCode](https://opencode.ai) V2. It adds a 
 
 ## 特性
 
-- **协调者，不干活**：`supervisor` 只负责分派、查看、汇总；被禁止写文件、编辑、运行命令、调用 `subagent`。仅开放只读文件工具 `read` / `glob` / `grep` 用于了解项目与核验结果。
+- **协调者，不干活**：`supervisor` 只负责分派、查看、汇总；被禁止写文件、编辑、运行命令、调用 `subagent`（仅约束 supervisor 自身，不限制托管会话使用子代理）。仅开放只读文件工具 `read` / `glob` / `grep` 用于了解项目与核验结果。
+- **不限制子代理使用**：默认提示词要求不限制托管会话使用子代理；任务复杂或困难时可适当提醒它多使用子代理，任务简单时不用提子代理，让它自由选择。
 - **会话管理**：列出/查找会话（含项目名称与 ID、状态、模型默认兜底）、读取状态与输出、发送带来源信封的消息（`delivery`: `queue`/`steer`，默认 `queue`）、新建/重命名/中断会话。新建时传 `title` 会创建即固定标题并回读确认、避免宿主自动命名模型调用（失败报错且不发初始消息）；不传则由宿主默认自动取名。
 - **会话详情与用量**：所属项目/工作区/会话路径/项目目录、失败与中断原因、待处理权限摘要、`settled`（输出就绪候选）、模型 ID 与来源/上下文限制（模型名仅附加信息）、累计 tokens / cost、缓存命中率、最近一次调用用量与上下文占用估算。
 - **能力与模型查询**：`supervisor_capabilities_get` 统一查看当前目录、`default_agent`、全局默认模型、agents（含默认模型/description/hidden）与模型列表（支持 provider/filter/include_variants/include_disabled 过滤）。会话无 `model` 时按“会话信息 → 最新 assistant 消息 → agent 默认模型 → 全局默认模型”解析并标注来源；状态/详情/列表不显示含糊的“未指定”。
@@ -291,7 +292,7 @@ node --check dist/opencode-simple-supervisor.js
 ```
 
 - 单元/集成测试：208 项通过。
-- 构建需要 `bun`（`bun build`）；当前构建产物约 0.32 MB（316677 字节）。
+- 构建需要 `bun`（`bun build`）；当前构建产物约 0.32 MB（316815 字节）。
 - 源码结构：
 
 ```text

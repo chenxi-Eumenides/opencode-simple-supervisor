@@ -23,6 +23,7 @@ Lightweight supervisor plugin for [OpenCode](https://opencode.ai) V2. It adds a 
 - **定时任务（experimental）**：`supervisor_automation_create` / `supervisor_automation_list` / `supervisor_automation_delete` 封装宿主 `ctx.experimental.automation`（触发 at/every/cron/event，动作 prompt/shell/code）；仅在用户明确要求或约定时创建/删除；delete 只能删除当前 supervisor 创建的任务。
 - **提示词可扩展**：`supervisor_append.md` 追加自定义规则，**下一次模型请求生效、不唤醒会话**。
 - **清晰的边界**：工具仅对 `supervisor` 可见；`supervisor_session_list` 自动忽略所有 supervisor 会话；supervisor 会话标题固定为 `<项目目录名> supervisor`（如 `bilibili鱼灾屏蔽 supervisor`、`Agent supervisor`；无项目名时为 `supervisor`）。
+- **克制啰嗦**：复杂任务/需求的简报可提醒托管会话不要长篇大论地回复、直接给出结论与重点；supervisor 自己的汇报在复杂需求下同样简洁突出重点；不设字符数/字数之类的硬性上限。
 - **不替你做决定**：不自动创建 supervisor、不自动创建定时任务、不自动回复权限请求、不自动判断“卡住”或“任务完成”；`settled` 只是候选信号（输出就绪，带摘要），是否完成由 supervisor 阅读输出判断。
 
 ## 安装
@@ -292,7 +293,7 @@ node --check dist/opencode-simple-supervisor.js
 ```
 
 - 单元/集成测试：208 项通过。
-- 构建需要 `bun`（`bun build`）；当前构建产物约 0.32 MB（316815 字节）。
+- 构建需要 `bun`（`bun build`）；当前构建产物约 0.32 MB（317488 字节）。
 - 源码结构：
 
 ```text

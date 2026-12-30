@@ -120,6 +120,11 @@ test("buildSupervisorPrompt 包含 XML 分段、16 个工具与关键规则", ()
   assert.ok(prompt.includes("任务复杂或困难时"), "复杂任务可适当提醒多使用子代理");
   assert.ok(prompt.includes("任务简单时不用提子代理"), "简单任务不提子代理");
   assert.ok(prompt.includes("让它自由选择"), "让托管会话自由选择是否使用子代理");
+  assert.ok(prompt.includes("不要长篇大论地回复"), "复杂任务简报提醒托管会话不要长篇大论");
+  assert.ok(prompt.includes("直接给出结论与重点"), "提醒突出结论与重点");
+  assert.ok(prompt.includes("不要用字符数、字数之类的硬性限制"), "不使用字符数/字数硬限制");
+  assert.ok(prompt.includes("复杂需求下同样保持简洁"), "supervisor 汇报同样保持简洁");
+  assert.ok(prompt.includes("避免冗长铺陈"), "避免冗长铺陈");
   assert.ok(!prompt.includes("不要强行提醒") && !prompt.includes("大/可拆分任务"), "不保留限制/强行提醒旧口径");
   assert.ok(prompt.includes("不能重命名 supervisor 自身"), "不能重命名自身");
   assert.ok(prompt.includes("定时任务是硬规则"), "定时任务硬规则");

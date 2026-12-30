@@ -21,6 +21,7 @@ Lightweight supervisor plugin for [OpenCode](https://opencode.ai) V2. It adds a 
 - **权限请求回复**：`supervisor_permission_reply` 按通知/详情中的请求 ID 回复 `once`/`always`/`reject`；先校验仍 pending，不自动批准，由 supervisor 按用户授权范围与风险决定。
 - **表单/问题回复**：`supervisor_form_reply` 按 `form_id` 回答或取消待处理表单（OpenCode question/表单）；先刷新并校验归属/仍 pending，按字段校验必填、类型、options、multiselect、external；仅用户明确授权或规则明确时代填，否则转述用户等待决定。
 - **定时任务（experimental）**：`supervisor_automation_create` / `supervisor_automation_list` / `supervisor_automation_delete` 封装宿主 `ctx.experimental.automation`（触发 at/every/cron/event，动作 prompt/shell/code）；仅在用户明确要求或约定时创建/删除；delete 只能删除当前 supervisor 创建的任务。
+- **精简的默认提示词**：六段各有唯一权威——`<Role>` 硬边界与决策权限、`<Tools>` 16 个工具参数/效果、`<Workflow>` 步骤顺序、`<StateAndCompletion>` 状态与 settled 判定、`<AutoNotifications>` 通知协议与权限/表单口径、`<Reporting>` 最低汇报结构与内容；跨段重复与冲突已收敛。
 - **提示词可扩展**：`supervisor_append.md` 追加自定义规则，**下一次模型请求生效、不唤醒会话**。
 - **清晰的边界**：工具仅对 `supervisor` 可见；`supervisor_session_list` 自动忽略所有 supervisor 会话；supervisor 会话标题固定为 `<项目目录名> supervisor`（如 `bilibili鱼灾屏蔽 supervisor`、`Agent supervisor`；无项目名时为 `supervisor`）。
 - **克制啰嗦**：复杂任务/需求的简报可提醒托管会话不要长篇大论地回复、直接给出结论与重点；supervisor 自己的汇报在复杂需求下同样简洁突出重点；不设字符数/字数之类的硬性上限。
@@ -134,7 +135,7 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 | `supervisor_form_reply` | `session_id`, `form_id`, `answer?`, `cancel?`, `message?`（≤1000，仅 cancel） | 回复或取消待处理表单/问题（OpenCode question/表单）；先刷新并校验归属且仍 pending；`answer` 与 `cancel=true` 二选一；按 `form.fields` 校验必填、string/number/integer/boolean/multiselect 类型、options 可选值、multiselect minItems/maxItems、external 字段不可提交；成功清理本地记录；仅用户明确授权/规则明确时代填，否则转述用户等待 |
 | `supervisor_automation_create` | `name`, `trigger`, `action`, `target_session_id?`, `expires?`, `timeout?`, `state?` | 创建定时任务（宿主 experimental automation；仅用户明确要求时）。`trigger`: `{type:"at",at,tz?}` / `{type:"every",every,tz?}` / `{type:"cron",cron,tz?}` / `{type:"event",server,event,args?}`；`action`: `{type:"prompt",prompt,to?}` / `{type:"shell",command}` / `{type:"code",code,args?}`；`target_session_id` 在 prompt 且无 `action.to` 时映射 `action.to={session}`，未给时默认提醒当前 supervisor 会话 |
 | `supervisor_automation_list` | `automation_id?`, `all=false` | 列出定时任务：默认仅当前 supervisor 创建的（`sessionID`）；`all=true` 按项目目录列全部；指定 `automation_id` 查看单条详情（trigger/action 摘要、target、nextDueAt、expires、timeout、status、runCount、lastRunAt、lastOutcome、lastOutput 摘要、running、state）；找不到报错 |
-| `supervisor_automation_delete` | `automation_id`, `dry_run=false` | 删除定时任务（不可恢复）；仅允许删除当前 supervisor 会话创建的任务（按当前会话列表确认归属）；`dry_run=true` 只预览；执行后重新列表核对是否已不存在并报告剩余自有任务数量；仅在用户明确要求或清理自己创建的过期任务时使用 |
+| `supervisor_automation_delete` | `automation_id`, `dry_run=false` | 删除定时任务（不可恢复）；仅允许删除当前 supervisor 会话创建的任务（按当前会话列表确认归属）；`dry_run=true` 只预览；执行后重新列表核对是否已不存在并报告剩余自有任务数量；仅在用户明确要求或约定时使用；即使过期也不得自行清理 |
 
 查看类工具的定位：
 
@@ -162,6 +163,7 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
   4. `ctx.model.default` 全局默认 → `global_default`
 - 所有兜底调用都有 try/catch（失败记录日志且不让工具失败）；`ctx.model.list` 先按会话目录查询，抛错或返回空时回退无参全局查询。
 - `supervisor_session_create` 创建后会回读会话信息；仍无 `model` 且未显式指定时用上述 agent 默认 → 全局默认解析并写入缓存；显式指定但创建结果未回读到时标注来源 `requested`；完全无法解析时显示 `未知` 并提示用 `supervisor_capabilities_get` 查询。
+- 能力边界：主模型只能在创建会话时用 `supervisor_session_create(model=...)` 指定；已有会话没有修改主模型的工具（切换主模型需新建会话）；`supervisor_subagent_set_model` 仅调整子代理模型策略。
 
 ### 删除会话安全约束
 
@@ -222,6 +224,7 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 行为：
 
 - 按“项目级 → 用户级”查找，只读取**第一个存在的文件**；不存在或为空白时不追加。
+- 注意：项目级文件存在时**不会合并**用户级文件；若需要用户级规则，必须把所需内容也写入项目级 `supervisor_append.md`。
 - **热更新**：每次 supervisor 模型请求时重新读取；内容变化后仅替换本次请求的 system 提示词部分，**下一次请求生效、不唤醒会话**。
 - 宿主对 `AGENTS.md` 等 instructions 的更新由 OpenCode 自动处理，与本机制并行不冲突。
 
@@ -293,7 +296,7 @@ node --check dist/opencode-simple-supervisor.js
 ```
 
 - 单元/集成测试：208 项通过。
-- 构建需要 `bun`（`bun build`）；当前构建产物约 0.32 MB（317488 字节）。
+- 构建需要 `bun`（`bun build`）；当前构建产物约 0.30 MB（302111 字节）。
 - 源码结构：
 
 ```text

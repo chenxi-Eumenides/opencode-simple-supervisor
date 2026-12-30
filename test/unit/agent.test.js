@@ -128,6 +128,17 @@ test("buildSupervisorPrompt 包含 XML 分段、16 个工具与关键规则", ()
   assert.ok(!prompt.includes("不要强行提醒") && !prompt.includes("大/可拆分任务"), "不保留限制/强行提醒旧口径");
   assert.ok(prompt.includes("不能重命名 supervisor 自身"), "不能重命名自身");
   assert.ok(prompt.includes("定时任务是硬规则"), "定时任务硬规则");
+  assert.ok(prompt.includes("即使任务已过期也不得自行清理"), "过期定时任务也不得自行清理");
+  assert.ok(!prompt.includes("清理自己创建的过期任务"), "不应保留可自行清理过期任务的口径");
+  assert.ok(prompt.includes("无特殊需求不主动查询或切换模型"), "默认不主动查询/切换模型");
+  assert.ok(prompt.includes("主模型只能在创建会话时"), "主模型仅创建时指定");
+  assert.ok(prompt.includes("没有修改主模型的工具"), "已有会话无修改主模型工具");
+  assert.ok(prompt.includes("supervisor_subagent_set_model 调整子代理策略"), "仅可调子代理策略");
+  assert.ok(prompt.includes("最低输出结构") && prompt.includes("汇报详略由你自行判断"), "Reporting 最低结构与自行判断优先级");
+  assert.ok(!prompt.includes("汇报组织由你自行判断"), "已移除汇报组织自定与 Reporting 冲突表述");
+  assert.ok(prompt.includes("不能仅因“低风险”就自行代填"), "表单不能仅因低风险代填");
+  assert.ok(prompt.includes("默认把表单字段与选项转述给用户等待决定"), "表单默认转述用户");
+  assert.ok(prompt.includes("用户明确授权或低风险必要操作"), "权限低风险必要可 once");
   assert.ok(prompt.includes("只有用户明确要求") || prompt.includes("用户明确要求或约定"), "automation 仅用户要求");
   assert.ok(prompt.includes("last_output_summary"), "settled 通知带摘要说明");
   for (const token of [

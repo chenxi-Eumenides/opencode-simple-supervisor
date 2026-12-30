@@ -627,6 +627,8 @@ test("注册 16 个工具且 description 包含相应用法提示", async () => 
   assert.ok(d("supervisor_automation_list").includes("automation_id"));
   assert.ok(d("supervisor_automation_delete").includes("仅允许删除当前 supervisor"));
   assert.ok(d("supervisor_automation_delete").includes("dry_run"));
+  assert.ok(d("supervisor_automation_delete").includes("即使任务已过期也不得自行清理"));
+  assert.ok(!d("supervisor_automation_delete").includes("清理自己创建的过期任务"));
   const deleteDesc = d("supervisor_session_delete");
   for (const kw of ["仅当用户明确要求删除某个具体会话时才可调用", "不得自行", "级联删除", "不可恢复", "supervisor 自身会话", "dry_run"]) {
     assert.ok(deleteDesc.includes(kw), `delete description 缺少 ${kw}`);

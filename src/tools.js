@@ -1636,7 +1636,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     if (targetText) lines.push(`- target: ${targetText}`);
     lines.push(
       `- nextDueAt: ${created.nextDueAt != null ? formatTime(created.nextDueAt) : "-"}`,
-      "提示：automation 为 experimental 能力（仅用户明确要求时创建）；可用 supervisor_automation_list 查看，仅用户明确要求或清理自己创建的过期任务时可用 supervisor_automation_delete 删除（不可恢复）。",
+      "提示：automation 为 experimental 能力（仅用户明确要求或约定时创建/删除）；可用 supervisor_automation_list 查看；仅用户明确要求或约定时可用 supervisor_automation_delete 删除（不可恢复；即使过期也不得自行清理）。",
     );
     return lines.join("\n");
   }
@@ -2068,7 +2068,7 @@ function buildToolDefinitions() {
     {
       name: "supervisor_automation_delete",
       description:
-        "删除定时任务（宿主 experimental automation.delete，不可恢复）。仅允许删除当前 supervisor 会话创建的任务；先按当前会话列表确认归属，找不到或不属于当前 supervisor 均拒绝（可先用 supervisor_automation_list 查看）。dry_run=true 仅预览任务信息与将删除提示，不执行删除；执行后重新列表核对是否已不存在并报告剩余自有任务数量。仅在用户明确要求或清理自己创建的过期任务时使用。",
+        "删除定时任务（宿主 experimental automation.delete，不可恢复）。仅允许删除当前 supervisor 会话创建的任务；先按当前会话列表确认归属，找不到或不属于当前 supervisor 均拒绝（可先用 supervisor_automation_list 查看）。dry_run=true 仅预览任务信息与将删除提示，不执行删除；执行后重新列表核对是否已不存在并报告剩余自有任务数量。仅在用户明确要求或约定时使用；即使任务已过期也不得自行清理。",
       input: {
         type: "object",
         properties: {

@@ -5,6 +5,8 @@ import {
   registerToolVisibilityHook,
   SUPERVISOR_TOOL_NAMES,
   SUPERVISOR_READONLY_TOOLS,
+  SESSION_ASK_INSTRUCTION,
+  SESSION_ASK_DEFAULT_TIMEOUT_MS,
 } from "../../src/tools.js";
 
 function createHarness({
@@ -55,6 +57,12 @@ function createHarness({
   createTitleValue = null,
   updateError = null,
   initialFixedTitles = null,
+  generateResult = undefined,
+  generateImpl = null,
+  generateError = null,
+  hasGenerate = true,
+  sessionAskTimeoutMs = null,
+  supervisorSessionIds = [],
 } = {}) {
   const tools = {};
   const calls = {
@@ -78,6 +86,7 @@ function createHarness({
     automationCreate: [],
     automationList: [],
     automationDelete: [],
+    generate: [],
     formReply: [],
     formCancel: [],
     formList: [],
@@ -181,6 +190,13 @@ function createHarness({
         sessionMap.set(id, { ...created });
         return created;
       },
+      async generate(input) {
+        calls.generate.push(input);
+        if (generateError) throw generateError;
+        if (typeof generateImpl === "function") return generateImpl(input);
+        if (generateResult !== undefined) return generateResult;
+        return { text: "快速回答", tokens: { input: 10, output: 5 }, cost: 0.001 };
+      },
     },
     agent: {
       async list() {
@@ -204,6 +220,7 @@ function createHarness({
   if (!hasRemove) delete ctx.session.remove;
   if (!hasModelApi) delete ctx.model;
   if (!hasAgentApi) delete ctx.agent;
+  if (!hasGenerate) delete ctx.session.generate;
   ctx.session.form = {
     async reply(input) {
       calls.formReply.push(input);
@@ -387,7 +404,7 @@ function createHarness({
       return { state: "idle", outcome: "succeeded" };
     },
     isSupervisorSession(id) {
-      return sessionMap.get(id)?.agent === "supervisor";
+      return sessionMap.get(id)?.agent === "supervisor" || supervisorSessionIds.includes(id);
     },
     async getDescendants(id) {
       const out = [];
@@ -545,7 +562,13 @@ function createHarness({
     },
   };
 
-  const config = { default_agent: "orchestrator", debug: false };
+  const config = {
+    default_agent: "orchestrator",
+    debug: false,
+    ...(sessionAskTimeoutMs !== null && sessionAskTimeoutMs !== undefined
+      ? { session_ask_timeout_ms: sessionAskTimeoutMs }
+      : {}),
+  };
 
   return {
     tools,
@@ -570,7 +593,7 @@ async function quiet(fn) {
   }
 }
 
-test("注册 16 个工具且 description 包含相应用法提示", async () => {
+test("注册 17 个工具且 description 包含相应用法提示", async () => {
   const h = createHarness({ sessions: [{ id: "ses_a", agent: "orchestrator" }] });
   await h.register();
   assert.deepEqual(SUPERVISOR_TOOL_NAMES, [
@@ -579,6 +602,7 @@ test("注册 16 个工具且 description 包含相应用法提示", async () => 
     "supervisor_session_status",
     "supervisor_session_details",
     "supervisor_session_messages",
+    "supervisor_session_ask",
     "supervisor_session_send",
     "supervisor_session_rename",
     "supervisor_session_interrupt",
@@ -606,6 +630,13 @@ test("注册 16 个工具且 description 包含相应用法提示", async () => 
     assert.ok(detailsDesc.includes(kw), `details description 缺少 ${kw}`);
   }
   assert.ok(d("supervisor_session_messages").includes("循环读取"));
+  const askDesc = d("supervisor_session_ask");
+  for (const kw of ["同步只读旁问", "ctx.session.generate", "不修改目标会话历史", "supervisor_session_send", "180000ms", "session_ask_timeout_ms", "不是事实验证替代"]) {
+    assert.ok(askDesc.includes(kw), `session_ask description 缺少 ${kw}`);
+  }
+  const askProps = h.tools.supervisor_session_ask.input.properties;
+  assert.equal(askProps.session_id.type, "string");
+  assert.equal(askProps.question.type, "string");
   assert.ok(d("supervisor_session_send").includes("delivery"));
   assert.ok(d("supervisor_session_send").includes("后台通知"));
   assert.ok(d("supervisor_session_create").includes("subagent_models"));
@@ -2354,6 +2385,140 @@ test("supervisor_automation_delete：非自有/找不到/列表失败/缺 API/�
       /dry_run 必须是布尔值/,
     );
   });
+});
+
+test("supervisor_session_ask：同步返回旁问结果、精确 guard+question，不调用 prompt/synthetic/track/create", async () => {
+  const h = createHarness({
+    sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }],
+    generateResult: {
+      data: {
+        text: "  这是旁问回答  ",
+        tokens: { input: 12, output: 3, reasoning: 1, cache: { read: 2, write: 4 } },
+        cost: 0.0123,
+      },
+    },
+  });
+  await h.register();
+  const res = await h.tools.supervisor_session_ask.execute(
+    { session_id: "ses_a", question: "  目前进展如何？  " },
+    supCtx,
+  );
+  assert.equal(SESSION_ASK_INSTRUCTION.includes("Do not call any tools and do not take any actions."), true);
+  assert.equal(SESSION_ASK_DEFAULT_TIMEOUT_MS, 180000);
+  assert.deepEqual(h.calls.generate, [
+    { sessionID: "ses_a", prompt: `${SESSION_ASK_INSTRUCTION}\n\n目前进展如何？` },
+  ]);
+  assert.ok(res.content.includes("旁问结果（会话 托管A (ses_a)）："), res.content);
+  assert.ok(res.content.includes("这是旁问回答"), res.content);
+  assert.ok(res.content.includes("- tokens: input=12 output=3 reasoning=1 cache_read=2 cache_write=4"), res.content);
+  assert.ok(res.content.includes("- cost: $0.0123"), res.content);
+  assert.equal(h.calls.prompt.length, 0);
+  assert.equal(h.calls.synthetic.length, 0);
+  assert.equal(h.calls.trackTargets.length, 0);
+  assert.equal(h.calls.create.length, 0);
+  assert.equal(h.calls.removedWatches.length, 0);
+});
+
+test("supervisor_session_ask：空文本仍成功、缺失 tokens/cost 显示占位；支持无 data 包装", async () => {
+  const h = createHarness({
+    sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }],
+    generateResult: { text: "   " },
+  });
+  await h.register();
+  const res = await h.tools.supervisor_session_ask.execute(
+    { session_id: "ses_a", question: "q" },
+    supCtx,
+  );
+  assert.ok(res.content.includes("（无文本输出）"), res.content);
+  assert.ok(res.content.includes("- tokens: -"), res.content);
+  assert.ok(res.content.includes("- cost: -"), res.content);
+});
+
+test("supervisor_session_ask：参数/目标校验（自身、缺失、不存在、读取失败、supervisor、缺 generate）", async () => {
+  const h = createHarness({
+    sessions: [
+      { id: "ses_a", agent: "orchestrator", title: "托管A" },
+      { id: "ses_sup_agent", agent: "supervisor", title: "主管" },
+      { id: "ses_marked", agent: "orchestrator", title: "标记主管" },
+    ],
+    supervisorSessionIds: ["ses_marked"],
+  });
+  await h.register();
+  await quiet(async () => {
+    for (const [input, pattern] of [
+      [{ session_id: "ses_a", question: "  " }, /question/],
+      [{ session_id: "  ", question: "q" }, /session_id/],
+      [{ session_id: "ses_sup", question: "q" }, /不能对 supervisor 自身会话发起旁问/],
+      [{ session_id: "ses_missing", question: "q" }, /无法读取目标会话 ses_missing/],
+      [{ session_id: "ses_sup_agent", question: "q" }, /不能向 supervisor 会话 ses_sup_agent 发起旁问/],
+      [{ session_id: "ses_marked", question: "q" }, /不能向 supervisor 会话 ses_marked 发起旁问/],
+    ]) {
+      await assert.rejects(
+        () => h.tools.supervisor_session_ask.execute(input, supCtx),
+        pattern,
+      );
+    }
+  });
+  assert.equal(h.calls.generate.length, 0);
+
+  const noGen = createHarness({
+    sessions: [{ id: "ses_a", agent: "orchestrator" }],
+    hasGenerate: false,
+  });
+  await noGen.register();
+  await quiet(async () => {
+    await assert.rejects(
+      () => noGen.tools.supervisor_session_ask.execute({ session_id: "ses_a", question: "q" }, supCtx),
+      /ctx\.session\.generate/,
+    );
+  });
+
+  const failing = createHarness({
+    sessions: [{ id: "ses_a", agent: "orchestrator" }],
+    generateError: new Error("generate boom"),
+  });
+  await failing.register();
+  await quiet(async () => {
+    await assert.rejects(
+      () => failing.tools.supervisor_session_ask.execute({ session_id: "ses_a", question: "q" }, supCtx),
+      /旁问失败（会话 ses_a）：generate boom/,
+    );
+  });
+});
+
+test("supervisor_session_ask：超时报明确错误、晚到 reject 不产生 unhandled rejection", async () => {
+  let lateReject = null;
+  const h = createHarness({
+    sessions: [{ id: "ses_a", agent: "orchestrator" }],
+    sessionAskTimeoutMs: 15,
+    generateImpl: () =>
+      new Promise((_resolve, reject) => {
+        lateReject = reject;
+        setTimeout(() => reject(new Error("late generate failure")), 40);
+      }),
+  });
+  await h.register();
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    await quiet(async () => {
+      await assert.rejects(
+        () => h.tools.supervisor_session_ask.execute({ session_id: "ses_a", question: "q" }, supCtx),
+        (err) => {
+          assert.ok(err.message.includes("旁问超时（15ms）"), err.message);
+          assert.ok(err.message.includes("ses_a"), err.message);
+          assert.ok(err.message.includes("session_ask_timeout_ms"), err.message);
+          return true;
+        },
+      );
+    });
+    assert.equal(typeof lateReject, "function");
+    await new Promise((r) => setTimeout(r, 70));
+  } finally {
+    process.removeListener("unhandledRejection", onUnhandled);
+  }
+  assert.deepEqual(unhandled, []);
 });
 
 test("非 supervisor 调用工具被拒绝且错误包含工具名", async () => {

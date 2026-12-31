@@ -14,6 +14,7 @@ Lightweight supervisor plugin for [OpenCode](https://opencode.ai) V2. It adds a 
 - **不限制子代理使用**：默认提示词要求不限制托管会话使用子代理；任务复杂或困难时可适当提醒它多使用子代理，任务简单时不用提子代理，让它自由选择。
 - **会话管理**：列出/查找会话（含项目名称与 ID、状态、模型默认兜底）、读取状态与输出、发送带来源信封的消息（`delivery`: `queue`/`steer`，默认 `queue`）、新建/重命名/中断会话。新建时传 `title` 会创建即固定标题并回读确认、避免宿主自动命名模型调用（失败报错且不发初始消息）；不传则由宿主默认自动取名。
 - **会话详情与用量**：所属项目/工作区/会话路径/项目目录、失败与中断原因、待处理权限摘要、`settled`（输出就绪候选）、模型 ID 与来源/上下文限制（模型名仅附加信息）、累计 tokens / cost、缓存命中率、最近一次调用用量与上下文占用估算。
+- **同步只读旁问**：`supervisor_session_ask` 调用宿主 v2.7.0 `ctx.session.generate` 对托管会话当前上下文做一次 `/btw` 式同步问答；只读、不写目标历史、不创建会话/不发消息/不触发自动通知，同步返回回答与 tokens/cost（计入目标会话）；默认超时 180000ms（`session_ask_timeout_ms` 可配）；目标不能是 supervisor，运行中也允许；不能替代任务执行/状态核实。本工具不依赖 TUI `side_threads`。
 - **能力与模型查询**：`supervisor_capabilities_get` 统一查看当前目录、`default_agent`、全局默认模型、agents（含默认模型/description/hidden）与模型列表（支持 provider/filter/include_variants/include_disabled 过滤）。会话无 `model` 时按“会话信息 → 最新 assistant 消息 → agent 默认模型 → 全局默认模型”解析并标注来源；状态/详情/列表不显示含糊的“未指定”。
 - **谨慎删除会话**：`supervisor_session_delete` 仅在用户明确要求删除某个具体会话时使用；会级联删除子会话且不可恢复，支持 `dry_run` 预览与删除后核对，不能删除 supervisor 自身会话。
 - **子代理模型策略**：为某个会话的某个子代理（如 `oracle`）固定模型；新子代理从创建时生效，旧模型子会话会被拒绝复用并给出原因与正确做法，不会中途切换模型。
@@ -21,7 +22,7 @@ Lightweight supervisor plugin for [OpenCode](https://opencode.ai) V2. It adds a 
 - **权限请求回复**：`supervisor_permission_reply` 按通知/详情中的请求 ID 回复 `once`/`always`/`reject`；先校验仍 pending，不自动批准，由 supervisor 按用户授权范围与风险决定。
 - **表单/问题回复**：`supervisor_form_reply` 按 `form_id` 回答或取消待处理表单（OpenCode question/表单）；先刷新并校验归属/仍 pending，按字段校验必填、类型、options、multiselect、external；仅用户明确授权或规则明确时代填，否则转述用户等待决定。
 - **定时任务（experimental）**：`supervisor_automation_create` / `supervisor_automation_list` / `supervisor_automation_delete` 封装宿主 `ctx.experimental.automation`（触发 at/every/cron/event，动作 prompt/shell/code）；仅在用户明确要求或约定时创建/删除；delete 只能删除当前 supervisor 创建的任务。
-- **精简的默认提示词**：六段各有唯一权威——`<Role>` 硬边界与决策权限、`<Tools>` 16 个工具参数/效果、`<Workflow>` 步骤顺序、`<StateAndCompletion>` 状态与 settled 判定、`<AutoNotifications>` 通知协议与权限/表单口径、`<Reporting>` 最低汇报结构与内容；跨段重复与冲突已收敛。
+- **精简的默认提示词**：六段各有唯一权威——`<Role>` 硬边界与决策权限、`<Tools>` 17 个工具参数/效果、`<Workflow>` 步骤顺序、`<StateAndCompletion>` 状态与 settled 判定、`<AutoNotifications>` 通知协议与权限/表单口径、`<Reporting>` 最低汇报结构与内容；跨段重复与冲突已收敛。
 - **提示词可扩展**：`supervisor_append.md` 追加自定义规则（用户级 + 项目级叠加，项目级在后），**下一次模型请求生效、不唤醒会话**。
 - **清晰的边界**：工具仅对 `supervisor` 可见；`supervisor_session_list` 自动忽略所有 supervisor 会话；supervisor 会话标题固定为 `<项目目录名> supervisor`（如 `bilibili鱼灾屏蔽 supervisor`、`Agent supervisor`；无项目名时为 `supervisor`）。
 - **克制啰嗦**：复杂任务/需求的简报可提醒托管会话不要长篇大论地回复、直接给出结论与重点；supervisor 自己的汇报在复杂需求下同样简洁突出重点；不设字符数/字数之类的硬性上限。
@@ -116,7 +117,7 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 
 ## 工具
 
-共 16 个 `supervisor_*` 工具：
+共 17 个 `supervisor_*` 工具：
 
 | 工具 | 参数（默认值） | 说明 |
 |---|---|---|
@@ -125,6 +126,7 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 | `supervisor_session_status` | `session_id?` \| `session_ids?`, `include_descendants=false`, `include_output=true` | 查询一个或多个会话快照：状态、`settled`、项目/工作区字段、权限等待（含待处理请求详情、request id 与 `supervisor_permission_reply` 回复方式）、表单等待（含 form_id 与 `supervisor_form_reply` 回复方式）、活跃子会话、失败/中断原因、最后输出摘要（约 500 字符）；模型行显示解析后的 `模型 ID` 及来源说明 |
 | `supervisor_session_details` | `session_id` | 单个会话详细信息：会话名称/ID、状态/outcome/settled、所属项目（projectName 与 projectID）、工作区/会话路径/项目目录、父会话、agent、模型 ID（默认兜底+来源）与上下文限制、失败/中断原因、待处理权限与表单摘要、累计 tokens/cost、缓存命中率、最近一次调用、上下文占用估算、子会话数量 |
 | `supervisor_session_messages` | `session_id`, `limit=10`（最大 50）, `last_assistant_only=false` | 读取最近消息或最后一条 assistant 文本全文（最长 12000 字符）；assistant 失败时显示错误原因 |
+| `supervisor_session_ask` | `session_id`, `question` | **同步只读旁问**（宿主 v2.7.0 `ctx.session.generate`，语义类似 TUI `/btw`）：用目标当前上下文/当前模型直接回答，不调用工具、不写目标历史、不创建会话、不发消息、不触发自动通知；同步返回“回答 + tokens（计入目标会话）+ cost”；目标必须存在且不是 supervisor，运行中也允许（当前上下文快照）；默认超时 180000ms（`session_ask_timeout_ms` 可配），超时不取消宿主请求并可能计入目标用量；仅用于只读澄清，不替代 `supervisor_session_send`/任务执行/状态核实 |
 | `supervisor_session_send` | `session_id?` \| `session_ids?`, `message`, `interrupt=false`, `delivery="queue"` | 以 `[SUPERVISOR MESSAGE]` 来源信封发消息；`delivery`: `queue`（默认，等目标当前工作完成后按序处理）或 `steer`（目标下一次模型调用前插入，即使正在工作）；成功发送的目标自动纳入后台通知追踪；立即返回；不能发给 supervisor 自身 |
 | `supervisor_session_create` | `title?`（≤200 字符）, `prompt?`, `agent?`, `model?`, `directory?`, `subagent_models?` | 新建顶层会话；`agent` 默认配置 `default_agent`（初始 `orchestrator`），禁止 `agent=supervisor`；不传 `model` 时继承/解析默认模型。**传 `title`**（trim 非空）时创建即带标题、回读确认（不符则 `update` 修正并再回读，失败报错且不发初始消息）并注册固定标题，避免宿主自动命名模型调用，标题确认后才发送 prompt；**不传 `title`** 则保持宿主默认自动取名（不改标题/不固定）。`subagent_models` 为 `{ [agent]: "provider/model[#variant]" }`：在发送初始消息前批量写入子代理模型策略（无效或写入失败会报错且不发初始消息/不注册通知追踪）。初始消息用 `queue`；创建成功自动纳入后台通知追踪；返回 id/title/agent/模型 ID（含来源）/子代理模型策略/directory |
 | `supervisor_session_interrupt` | `session_id` | 中断指定会话的当前执行；不能中断 supervisor 自身 |
@@ -143,6 +145,7 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 - `supervisor_session_status`：某个/多个会话的当前状态快照（状态、`settled`、权限等待、子会话、失败/中断原因、最后输出摘要、模型 ID）。
 - `supervisor_session_details`：单个会话的归属与用量元数据（项目/工作区/会话路径/项目目录、父会话、模型 ID 与来源、上下文限制、失败/中断原因、待处理权限、tokens、成本、缓存命中、最近一次调用、上下文占用）。
 - `supervisor_capabilities_get`：环境能力（目录、default_agent、全局默认模型、agents、模型/变体）。
+- `supervisor_session_ask`：对单个托管会话当前上下文的同步只读旁问（不写历史、不创建/通知；不是任务执行/核实替代）。
 
 ### 投递时机（delivery）
 
@@ -201,7 +204,8 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 ```json
 {
   "default_agent": "orchestrator",
-  "debug": false
+  "debug": false,
+  "session_ask_timeout_ms": 180000
 }
 ```
 
@@ -209,8 +213,11 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 |---|---|
 | `default_agent` | `supervisor_session_create` 未传 `agent` 时的默认 agent，兜底 `"orchestrator"` |
 | `debug` | 为 `true` 时输出调试日志；也可设置环境变量 `OPENCODE_SUPERVISOR_DEBUG=1` |
+| `session_ask_timeout_ms` | `supervisor_session_ask` 同步旁问超时（毫秒），默认 `180000`（3 分钟）；仅接受有限正数，无效值忽略并回退上层 |
 
 `default_agent` 优先级（从低到高）：兜底 `"orchestrator"` → 用户配置 → 项目配置 → 环境变量 `OPENCODE_SUPERVISOR_DEFAULT_AGENT` → 插件条目 `ctx.options.default_agent`。
+
+`session_ask_timeout_ms` 优先级（从低到高）：兜底 `180000` → 用户配置 → 项目配置 → 环境变量 `OPENCODE_SUPERVISOR_SESSION_ASK_TIMEOUT_MS` → 插件条目 `ctx.options.session_ask_timeout_ms`（数字字符串也接受并取整）。
 
 配置读取失败只记录日志并继续，不阻塞启动。
 
@@ -279,7 +286,7 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 - 自动置顶（pin）不可用：无服务端 pin API；固定标题为 `<项目目录名> supervisor`（无项目名时 `supervisor`），需要置顶请手动操作。
 - 不做“卡住”自动判定、不自动催办、不自动判定完成、不自动回复权限请求。
 - 定时任务依赖宿主 experimental automation API（`ctx.experimental.automation.create/list/delete`）；旧宿主缺失时工具返回明确错误、不阻塞其他功能。
-- 本轮为 **v2.0.0**：移除旧 `supervisor_watch`/`supervisor_list_watches` 与 `auto_watch` 参数，改为内部自动通知追踪；工具统一采用资源_动作命名（16 个）。
+- 本轮为 **v2.0.0**：移除旧 `supervisor_watch`/`supervisor_list_watches` 与 `auto_watch` 参数，改为内部自动通知追踪；工具统一采用资源_动作命名（当前 17 个，含 `supervisor_session_ask`）。
 - 重命名不能修改 supervisor 自身会话标题（固定为 `<项目目录名> supervisor`）；支持 `ctx.session.update` 的宿主才可用。
 
 ## 开发
@@ -295,14 +302,14 @@ npm run build
 node --check dist/opencode-simple-supervisor.js
 ```
 
-- 单元/集成测试：209 项通过。
-- 构建需要 `bun`（`bun build`）；当前构建产物约 0.30 MB（302252 字节）。
+- 单元/集成测试：217 项通过。
+- 构建需要 `bun`（`bun build`）；当前构建产物约 0.31 MB（312589 字节）。
 - 源码结构：
 
 ```text
 src/index.js    插件入口（id: opencode-simple-supervisor）
 src/agent.js    supervisor agent 注册、提示词模板、append 加载与热更新
-src/tools.js    16 个 supervisor_* 工具（资源_动作命名）与工具可见性 hook（隔离）
+src/tools.js    17 个 supervisor_* 工具（资源_动作命名）与工具可见性 hook（隔离）
 src/state.js    事件订阅、状态缓存、settled、会话详情、权限/表单等待、固定标题
 src/policy.js   子代理模型策略与 execute.before 拦截
 src/watch.js    内部自动通知（settled/failed/interrupted/permission-waiting/form-waiting）去重与延迟确认

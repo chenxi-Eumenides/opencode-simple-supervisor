@@ -6,7 +6,10 @@ import path from "node:path";
 import {
   resolveConfig,
   readJsonFileSafe,
+  loadConfig,
+  normalizePositiveTimeoutMs,
   DEFAULT_AGENT,
+  DEFAULT_SESSION_ASK_TIMEOUT_MS,
 } from "../../src/config.js";
 
 test("resolveConfig 优先级：fallback < user < project < env < ctx.options", () => {
@@ -84,5 +87,100 @@ test("readJsonFileSafe：不存在返回 null；坏 JSON 记录错误返回 null
     assert.equal(readJsonFileSafe(null), null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveConfig session_ask_timeout_ms：默认 180000 与优先级 user < project < env < options", () => {
+  assert.equal(DEFAULT_SESSION_ASK_TIMEOUT_MS, 180000);
+  assert.equal(resolveConfig({}).session_ask_timeout_ms, 180000);
+
+  assert.equal(
+    resolveConfig({ user: { session_ask_timeout_ms: 1000 } }).session_ask_timeout_ms,
+    1000,
+  );
+  assert.equal(
+    resolveConfig({
+      user: { session_ask_timeout_ms: 1000 },
+      project: { session_ask_timeout_ms: 2000 },
+    }).session_ask_timeout_ms,
+    2000,
+  );
+  assert.equal(
+    resolveConfig({
+      user: { session_ask_timeout_ms: 1000 },
+      project: { session_ask_timeout_ms: 2000 },
+      envSessionAskTimeoutMs: "3000",
+    }).session_ask_timeout_ms,
+    3000,
+  );
+  assert.equal(
+    resolveConfig({
+      user: { session_ask_timeout_ms: 1000 },
+      project: { session_ask_timeout_ms: 2000 },
+      envSessionAskTimeoutMs: "3000",
+      options: { session_ask_timeout_ms: 4000 },
+    }).session_ask_timeout_ms,
+    4000,
+  );
+  // 小数取整
+  assert.equal(
+    resolveConfig({ user: { session_ask_timeout_ms: 1234.9 } }).session_ask_timeout_ms,
+    1234,
+  );
+});
+
+test("resolveConfig session_ask_timeout_ms：非法/空/非正忽略并回退上层", () => {
+  for (const bad of ["", "  ", "abc", 0, -1, -100, null, undefined, NaN, Infinity, -Infinity, true, false, {}]) {
+    const cfg = resolveConfig({
+      user: { session_ask_timeout_ms: 500 },
+      project: { session_ask_timeout_ms: bad },
+      envSessionAskTimeoutMs: bad,
+      options: { session_ask_timeout_ms: bad },
+    });
+    assert.equal(cfg.session_ask_timeout_ms, 500, `bad=${String(bad)}`);
+  }
+  assert.equal(resolveConfig({ envSessionAskTimeoutMs: "0" }).session_ask_timeout_ms, 180000);
+  assert.equal(resolveConfig({ envSessionAskTimeoutMs: "180000" }).session_ask_timeout_ms, 180000);
+  assert.equal(resolveConfig({ options: { session_ask_timeout_ms: "2500" } }).session_ask_timeout_ms, 2500);
+  assert.equal(normalizePositiveTimeoutMs(1500), 1500);
+  assert.equal(normalizePositiveTimeoutMs("1500.8"), 1500);
+  assert.equal(normalizePositiveTimeoutMs("0"), null);
+  assert.equal(normalizePositiveTimeoutMs(-5), null);
+});
+
+test("loadConfig 读取 OPENCODE_SUPERVISOR_SESSION_ASK_TIMEOUT_MS 并可从 options 覆盖", () => {
+  const tmpXdg = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-simple-supervisor-cfg-xdg-"));
+  const tmpProject = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-simple-supervisor-cfg-proj-"));
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  const prevEnv = process.env.OPENCODE_SUPERVISOR_SESSION_ASK_TIMEOUT_MS;
+  try {
+    process.env.XDG_CONFIG_HOME = tmpXdg;
+    process.env.OPENCODE_SUPERVISOR_SESSION_ASK_TIMEOUT_MS = "4500";
+    fs.mkdirSync(path.join(tmpProject, ".opencode"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpProject, ".opencode", "opencode-simple-supervisor.json"),
+      JSON.stringify({ session_ask_timeout_ms: 2500 }),
+      "utf8",
+    );
+    const cfg = loadConfig({ location: { directory: tmpProject }, options: {} });
+    assert.equal(cfg.session_ask_timeout_ms, 4500);
+
+    const cfg2 = loadConfig({
+      location: { directory: tmpProject },
+      options: { session_ask_timeout_ms: "5500" },
+    });
+    assert.equal(cfg2.session_ask_timeout_ms, 5500);
+
+    // 非法 env 忽略，回退到项目配置
+    process.env.OPENCODE_SUPERVISOR_SESSION_ASK_TIMEOUT_MS = "bad";
+    const cfg3 = loadConfig({ location: { directory: tmpProject }, options: {} });
+    assert.equal(cfg3.session_ask_timeout_ms, 2500);
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    if (prevEnv === undefined) delete process.env.OPENCODE_SUPERVISOR_SESSION_ASK_TIMEOUT_MS;
+    else process.env.OPENCODE_SUPERVISOR_SESSION_ASK_TIMEOUT_MS = prevEnv;
+    fs.rmSync(tmpXdg, { recursive: true, force: true });
+    fs.rmSync(tmpProject, { recursive: true, force: true });
   }
 });

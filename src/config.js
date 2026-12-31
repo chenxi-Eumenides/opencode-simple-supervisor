@@ -1,5 +1,6 @@
 // 配置读取：default_agent 优先级（从低到高）：
 // 兜底 "orchestrator" < 用户配置 < 项目配置 < 环境变量 < ctx.options.default_agent
+// session_ask_timeout_ms 优先级相同：兜底 180000 < user < project < env < ctx.options
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,13 +8,30 @@ import { setActiveConfig, isNonEmptyString } from "./format.js";
 
 export const DEFAULT_AGENT = "orchestrator";
 export const CONFIG_FILE_NAME = "opencode-simple-supervisor.json";
+export const DEFAULT_SESSION_ASK_TIMEOUT_MS = 180000;
+export const SESSION_ASK_TIMEOUT_ENV = "OPENCODE_SUPERVISOR_SESSION_ASK_TIMEOUT_MS";
+
+// 解析有限正数毫秒（number 或数字字符串），无效/空/非正返回 null（由调用方忽略并回退上层）
+export function normalizePositiveTimeoutMs(value) {
+  if (value === null || value === undefined || typeof value === "boolean") return null;
+  if (typeof value === "string" && value.trim() === "") return null;
+  const n = typeof value === "number" ? value : Number(String(value).trim());
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.floor(n);
+}
 
 /**
  * 纯逻辑：合并各层配置，返回最终配置。
- * 输入：{ user, project, envAgent, options }
- * 返回：{ default_agent, debug, sources }
+ * 输入：{ user, project, envAgent, envSessionAskTimeoutMs, options }
+ * 返回：{ default_agent, debug, session_ask_timeout_ms, sources }
  */
-export function resolveConfig({ user, project, envAgent, options } = {}) {
+export function resolveConfig({
+  user,
+  project,
+  envAgent,
+  envSessionAskTimeoutMs,
+  options,
+} = {}) {
   const sources = [];
 
   let defaultAgent = DEFAULT_AGENT;
@@ -41,7 +59,30 @@ export function resolveConfig({ user, project, envAgent, options } = {}) {
   if (project && typeof project.debug === "boolean") debug = project.debug;
   if (options && typeof options.debug === "boolean") debug = options.debug;
 
-  return { default_agent: defaultAgent, debug, sources };
+  // session_ask_timeout_ms：仅接受有限正数，无效/空/非正忽略并回退上层
+  let sessionAskTimeoutMs = DEFAULT_SESSION_ASK_TIMEOUT_MS;
+  sources.push({
+    field: "session_ask_timeout_ms",
+    source: "fallback",
+    value: sessionAskTimeoutMs,
+  });
+  const applyTimeout = (raw, sourceName) => {
+    const normalized = normalizePositiveTimeoutMs(raw);
+    if (normalized == null) return;
+    sessionAskTimeoutMs = normalized;
+    sources.push({ field: "session_ask_timeout_ms", source: sourceName, value: normalized });
+  };
+  if (user) applyTimeout(user.session_ask_timeout_ms, "user-config");
+  if (project) applyTimeout(project.session_ask_timeout_ms, "project-config");
+  applyTimeout(envSessionAskTimeoutMs, "env");
+  if (options) applyTimeout(options.session_ask_timeout_ms, "ctx.options");
+
+  return {
+    default_agent: defaultAgent,
+    debug,
+    session_ask_timeout_ms: sessionAskTimeoutMs,
+    sources,
+  };
 }
 
 export function getUserConfigPath() {
@@ -94,6 +135,7 @@ export function loadConfig(ctx) {
     user,
     project,
     envAgent: process.env.OPENCODE_SUPERVISOR_DEFAULT_AGENT,
+    envSessionAskTimeoutMs: process.env[SESSION_ASK_TIMEOUT_ENV],
     options: ctx?.options && typeof ctx.options === "object" ? ctx.options : {},
   });
 
@@ -103,6 +145,7 @@ export function loadConfig(ctx) {
     console.error(
       "[opencode-simple-supervisor] 配置已加载：",
       `default_agent=${config.default_agent}`,
+      `session_ask_timeout_ms=${config.session_ask_timeout_ms}`,
       `user=${userPath}${user ? "" : "(无)"}`,
       `project=${projectPath || "(无)"}${project ? "" : "(无)"}`,
     );

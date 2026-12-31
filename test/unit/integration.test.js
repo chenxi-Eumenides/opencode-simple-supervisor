@@ -28,6 +28,7 @@ async function createIntegrationHarness({
     permissionList: [],
     formReply: [],
     formCancel: [],
+    generate: [],
     order: [],
   };
   const storeCalls = { tracked: [], removed: [], policies: [] };
@@ -223,6 +224,10 @@ async function createIntegrationHarness({
         calls.remove.push({ sessionID });
         removeSessionAndChildren(sessionID);
         return undefined;
+      },
+      async generate(input) {
+        calls.generate.push(input);
+        return { text: "同步旁问回答", tokens: { input: 5, output: 2 }, cost: 0.0001 };
       },
     },
     sessionFormPlaceholder: null,
@@ -688,4 +693,24 @@ test("集成：create_session(subagent_models) 写入 store 策略且自动 trac
   assert.ok(sendRes.content.includes("已发送"), sendRes.content);
   assert.ok(!/watch/i.test(sendRes.content), sendRes.content);
   assert.deepEqual(h.storeCalls.tracked.at(-1), { supervisorID: "ses_sup", targets: [id] });
+});
+
+test("集成：supervisor_session_ask 同步返回旁问且不 track、不写历史", async () => {
+  const h = await createIntegrationHarness({
+    sessions: [{ id: "ses_h", agent: "orchestrator", title: "历史会话" }],
+  });
+  const res = await h.tools.supervisor_session_ask.execute(
+    { session_id: "ses_h", question: "现在什么状态？" },
+    SUP_CTX,
+  );
+  assert.ok(res.content.includes("旁问结果（会话 历史会话 (ses_h)）："), res.content);
+  assert.ok(res.content.includes("同步旁问回答"), res.content);
+  assert.ok(res.content.includes("- tokens: input=5 output=2 reasoning=- cache_read=- cache_write=-"), res.content);
+  assert.equal(h.calls.generate.length, 1);
+  assert.equal(h.calls.generate[0].sessionID, "ses_h");
+  assert.ok(h.calls.generate[0].prompt.includes("Do not call any tools and do not take any actions."));
+  assert.ok(h.calls.generate[0].prompt.endsWith("\n\n现在什么状态？"));
+  assert.equal(h.storeCalls.tracked.length, 0);
+  assert.equal(h.calls.prompt.length, 0);
+  assert.equal(h.sessionMap.get("ses_h").title, "历史会话");
 });

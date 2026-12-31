@@ -24,6 +24,7 @@ const TOOL_NAMES = [
   "supervisor_session_status",
   "supervisor_session_details",
   "supervisor_session_messages",
+  "supervisor_session_ask",
   "supervisor_session_send",
   "supervisor_session_rename",
   "supervisor_session_interrupt",
@@ -62,7 +63,7 @@ function writeAppendFile(rootDir, content, kind = "project") {
   return filePath;
 }
 
-test("buildSupervisorPrompt 包含 XML 分段、16 个工具与关键规则", () => {
+test("buildSupervisorPrompt 包含 XML 分段、17 个工具与关键规则", () => {
   const prompt = buildSupervisorPrompt();
   for (const tag of ["Role", "Tools", "Workflow", "StateAndCompletion", "AutoNotifications", "Reporting"]) {
     assert.ok(prompt.includes(`<${tag}>`), `缺少 <${tag}>`);
@@ -102,7 +103,14 @@ test("buildSupervisorPrompt 包含 XML 分段、16 个工具与关键规则", ()
   assert.ok(prompt.includes("supervisor_session_details"), "包含用量详情工具");
   assert.ok(!prompt.includes("supervisor_list_models"), "不应包含已删除的模型列表工具");
   assert.ok(prompt.includes("supervisor_session_delete"), "包含删除会话工具");
-  assert.ok(prompt.includes("16 个 supervisor_* 工具"), "工具数量描述为 16");
+  assert.ok(prompt.includes("17 个 supervisor_* 工具"), "工具数量描述为 17");
+  assert.ok(prompt.includes("supervisor_session_ask"), "包含同步旁问工具");
+  assert.ok(prompt.includes("同步只读旁问"), "包含同步只读旁问说明");
+  assert.ok(prompt.includes("不能替代委派") || prompt.includes("不能替代任务执行"), "旁问不能替代任务执行");
+  assert.ok(prompt.includes("只读澄清"), "旁问仅用于只读澄清");
+  assert.ok(prompt.includes("不写目标历史"), "旁问不写历史");
+  assert.ok(prompt.includes("180000ms") && prompt.includes("session_ask_timeout_ms"), "旁问默认超时与配置项");
+  assert.ok(prompt.includes("不是事实验证替代"), "旁问回答不是事实验证替代");
   assert.ok(prompt.includes("supervisor_capabilities_get"), "包含能力查询工具");
   assert.ok(prompt.includes("supervisor_session_rename"), "包含重命名工具");
   assert.ok(prompt.includes("supervisor_form_reply"), "包含表单回复工具");

@@ -1,4 +1,4 @@
-// 注册 16 个 supervisor_* 工具，并注册按 agent 隔离工具可见性的 context hook
+// 注册 17 个 supervisor_* 工具，并注册按 agent 隔离工具可见性的 context hook
 import path from "node:path";
 import {
   logError,
@@ -16,6 +16,7 @@ import {
   buildSupervisorEnvelope,
   findLastAssistantText,
   findLatestAssistantError,
+  formatErrorReason,
   shorten,
   formatTime,
   formatRecentMessages,
@@ -34,6 +35,7 @@ export const SUPERVISOR_TOOL_NAMES = [
   "supervisor_session_status",
   "supervisor_session_details",
   "supervisor_session_messages",
+  "supervisor_session_ask",
   "supervisor_session_send",
   "supervisor_session_rename",
   "supervisor_session_interrupt",
@@ -48,6 +50,12 @@ export const SUPERVISOR_TOOL_NAMES = [
 ];
 
 export const ALLOWED_DELIVERY = ["queue", "steer"];
+
+// 与宿主 v2.7.0 TUI /btw 一致的旁问固定提示（只读一次性问答）
+export const SESSION_ASK_INSTRUCTION =
+  "The user is asking a quick side question about the conversation so far. Answer directly and concisely in markdown from what you already know. Do not call any tools and do not take any actions.";
+
+export const SESSION_ASK_DEFAULT_TIMEOUT_MS = 180000;
 
 function normalizeInput(input) {
   return input && typeof input === "object" && !Array.isArray(input) ? input : {};
@@ -428,6 +436,105 @@ function makeHandlers(ctx, { config, store, state, watch }) {
       if (limit > 50) limit = 50;
     }
     return formatRecentMessages({ sessionID: id, title, messages, limit });
+  }
+
+  /* supervisor_session_ask：同步只读旁问（宿主 v2.7.0 ctx.session.generate，无后台/pending 状态） */
+  async function sessionAsk(input, context) {
+    const sessionId = requiredString(input.session_id, "session_id");
+    const question = requiredString(input.question, "question");
+    if (sessionId === context.sessionID) {
+      throw new Error("不能对 supervisor 自身会话发起旁问");
+    }
+
+    let targetInfo = null;
+    try {
+      const res = await ctx.session.get({ sessionID: sessionId });
+      targetInfo = res?.data ?? res;
+    } catch (err) {
+      const reason = formatErrorReason(err) || (err instanceof Error ? err.message : "未知错误");
+      throw new Error(`无法读取目标会话 ${sessionId}：${reason}`);
+    }
+    if (
+      !targetInfo ||
+      typeof targetInfo !== "object" ||
+      Object.keys(targetInfo).length === 0 ||
+      ((targetInfo.id || targetInfo.sessionID) && (targetInfo.id || targetInfo.sessionID) !== sessionId)
+    ) {
+      throw new Error(`目标会话不存在：${sessionId}`);
+    }
+    if (
+      targetInfo.agent === "supervisor" ||
+      (typeof state.isSupervisorSession === "function" && state.isSupervisorSession(sessionId))
+    ) {
+      throw new Error(`不能向 supervisor 会话 ${sessionId} 发起旁问（仅支持托管会话）`);
+    }
+    if (!ctx.session || typeof ctx.session.generate !== "function") {
+      throw new Error(
+        "宿主未提供 ctx.session.generate，无法发起旁问（需要支持 v2.7.0 ctx.session.generate 的 OpenCode）",
+      );
+    }
+
+    const configuredTimeout = Number(config?.session_ask_timeout_ms);
+    const timeoutMs =
+      Number.isFinite(configuredTimeout) && configuredTimeout > 0
+        ? Math.floor(configuredTimeout)
+        : SESSION_ASK_DEFAULT_TIMEOUT_MS;
+    const prompt = `${SESSION_ASK_INSTRUCTION}\n\n${question}`;
+
+    // 生成 Promise 先挂 catch，避免超时后底层晚到的 reject 变成 unhandled rejection
+    const generatePromise = Promise.resolve().then(() =>
+      ctx.session.generate({ sessionID: sessionId, prompt }),
+    );
+    generatePromise.catch(() => {});
+
+    let timer = null;
+    let rawResult;
+    try {
+      rawResult = await Promise.race([
+        generatePromise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(
+              new Error(
+                `旁问超时（${timeoutMs}ms）：目标会话 ${sessionId} 的生成请求未在时限内完成；宿主请求可能仍在执行并计入目标会话用量；可通过配置 session_ask_timeout_ms 调整超时`,
+              ),
+            );
+          }, timeoutMs);
+        }),
+      ]);
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("旁问超时")) throw err;
+      const reason = formatErrorReason(err) || (err instanceof Error ? err.message : "未知错误");
+      throw new Error(`旁问失败（会话 ${sessionId}）：${reason}`);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    const data =
+      rawResult && typeof rawResult === "object" && rawResult.data && typeof rawResult.data === "object"
+        ? rawResult.data
+        : rawResult;
+    const text = typeof data?.text === "string" ? data.text.trim() : "";
+    const title = targetInfo.title || "(无标题)";
+    const rawTokens = data?.tokens && typeof data.tokens === "object" ? data.tokens : null;
+    const rawCache = rawTokens?.cache && typeof rawTokens.cache === "object" ? rawTokens.cache : {};
+    const fmtToken = (...values) => {
+      for (const value of values) {
+        if (typeof value === "number" && Number.isFinite(value)) return String(value);
+      }
+      return "-";
+    };
+    const tokensLine = rawTokens
+      ? `- tokens: input=${fmtToken(rawTokens.input)} output=${fmtToken(rawTokens.output)} reasoning=${fmtToken(rawTokens.reasoning)} cache_read=${fmtToken(rawCache.read, rawTokens.cacheRead)} cache_write=${fmtToken(rawCache.write, rawTokens.cacheWrite)}`
+      : "- tokens: -";
+    const costLine =
+      typeof data?.cost === "number" && Number.isFinite(data.cost) ? `- cost: $${data.cost}` : "- cost: -";
+    return [
+      `旁问结果（会话 ${title} (${sessionId})）：`,
+      text || "（无文本输出）",
+      tokensLine,
+      costLine,
+    ].join("\n");
   }
 
   /* 4. supervisor_session_send */
@@ -1808,6 +1915,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     supervisor_session_status: getSessionStatus,
     supervisor_session_details: getSessionDetails,
     supervisor_session_messages: readMessages,
+    supervisor_session_ask: sessionAsk,
     supervisor_session_send: sendMessage,
     supervisor_session_create: createSession,
     supervisor_session_interrupt: interruptSession,
@@ -1883,6 +1991,18 @@ function buildToolDefinitions() {
           session_id: { type: "string", description: "目标会话 ID（必填）" },
           limit: { type: "number", description: "读取最近消息条数，默认 10，最大 50" },
           last_assistant_only: { type: "boolean", description: "只返回最后一条 assistant 文本输出全文" },
+        },
+      },
+    },
+    {
+      name: "supervisor_session_ask",
+      description:
+        "对指定托管会话发起一次同步只读旁问（宿主 v2.7.0 ctx.session.generate，语义类似 TUI /btw）：使用目标会话当前上下文与当前模型直接回答一个问题；不调用工具、不采取行动、不修改目标会话历史、不创建会话、不发送消息、不注册自动通知，结果同步返回给 supervisor（含回答、tokens、cost；tokens/cost 计入目标会话）。目标必须存在且不是 supervisor 会话；不要求已自动追踪，目标运行中也允许（基于当前上下文快照）。仅用于只读澄清，不能替代 supervisor_session_send 的任务执行，也不替代 status/messages 的状态与完成核实；回答基于目标当前上下文，不是事实验证替代，不要用于修改文件或执行动作。默认超时 180000ms（3 分钟，可配置 session_ask_timeout_ms）；超时不取消宿主请求（宿主无取消 API），请求可能仍在执行并计入目标用量。",
+      input: {
+        type: "object",
+        properties: {
+          session_id: { type: "string", description: "目标托管会话 ID（必填，不能是 supervisor 会话）" },
+          question: { type: "string", description: "要快速澄清的只读问题（必填，非空）" },
         },
       },
     },

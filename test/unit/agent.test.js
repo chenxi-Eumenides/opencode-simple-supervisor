@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   buildSupervisorPrompt,
+  buildSupervisorAgentDescription,
   loadSupervisorAppendPrompt,
   registerSupervisorAgent,
   registerSupervisorPromptRefreshHook,
@@ -638,3 +639,215 @@ test("registerSupervisorAgent 将 append 提示词拼入 agent.system 且保持�
     fs.rmSync(tmpProject, { recursive: true, force: true });
   }
 });
+
+const DISABLED_FOR_SUBSET = [
+  "supervisor_session_rename",
+  "supervisor_session_interrupt",
+  "supervisor_session_delete",
+  "supervisor_subagent_set_model",
+  "supervisor_automation_create",
+  "supervisor_automation_list",
+  "supervisor_automation_delete",
+];
+
+const SUBSET_ENABLED = TOOL_NAMES.filter((n) => !DISABLED_FOR_SUBSET.includes(n));
+const MINIMAL_ENABLED = [
+  "supervisor_session_list",
+  "supervisor_session_status",
+  "supervisor_session_details",
+  "supervisor_session_messages",
+  "supervisor_session_send",
+  "supervisor_capabilities_get",
+];
+const MINIMAL_DISABLED = TOOL_NAMES.filter((n) => !MINIMAL_ENABLED.includes(n));
+
+test("buildSupervisorPrompt：默认全量与原常量一致，显式全量列表也一致", () => {
+  assert.equal(buildSupervisorPrompt(), SUPERVISOR_SYSTEM_PROMPT);
+  assert.equal(
+    buildSupervisorPrompt({ enabledToolNames: [...TOOL_NAMES] }),
+    SUPERVISOR_SYSTEM_PROMPT,
+  );
+  assert.ok(SUPERVISOR_SYSTEM_PROMPT.includes("以下是 17 个 supervisor_* 工具"));
+  assert.ok(SUPERVISOR_SYSTEM_PROMPT.includes("除这 17 个工具外仅可使用"));
+});
+
+test("buildSupervisorPrompt：enabled 子集动态数量/指南且整段不出现 disabled 工具名", () => {
+  const prompt = buildSupervisorPrompt({ enabledToolNames: SUBSET_ENABLED });
+  assert.ok(prompt.includes(`以下是 ${SUBSET_ENABLED.length} 个 supervisor_* 工具`), prompt);
+  assert.ok(prompt.includes(`除这 ${SUBSET_ENABLED.length} 个工具外仅可使用`), prompt);
+  for (const name of SUBSET_ENABLED) {
+    assert.ok(prompt.includes(name), `enabled 工具应出现：${name}`);
+  }
+  for (const name of DISABLED_FOR_SUBSET) {
+    assert.ok(!prompt.includes(name), `disabled 工具名不应出现：${name}`);
+  }
+  // 保留 ask / permission / form 时相关规则仍在
+  assert.ok(prompt.includes("旁问边界（supervisor_session_ask）"));
+  assert.ok(prompt.includes("supervisor_permission_reply(decision=once)"));
+  assert.ok(prompt.includes("默认把表单字段与选项转述给用户等待决定"));
+  // 无 automation：定时任务硬规则/期限清理/汇报专项说明均不出现
+  assert.ok(!prompt.includes("定时任务是硬规则"));
+  assert.ok(!prompt.includes("即使任务已过期"));
+  assert.ok(!prompt.includes("创建/删除/查看定时任务时说明"));
+  // 无 subagent/rename/delete 的边界切换
+  assert.ok(prompt.includes("已有会话不能调整主模型/子代理策略"));
+  assert.ok(!prompt.includes("重命名只作用于非 supervisor"));
+  assert.ok(!prompt.includes("删除会话是硬规则"));
+});
+
+test("buildSupervisorPrompt：最小工具集下权限/表单/旁问/自动化/新建等条件文案正确且无 disabled 名", () => {
+  const prompt = buildSupervisorPrompt({ enabledToolNames: MINIMAL_ENABLED });
+  assert.ok(prompt.includes(`以下是 ${MINIMAL_ENABLED.length} 个 supervisor_* 工具`), prompt);
+  for (const name of MINIMAL_DISABLED) {
+    assert.ok(!prompt.includes(name), `disabled 工具名不应出现：${name}`);
+  }
+  assert.ok(prompt.includes("当前环境未启用权限回复能力"), prompt);
+  assert.ok(prompt.includes("当前环境未启用表单回复能力"), prompt);
+  assert.ok(!prompt.includes("supervisor_permission_reply"));
+  assert.ok(!prompt.includes("supervisor_form_reply"));
+  assert.ok(!prompt.includes("旁问边界"));
+  assert.ok(!prompt.includes("定时任务是硬规则"));
+  assert.ok(!prompt.includes("删除会话是硬规则"));
+  assert.ok(!prompt.includes("重命名只作用于"));
+  assert.ok(prompt.includes("当前未启用会话创建工具"));
+  assert.ok(prompt.includes("主模型只能在创建会话时指定（当前未启用会话创建工具）"));
+  assert.ok(prompt.includes("已有会话不能调整主模型/子代理策略（没有修改主模型的工具）"));
+  assert.ok(prompt.includes("当前未启用额外干预/回复工具"));
+  // send/caps 仍启用
+  assert.ok(prompt.includes("supervisor_session_send"));
+  assert.ok(prompt.includes("supervisor_capabilities_get"));
+  // Workflow 不含被禁用的步骤工具名
+  for (const name of MINIMAL_DISABLED) {
+    assert.ok(!prompt.includes(name), `Workflow/State 不应出现 ${name}`);
+  }
+});
+
+test("buildSupervisorAgentDescription：默认全量一致；禁用能力不宣传", () => {
+  assert.equal(buildSupervisorAgentDescription(), SUPERVISOR_AGENT_DESCRIPTION);
+  assert.equal(
+    buildSupervisorAgentDescription([...TOOL_NAMES]),
+    SUPERVISOR_AGENT_DESCRIPTION,
+  );
+
+  const subsetDesc = buildSupervisorAgentDescription(SUBSET_ENABLED);
+  assert.ok(subsetDesc.includes("同步只读旁问"));
+  assert.ok(subsetDesc.includes("新建会话"));
+  assert.ok(subsetDesc.includes("权限与表单回复"));
+  for (const word of ["重命名", "删除", "子代理模型策略", "定时任务", "仅按用户明确要求"]) {
+    assert.ok(!subsetDesc.includes(word), `subset 描述不应包含 ${word}: ${subsetDesc}`);
+  }
+  assert.ok(!subsetDesc.includes("supervisor_"));
+
+  const minimalDesc = buildSupervisorAgentDescription(MINIMAL_ENABLED);
+  assert.ok(minimalDesc.includes("分派消息与 delivery 控制"));
+  assert.ok(minimalDesc.includes("能力与模型查询"));
+  for (const word of [
+    "同步只读旁问",
+    "新建",
+    "重命名",
+    "删除",
+    "子代理模型策略",
+    "权限",
+    "表单",
+    "定时任务",
+    "仅按用户明确要求",
+  ]) {
+    assert.ok(!minimalDesc.includes(word), `minimal 描述不应包含 ${word}: ${minimalDesc}`);
+  }
+});
+
+
+test("registerSupervisorAgent / refresh hook 传 enabledToolNames：动态 system/description 且刷新不出现 disabled 名", async () => {
+  const tmpXdg = makeTempDir();
+  const tmpProject = makeTempDir();
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  try {
+    process.env.XDG_CONFIG_HOME = tmpXdg;
+    writeAppendFile(tmpProject, "MIN_APPEND_V1", "project");
+    let registered = null;
+    let contextHook = null;
+    const ctx = {
+      location: { directory: tmpProject },
+      agent: {
+        async transform(cb) {
+          cb({
+            update(id, fn) {
+              const agent = {};
+              fn(agent);
+              registered = { id, agent };
+            },
+          });
+          return { async dispose() {} };
+        },
+      },
+      session: {
+        async hook(name, cb) {
+          assert.equal(name, "context");
+          contextHook = cb;
+          return { async dispose() {} };
+        },
+      },
+    };
+    await registerSupervisorAgent(ctx, { enabledToolNames: MINIMAL_ENABLED });
+    assert.equal(registered.id, SUPERVISOR_AGENT_ID);
+    assert.equal(
+      registered.agent.description,
+      buildSupervisorAgentDescription(MINIMAL_ENABLED),
+    );
+    assert.notEqual(registered.agent.description, SUPERVISOR_AGENT_DESCRIPTION);
+    assert.ok(registered.agent.system.includes(`以下是 ${MINIMAL_ENABLED.length} 个 supervisor_* 工具`));
+    assert.ok(registered.agent.system.endsWith("MIN_APPEND_V1"));
+    for (const name of MINIMAL_DISABLED) {
+      assert.ok(!registered.agent.system.includes(name), `agent.system 不应含 ${name}`);
+    }
+    assert.equal(
+      getSupervisorPromptState(ctx).prompt,
+      buildSupervisorPrompt({
+        appendPrompt: "MIN_APPEND_V1",
+        enabledToolNames: MINIMAL_ENABLED,
+      }),
+    );
+
+    await registerSupervisorPromptRefreshHook(ctx, { enabledToolNames: MINIMAL_ENABLED });
+    writeAppendFile(tmpProject, "MIN_APPEND_V2", "project");
+    const part = { type: "text", text: registered.agent.system };
+    const event = { agent: "supervisor", system: [part] };
+    await contextHook(event);
+    assert.ok(part.text.endsWith("MIN_APPEND_V2"));
+    assert.ok(part.text.includes(`以下是 ${MINIMAL_ENABLED.length} 个 supervisor_* 工具`));
+    for (const name of MINIMAL_DISABLED) {
+      assert.ok(!part.text.includes(name), `刷新后不应含 ${name}`);
+    }
+    assert.ok(part.text.includes("当前环境未启用权限回复能力"));
+    assert.ok(part.text.includes("当前环境未启用表单回复能力"));
+  } finally {
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    fs.rmSync(tmpXdg, { recursive: true, force: true });
+    fs.rmSync(tmpProject, { recursive: true, force: true });
+  }
+});
+
+test("refreshSupervisorPromptForContext 直接传 options.enabledToolNames 生效", () => {
+  const tmpXdg = makeTempDir();
+  const tmpProject = makeTempDir();
+  try {
+    withEnv("XDG_CONFIG_HOME", tmpXdg, () => {
+      const ctx = { location: { directory: tmpProject } };
+      const base = buildSupervisorPrompt({ enabledToolNames: MINIMAL_ENABLED });
+      const state = resetSupervisorPromptState(ctx, base);
+      const part = { type: "text", text: base };
+      const event = { agent: "supervisor", system: [part] };
+      assert.equal(
+        refreshSupervisorPromptForContext(ctx, event, state, { enabledToolNames: MINIMAL_ENABLED }),
+        false,
+      );
+      assert.equal(part.text, base);
+      for (const name of MINIMAL_DISABLED) assert.ok(!part.text.includes(name));
+    });
+  } finally {
+    fs.rmSync(tmpXdg, { recursive: true, force: true });
+    fs.rmSync(tmpProject, { recursive: true, force: true });
+  }
+});
+

@@ -184,3 +184,73 @@ test("loadConfig 读取 OPENCODE_SUPERVISOR_SESSION_ASK_TIMEOUT_MS 并可从 opt
     fs.rmSync(tmpProject, { recursive: true, force: true });
   }
 });
+
+test("resolveConfig 布尔开关：session_ask_enabled / automation_enabled 默认 true 且优先级 user<project<options", () => {
+  const base = resolveConfig({});
+  assert.equal(base.session_ask_enabled, true);
+  assert.equal(base.automation_enabled, true);
+
+  // user 覆盖
+  assert.equal(
+    resolveConfig({ user: { session_ask_enabled: false, automation_enabled: false } })
+      .session_ask_enabled,
+    false,
+  );
+  assert.equal(
+    resolveConfig({ user: { automation_enabled: false } }).automation_enabled,
+    false,
+  );
+  // project 覆盖 user
+  assert.equal(
+    resolveConfig({
+      user: { session_ask_enabled: false, automation_enabled: false },
+      project: { session_ask_enabled: true, automation_enabled: true },
+    }).session_ask_enabled,
+    true,
+  );
+  assert.equal(
+    resolveConfig({
+      user: { automation_enabled: false },
+      project: { automation_enabled: true },
+    }).automation_enabled,
+    true,
+  );
+  // options 覆盖 project
+  assert.equal(
+    resolveConfig({
+      user: { session_ask_enabled: false },
+      project: { session_ask_enabled: true },
+      options: { session_ask_enabled: false, automation_enabled: true },
+    }).session_ask_enabled,
+    false,
+  );
+  assert.equal(
+    resolveConfig({
+      user: { automation_enabled: true },
+      project: { automation_enabled: false },
+      options: { automation_enabled: true },
+    }).automation_enabled,
+    true,
+  );
+});
+
+test("resolveConfig 布尔开关：非法类型忽略并回退上层", () => {
+  const badValues = ["false", "true", 0, 1, null, undefined, {}, [], () => false];
+  for (const bad of badValues) {
+    const cfg = resolveConfig({
+      user: { session_ask_enabled: false, automation_enabled: false },
+      project: { session_ask_enabled: bad, automation_enabled: bad },
+      options: { session_ask_enabled: bad, automation_enabled: bad },
+    });
+    assert.equal(cfg.session_ask_enabled, false, `bad=${String(bad)}`);
+    assert.equal(cfg.automation_enabled, false, `bad=${String(bad)}`);
+  }
+  // 上层缺失/非法时保持默认 true
+  const cfg = resolveConfig({
+    user: { session_ask_enabled: "no", automation_enabled: 0 },
+    project: {},
+    options: { session_ask_enabled: null },
+  });
+  assert.equal(cfg.session_ask_enabled, true);
+  assert.equal(cfg.automation_enabled, true);
+});

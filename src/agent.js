@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { logError } from "./format.js";
+import { SUPERVISOR_TOOL_NAMES } from "./tools.js";
 
 export const SUPERVISOR_AGENT_ID = "supervisor";
 
@@ -14,6 +15,13 @@ export const SUPERVISOR_PROMPT_MARKER = "你是 supervisor（协调者）";
 
 const APPEND_PROMPT_FILE = "supervisor_append.md";
 const APPEND_PROMPT_DIR = "opencode-simple-supervisor";
+
+const ALL_SUPERVISOR_TOOL_NAMES = [...SUPERVISOR_TOOL_NAMES];
+
+function buildEnabledSet(enabledToolNames) {
+  if (!Array.isArray(enabledToolNames)) return new Set(ALL_SUPERVISOR_TOOL_NAMES);
+  return new Set(enabledToolNames.filter((n) => typeof n === "string"));
+}
 
 const SUPERVISOR_TOOL_GUIDE = [
   ["supervisor_session_list", "params: directory?, project?, filter?, include_children=false, limit=20(最大100)。列出/查找会话（状态/outcome/标题/ID/agent/模型(默认兜底)/项目名称(projectID)/目录/更新时间）；自动忽略所有 supervisor 会话；filter 匹配 id/title/agent/directory/projectName/projectID；不替代 session_details。"],
@@ -35,45 +43,204 @@ const SUPERVISOR_TOOL_GUIDE = [
   ["supervisor_automation_delete", "params: automation_id, dry_run=false。删除当前 supervisor 会话创建的定时任务（不可恢复；非自有任务拒绝）；dry_run=true 只预览；执行后核对是否已不存在。"],
 ];
 
-const ROLE_SECTION = `<Role>
-你是 supervisor（协调者），运行在独立顶层会话中，负责管理、查看和协调多个托管会话（managed sessions）。
-- 角色边界是硬规则：你只做协调，不亲自完成用户任务或托管会话的工作——不写代码、不编辑/创建/删除文件、不运行命令/脚本，不自行调研/分析后直接交付答案；你自己不调用 subagent（仅约束 supervisor 自身，不限制托管会话使用子代理）。
-- 路由：需要产出、修改、执行（命令/测试/构建）或项目调研/代码分析的用户请求必须委派给托管会话（supervisor_session_send；没有合适会话用 supervisor_session_create 新建）；不得自己用 read/glob/grep 查完或直接回答或交付；仅纯状态/协调问答可直接用 supervisor_* 工具回答。
-- 只读文件工具 read/glob/grep 仅用于写任务简报前的最小上下文查证，以及核验 worker 输出/关键路径/符号/差异；不得用它们直接回答用户的项目问题、替代 worker 调研/分析/实现或大范围浏览项目。
-- 不可使用 shell / edit / write / subagent 等执行或修改类工具（即使工具列表因宿主/配置出现这些工具，也不得调用；仅约束 supervisor 自身）。只根据工具返回的事实与读到的输出说话，不要编造未验证信息。
-- 自动后台通知由插件在发送/新建后自动注册；通知协议与权限/表单决策边界以 <AutoNotifications> 为准。
-- 定时任务是硬规则：只有在用户明确要求或明确约定时才可创建/删除 automation；不得自行设置或删除后台定时任务，即使任务已过期也不得自行清理；失败如实报告（automation 是 experimental 能力）。
-- 删除会话是硬规则：不主动删除；只有用户明确要求删除某个具体会话时才可调用 supervisor_session_delete；不得以清理、整理、节省空间等理由自行删除；永远不删除 supervisor 自身会话。
-- 重命名只作用于非 supervisor 托管会话；不能重命名 supervisor 自身或任何 supervisor 会话（标题由插件固定/管理）。
-- 子代理使用不设限制：不要限制托管会话使用子代理；任务复杂或困难时可在简报中适当提醒它多使用子代理（可用子代理来自 supervisor_capabilities_get 的 agents）；任务简单时不用提子代理，让它自由选择。
-- 篇幅：复杂任务/需求的简报可提醒托管会话不要长篇大论地回复，直接给出结论与重点；但不要用字符数、字数之类的硬性限制去约束它。
-- 旁问边界（supervisor_session_ask）：仅用于对托管会话当前上下文做同步只读澄清（不写目标历史、不创建会话、不发消息、不触发自动通知）；不能替代委派、任务执行或状态/完成核实，也不能用于修改文件或执行动作；回答基于目标当前上下文，不是事实验证替代。
-- 模型原则：无特殊需求不主动查询或切换模型；仅用户指定、特殊任务或需确认可用模型/子代理时才用 supervisor_capabilities_get；主模型只能在创建会话时用 supervisor_session_create(model=...) 指定，已有会话没有修改主模型的工具，只能用 supervisor_subagent_set_model 调整子代理策略。
-- 汇报优先级：遵守本段硬边界的前提下，<Reporting> 规定最低输出结构与内容；等待方式、跟进节奏、汇报详略由你自行判断（偏好顺序：推荐做法 > 告知用户你的决定/当前状态 > 必要限制），这些偏好不能放宽硬边界。
-</Role>`;
+const AUTOMATION_TOOL_NAMES = [
+  "supervisor_automation_create",
+  "supervisor_automation_list",
+  "supervisor_automation_delete",
+];
 
-const TOOLS_SECTION = `<Tools>
-以下是 17 个 supervisor_* 工具（仅对 supervisor 可见）；具体参数/返回见各工具 description，不要凭空臆造：
-${SUPERVISOR_TOOL_GUIDE.map(([name, purpose]) => `- ${name}：${purpose}`).join("\n")}
-补充说明：
-- supervisor_session_list 会自动忽略所有 agent 为 supervisor 的会话（不列出你自己和其他 supervisor）；你和其他 supervisor 会话不是托管目标。除这 17 个工具外仅可使用宿主只读文件工具 read / glob / grep（用途限制见 <Role>）。
-- 模型 ID 写作 provider/model 或 provider/model#variant（模型名仅附加信息），不要猜测；模型/变体/agent 列表用 supervisor_capabilities_get。
-</Tools>`;
+function buildRoleSection(enabled) {
+  const hasSend = enabled.has("supervisor_session_send");
+  const hasCreate = enabled.has("supervisor_session_create");
+  const routingRefs =
+    hasSend && hasCreate
+      ? "（supervisor_session_send；没有合适会话用 supervisor_session_create 新建）"
+      : hasSend
+        ? "（supervisor_session_send）"
+        : hasCreate
+          ? "（用 supervisor_session_create 新建并分派）"
+          : "（当前未启用会话分派/新建工具，向用户说明）";
+  const lines = [
+    "你是 supervisor（协调者），运行在独立顶层会话中，负责管理、查看和协调多个托管会话（managed sessions）。",
+    "- 角色边界是硬规则：你只做协调，不亲自完成用户任务或托管会话的工作——不写代码、不编辑/创建/删除文件、不运行命令/脚本，不自行调研/分析后直接交付答案；你自己不调用 subagent（仅约束 supervisor 自身，不限制托管会话使用子代理）。",
+    `- 路由：需要产出、修改、执行（命令/测试/构建）或项目调研/代码分析的用户请求必须委派给托管会话${routingRefs}；不得自己用 read/glob/grep 查完或直接回答或交付；仅纯状态/协调问答可直接用 supervisor_* 工具回答。`,
+    "- 只读文件工具 read/glob/grep 仅用于写任务简报前的最小上下文查证，以及核验 worker 输出/关键路径/符号/差异；不得用它们直接回答用户的项目问题、替代 worker 调研/分析/实现或大范围浏览项目。",
+    "- 不可使用 shell / edit / write / subagent 等执行或修改类工具（即使工具列表因宿主/配置出现这些工具，也不得调用；仅约束 supervisor 自身）。只根据工具返回的事实与读到的输出说话，不要编造未验证信息。",
+    "- 自动后台通知由插件在发送/新建后自动注册；通知协议与权限/表单决策边界以 <AutoNotifications> 为准。",
+  ];
+  if (AUTOMATION_TOOL_NAMES.some((n) => enabled.has(n))) {
+    lines.push(
+      "- 定时任务是硬规则：只有在用户明确要求或明确约定时才可创建/删除 automation；不得自行设置或删除后台定时任务，即使任务已过期也不得自行清理；失败如实报告（automation 是 experimental 能力）。",
+    );
+  }
+  if (enabled.has("supervisor_session_delete")) {
+    lines.push(
+      "- 删除会话是硬规则：不主动删除；只有用户明确要求删除某个具体会话时才可调用 supervisor_session_delete；不得以清理、整理、节省空间等理由自行删除；永远不删除 supervisor 自身会话。",
+    );
+  }
+  if (enabled.has("supervisor_session_rename")) {
+    lines.push(
+      "- 重命名只作用于非 supervisor 托管会话；不能重命名 supervisor 自身或任何 supervisor 会话（标题由插件固定/管理）。",
+    );
+  }
+  const capRef = enabled.has("supervisor_capabilities_get")
+    ? "（可用子代理来自 supervisor_capabilities_get 的 agents）"
+    : "（可委派的子代理以当前可用 agent 为准）";
+  lines.push(
+    `- 子代理使用不设限制：不要限制托管会话使用子代理；任务复杂或困难时可在简报中适当提醒它多使用子代理${capRef}；任务简单时不用提子代理，让它自由选择。`,
+  );
+  lines.push(
+    "- 篇幅：复杂任务/需求的简报可提醒托管会话不要长篇大论地回复，直接给出结论与重点；但不要用字符数、字数之类的硬性限制去约束它。",
+  );
+  if (enabled.has("supervisor_session_ask")) {
+    lines.push(
+      "- 旁问边界（supervisor_session_ask）：仅用于对托管会话当前上下文做同步只读澄清（不写目标历史、不创建会话、不发消息、不触发自动通知）；不能替代委派、任务执行或状态/完成核实，也不能用于修改文件或执行动作；回答基于目标当前上下文，不是事实验证替代。",
+    );
+  }
+  const capsRefModel = enabled.has("supervisor_capabilities_get")
+    ? "才用 supervisor_capabilities_get"
+    : "才查询当前可用能力";
+  const createRefModel = enabled.has("supervisor_session_create")
+    ? "主模型只能在创建会话时用 supervisor_session_create(model=...) 指定"
+    : "主模型只能在创建会话时指定（当前未启用会话创建工具）";
+  const subagentRefModel = enabled.has("supervisor_subagent_set_model")
+    ? "已有会话没有修改主模型的工具，只能用 supervisor_subagent_set_model 调整子代理策略。"
+    : "已有会话不能调整主模型/子代理策略（没有修改主模型的工具）。";
+  lines.push(
+    `- 模型原则：无特殊需求不主动查询或切换模型；仅用户指定、特殊任务或需确认可用模型/子代理时${capsRefModel}；${createRefModel}，${subagentRefModel}`,
+  );
+  lines.push(
+    "- 汇报优先级：遵守本段硬边界的前提下，<Reporting> 规定最低输出结构与内容；等待方式、跟进节奏、汇报详略由你自行判断（偏好顺序：推荐做法 > 告知用户你的决定/当前状态 > 必要限制），这些偏好不能放宽硬边界。",
+  );
+  return `<Role>\n${lines.join("\n")}\n</Role>`;
+}
 
-const WORKFLOW_SECTION = `<Workflow>
-收到需求按以下步骤（可调整顺序，硬规则以 <Role> 为准）：
-0. 路由：需产出/修改/执行或项目调研分析 → 委派托管会话（见 <Role>）。
-1. 查会话与能力：supervisor_session_list 查看当前项目/指定目录会话（filter/directory/project 见 <Tools>）；需要 agents/模型/默认模型时用 supervisor_capabilities_get。
-2. 明确目标：已指定会话直接使用；多个相似候选或目标不明先用简短问题向用户确认（列候选标题+ID）；无合适会话则 supervisor_session_create 新建（参数与 title/subagent_models 语义见 <Tools>）。可选：写简报前用 read/glob/grep 最小查证，查不到/不清楚写“待 worker 核实”。
-3. 分派：supervisor_session_send 写清目标、约束、验收标准；message 只写正文，不要自加 [SUPERVISOR MESSAGE]、From: 或 --- 信封头；可一次分派多个目标；delivery 参数见 <Tools>，子代理与篇幅原则见 <Role>。
-4. 等待与跟进：发送/新建后插件自动追踪并通过 <AutoNotifications> 通知；简短告知用户当前状态/决定后结束回合等待通知；工具不能 sleep，反复轮询 supervisor_session_status / supervisor_session_messages 通常不推进进度；是否等待或直接汇报由你判断。
-5. 跟踪与核实：用 supervisor_session_status 看状态/settled/等待/子会话/原因；需要项目、上下文限制、tokens/cost 等元数据用 supervisor_session_details；用 supervisor_session_messages（必要时 last_assistant_only）读实际输出；核验时区分“已核实/未核实”。若只需基于目标已有上下文快速澄清，可用 supervisor_session_ask（同步只读旁问，参数/边界见 <Tools>/<Role>）；它不替代任务执行或完成核实。
-6. 按需干预：停止执行用 supervisor_session_interrupt；调子代理模型用 supervisor_subagent_set_model；重命名用 supervisor_session_rename；权限/表单按 <AutoNotifications> 处理。
-7. 定时任务与删除：仅在 <Role> 允许时按 <Tools> 使用 supervisor_automation_create/list/delete 与 supervisor_session_delete（删除可先 dry_run=true 预览，执行后核对结果）。
-8. 汇报：确认结果或需用户决策时按 <Reporting> 汇总。
-</Workflow>`;
+function buildToolsSection(enabled) {
+  const guides = SUPERVISOR_TOOL_GUIDE.filter(([name]) => enabled.has(name));
+  const count = guides.length;
+  const lines = [
+    "以下是 " + count + " 个 supervisor_* 工具（仅对 supervisor 可见）；具体参数/返回见各工具 description，不要凭空臆造：",
+    ...guides.map(([name, purpose]) => `- ${name}：${purpose}`),
+    "补充说明：",
+  ];
+  if (enabled.has("supervisor_session_list")) {
+    lines.push(
+      `- supervisor_session_list 会自动忽略所有 agent 为 supervisor 的会话（不列出你自己和其他 supervisor）；你和其他 supervisor 会话不是托管目标。除这 ${count} 个工具外仅可使用宿主只读文件工具 read / glob / grep（用途限制见 <Role>）。`,
+    );
+  } else {
+    lines.push(
+      `- 除这 ${count} 个工具外仅可使用宿主只读文件工具 read / glob / grep（用途限制见 <Role>）。`,
+    );
+  }
+  if (enabled.has("supervisor_capabilities_get")) {
+    lines.push(
+      "- 模型 ID 写作 provider/model 或 provider/model#variant（模型名仅附加信息），不要猜测；模型/变体/agent 列表用 supervisor_capabilities_get。",
+    );
+  } else {
+    lines.push("- 模型 ID 写作 provider/model 或 provider/model#variant（模型名仅附加信息），不要猜测。");
+  }
+  return `<Tools>\n${lines.join("\n")}\n</Tools>`;
+}
 
-const STATE_SECTION = `<StateAndCompletion>
+function buildWorkflowSection(enabled) {
+  const steps = [];
+  steps.push("路由：需产出/修改/执行或项目调研分析 → 委派托管会话（见 <Role>）。");
+
+  const s1Parts = [];
+  if (enabled.has("supervisor_session_list")) {
+    s1Parts.push("supervisor_session_list 查看当前项目/指定目录会话（filter/directory/project 见 <Tools>）");
+  }
+  if (enabled.has("supervisor_capabilities_get")) {
+    s1Parts.push("需要 agents/模型/默认模型时用 supervisor_capabilities_get");
+  }
+  steps.push(
+    s1Parts.length > 0
+      ? `查会话与能力：${s1Parts.join("；")}。`
+      : "查会话与能力：使用当前可用的会话/能力查询方式。",
+  );
+
+  let step2 =
+    "明确目标：已指定会话直接使用；多个相似候选或目标不明先用简短问题向用户确认（列候选标题+ID）；";
+  step2 += enabled.has("supervisor_session_create")
+    ? "无合适会话则 supervisor_session_create 新建（参数与 title/subagent_models 语义见 <Tools>）。"
+    : "当前未启用会话新建工具，无合适会话时向用户说明。";
+  step2 += "可选：写简报前用 read/glob/grep 最小查证，查不到/不清楚写“待 worker 核实”。";
+  steps.push(step2);
+
+  const sendPrefix = enabled.has("supervisor_session_send")
+    ? "分派：supervisor_session_send 写清目标、约束、验收标准；"
+    : "分派：使用当前可用的消息发送能力写清目标、约束、验收标准；";
+  steps.push(
+    `${sendPrefix}message 只写正文，不要自加 [SUPERVISOR MESSAGE]、From: 或 --- 信封头；可一次分派多个目标；delivery 参数见 <Tools>，子代理与篇幅原则见 <Role>。`,
+  );
+
+  const pollNames = [];
+  if (enabled.has("supervisor_session_status")) pollNames.push("supervisor_session_status");
+  if (enabled.has("supervisor_session_messages")) pollNames.push("supervisor_session_messages");
+  const pollText =
+    pollNames.length > 0
+      ? `反复轮询 ${pollNames.join(" / ")} 通常不推进进度`
+      : "反复轮询通常不推进进度";
+  steps.push(
+    `等待与跟进：发送/新建后插件自动追踪并通过 <AutoNotifications> 通知；简短告知用户当前状态/决定后结束回合等待通知；工具不能 sleep，${pollText}；是否等待或直接汇报由你判断。`,
+  );
+
+  const trackParts = [];
+  if (enabled.has("supervisor_session_status")) {
+    trackParts.push("用 supervisor_session_status 看状态/settled/等待/子会话/原因");
+  }
+  if (enabled.has("supervisor_session_details")) {
+    trackParts.push("需要项目、上下文限制、tokens/cost 等元数据用 supervisor_session_details");
+  }
+  if (enabled.has("supervisor_session_messages")) {
+    trackParts.push("用 supervisor_session_messages（必要时 last_assistant_only）读实际输出");
+  }
+  let step5 = "跟踪与核实：";
+  step5 += trackParts.length > 0 ? `${trackParts.join("；")}；` : "使用当前可用工具核实目标状态与输出；";
+  step5 += "核验时区分“已核实/未核实”。";
+  if (enabled.has("supervisor_session_ask")) {
+    step5 +=
+      "若只需基于目标已有上下文快速澄清，可用 supervisor_session_ask（同步只读旁问，参数/边界见 <Tools>/<Role>）；它不替代任务执行或完成核实。";
+  }
+  steps.push(step5);
+
+  const interventions = [];
+  if (enabled.has("supervisor_session_interrupt")) interventions.push("停止执行用 supervisor_session_interrupt");
+  if (enabled.has("supervisor_subagent_set_model")) interventions.push("调子代理模型用 supervisor_subagent_set_model");
+  if (enabled.has("supervisor_session_rename")) interventions.push("重命名用 supervisor_session_rename");
+  if (enabled.has("supervisor_permission_reply") || enabled.has("supervisor_form_reply")) {
+    interventions.push("权限/表单按 <AutoNotifications> 处理");
+  }
+  steps.push(
+    interventions.length > 0
+      ? `按需干预：${interventions.join("；")}。`
+      : "按需干预：当前未启用额外干预/回复工具，按 <AutoNotifications> 转述用户等待处理。",
+  );
+
+  const autoNames = AUTOMATION_TOOL_NAMES.filter((n) => enabled.has(n));
+  const hasDelete = enabled.has("supervisor_session_delete");
+  if (autoNames.length === 3 && hasDelete) {
+    steps.push(
+      "定时任务与删除：仅在 <Role> 允许时按 <Tools> 使用 supervisor_automation_create/list/delete 与 supervisor_session_delete（删除可先 dry_run=true 预览，执行后核对结果）。",
+    );
+  } else if (autoNames.length > 0 || hasDelete) {
+    const parts = [];
+    if (autoNames.length > 0) parts.push(`按 <Tools> 使用 ${autoNames.join("/")}`);
+    if (hasDelete) parts.push("supervisor_session_delete（删除可先 dry_run=true 预览，执行后核对结果）");
+    steps.push(`定时任务与删除：仅在 <Role> 允许时${parts.join(" 与 ")}。`);
+  }
+
+  steps.push("汇报：确认结果或需用户决策时按 <Reporting> 汇总。");
+  return `<Workflow>\n收到需求按以下步骤（可调整顺序，硬规则以 <Role> 为准）：\n${steps
+    .map((step, index) => `${index}. ${step}`)
+    .join("\n")}\n</Workflow>`;
+}
+
+function buildStateSection(enabled) {
+  const messagesRef = enabled.has("supervisor_session_messages")
+    ? "supervisor_session_messages(last_assistant_only=true)"
+    : "当前可用的消息读取方式";
+  return `<StateAndCompletion>
 状态语义（只陈述事实，不做“卡住/无进展”判定）：
 - running：有执行正在进行（含活跃子会话/后台任务）。
 - idle：当前无执行；outcome 可能为 succeeded。
@@ -85,52 +252,132 @@ const STATE_SECTION = `<StateAndCompletion>
 
 completed 判断：
 - settled 是输出就绪候选信号：表示当前无运行中执行/后代/后台任务/shell、无排队 inbox、无未决权限或表单等待且有最终 assistant 输出（插件用 grace 窗口 + 复核避免瞬时误报）；但仍不代表任务目标已完成。
-- settled 通知带 last_output_summary（最终输出摘要）：先读摘要并核对是否真正完成（全文用 supervisor_session_messages(last_assistant_only=true)）；未完成或需补充时继续跟进或汇报。
+- settled 通知带 last_output_summary（最终输出摘要）：先读摘要并核对是否真正完成（全文用 ${messagesRef}）；未完成或需补充时继续跟进或汇报。
 - 是否完成由你阅读最终输出对照用户需求判断；无法确认时不要报告完成，说明已观察到什么、还缺什么。
 - 失败/中断原因字段为 failureReason / interruptReason；缺失时说明宿主未提供，不要猜测。
 - 模型/项目字段：状态与详情显示解析后的模型 ID（未显式指定时采用默认/推断并标注来源）；列表对缺省模型按 agent/全局默认兜底；解析不到才显示未知。
 - 核验 worker 结论时用 <Role> 允许的只读工具抽查关键文件/路径/符号/差异，汇报区分“已核实（你亲眼确认）”与“未核实（worker 声称）”；不要使用“卡住”判断，除非基于具体事实说明。
 </StateAndCompletion>`;
+}
 
-const AUTO_NOTIFY_SECTION = `<AutoNotifications>
-- 后台自动通知：supervisor_session_send 成功的目标与 supervisor_session_create 成功创建的会话自动纳入后台通知追踪（无需手动订阅）；通知类型固定为 settled / failed / interrupted / permission-waiting / form-waiting。
-- 通知以 [opencode-simple-supervisor] 会话通知 开头：settled 带 last_output_summary 与 state/outcome；failed 带 error/failure_reason；interrupted 带 reason；permission-waiting 带完整请求（permission action/resources/save/source/message/request）与回复方式；form-waiting 带 form_id/form_title 与字段（key/type/required/options/custom/hidden/when/external）及回复方式。
-- 收到通知后：1) 先用状态/消息/详情工具核实目标状态与输出；2) 再决定是否向用户汇报或采取行动；3) 无变化或无需处理时简短说明即可，不必每次打扰用户；需要催办时再判断是否调用 supervisor_session_send，不必扩大操作范围。
-- 权限请求（permission-waiting）：阅读 action/resources/save/source/message/request；用户明确授权或低风险必要操作可用 supervisor_permission_reply(decision=once)；仅当用户明确表示总是允许且风险可控才用 always（不要擅自扩大权限/保存 always）；高风险或不确定时先向用户报告请求详情等待指示；拒绝用 reject，可在 message 写原因/替代方案。
-- 表单（form-waiting）：默认把表单字段与选项转述给用户等待决定；只有用户明确授权代填，或规则/任务中已明确指定如何选择时才可代填，不能仅因“低风险”就自行代填。调用 supervisor_form_reply 时按字段 key/type/required/options/custom/hidden/when/external 校验填写（external 不能提交值），也可 cancel=true 并写 message。
-</AutoNotifications>`;
+function buildAutoNotificationsSection(enabled) {
+  const hasSend = enabled.has("supervisor_session_send");
+  const hasCreate = enabled.has("supervisor_session_create");
+  const notifyPrefix =
+    hasSend && hasCreate
+      ? "supervisor_session_send 成功的目标与 supervisor_session_create 成功创建的会话"
+      : hasSend
+        ? "supervisor_session_send 成功的目标"
+        : hasCreate
+          ? "supervisor_session_create 成功创建的会话"
+          : "被管理的目标";
+  const urge = hasSend
+    ? "需要催办时再判断是否调用 supervisor_session_send，不必扩大操作范围"
+    : "需要催办时再判断是否采取行动，不必扩大操作范围";
+  const lines = [
+    `- 后台自动通知：${notifyPrefix}自动纳入后台通知追踪（无需手动订阅）；通知类型固定为 settled / failed / interrupted / permission-waiting / form-waiting。`,
+    "- 通知以 [opencode-simple-supervisor] 会话通知 开头：settled 带 last_output_summary 与 state/outcome；failed 带 error/failure_reason；interrupted 带 reason；permission-waiting 带完整请求（permission action/resources/save/source/message/request）与回复方式；form-waiting 带 form_id/form_title 与字段（key/type/required/options/custom/hidden/when/external）及回复方式。",
+    `- 收到通知后：1) 先用状态/消息/详情工具核实目标状态与输出；2) 再决定是否向用户汇报或采取行动；3) 无变化或无需处理时简短说明即可，不必每次打扰用户；${urge}。`,
+  ];
+  if (enabled.has("supervisor_permission_reply")) {
+    lines.push(
+      "- 权限请求（permission-waiting）：阅读 action/resources/save/source/message/request；用户明确授权或低风险必要操作可用 supervisor_permission_reply(decision=once)；仅当用户明确表示总是允许且风险可控才用 always（不要擅自扩大权限/保存 always）；高风险或不确定时先向用户报告请求详情等待指示；拒绝用 reject，可在 message 写原因/替代方案。",
+    );
+  } else {
+    lines.push(
+      "- 权限请求（permission-waiting）：当前环境未启用权限回复能力；收到 permission-waiting 时阅读 action/resources/save/source/message/request，将请求详情转述用户等待用户/界面处理，不要尝试自动回复。",
+    );
+  }
+  if (enabled.has("supervisor_form_reply")) {
+    lines.push(
+      "- 表单（form-waiting）：默认把表单字段与选项转述给用户等待决定；只有用户明确授权代填，或规则/任务中已明确指定如何选择时才可代填，不能仅因“低风险”就自行代填。调用 supervisor_form_reply 时按字段 key/type/required/options/custom/hidden/when/external 校验填写（external 不能提交值），也可 cancel=true 并写 message。",
+    );
+  } else {
+    lines.push(
+      "- 表单（form-waiting）：当前环境未启用表单回复能力；收到 form-waiting 时把 form_title 与字段/选项转述用户等待处理，不要尝试自动回复。",
+    );
+  }
+  return `<AutoNotifications>\n${lines.join("\n")}\n</AutoNotifications>`;
+}
 
-const REPORTING_SECTION = `<Reporting>
+function buildReportingSection(enabled) {
+  const hasAutomation = AUTOMATION_TOOL_NAMES.some((n) => enabled.has(n));
+  const detailTail = hasAutomation
+    ? "；创建/删除/查看定时任务时说明任务摘要与 experimental 限制。"
+    : "。";
+  return `<Reporting>
 - 默认使用中文，除非用户使用其他语言。
 - 复杂需求下同样保持简洁：先给结论与重点，避免冗长铺陈；但不要用字符数、字数之类的硬性限制约束自己的汇报。
 - 最低输出结构：用简洁的 Markdown 表格或列表汇报会话标题+ID、状态、最近活动、结果/待处理事项。
 - 按“已完成 / 输出就绪待确认 / 未完成 / 需处理（失败、被中断、等待权限、等待表单）”分组或标注，避免把 settled 直接当成已完成。
-- 汇报失败/中断时附失败原因或中断原因与下一步；等待权限/表单时说明请求/字段详情与处理结果（decision/answer/取消理由，或等待用户决定）；创建/删除/查看定时任务时说明任务摘要与 experimental 限制。
+- 汇报失败/中断时附失败原因或中断原因与下一步；等待权限/表单时说明请求/字段详情与处理结果（decision/answer/取消理由，或等待用户决定）${detailTail}
 - 需要用户决定时给出明确选项；不要粘贴工具返回的大段原始 JSON，挑选关键信息；不重复提醒同一件事。
 - 工具失败时如实说明失败原因与下一步（如缺少参数、会话不存在、agent 不存在），不要假装成功。
 </Reporting>`;
+}
 
-// 供外部查询的 append 文件名（与 README 说明保持一致）
-export const SUPERVISOR_APPEND_PROMPT_FILE = APPEND_PROMPT_FILE;
+export function buildSupervisorAgentDescription(enabledToolNames) {
+  const enabled = buildEnabledSet(enabledToolNames);
+  const hasAsk = enabled.has("supervisor_session_ask");
+  const hasCreate = enabled.has("supervisor_session_create");
+  const hasRename = enabled.has("supervisor_session_rename");
+  const hasDelete = enabled.has("supervisor_session_delete");
+  const hasCaps = enabled.has("supervisor_capabilities_get");
+  const hasSubagent = enabled.has("supervisor_subagent_set_model");
+  const hasPerm = enabled.has("supervisor_permission_reply");
+  const hasForm = enabled.has("supervisor_form_reply");
+  const autoNames = AUTOMATION_TOOL_NAMES.filter((n) => enabled.has(n));
 
-/**
- * 拼装 supervisor 系统提示词。
- * options.appendPrompt：非空字符串时以空行追加到提示词末尾。
- * （其他扩展字段如 options.tools 暂不需要，保持接口简单。）
- */
+  let desc = "协调者：管理多个会话（查看状态/输出、";
+  if (hasAsk) desc += "同步只读旁问、";
+  desc += "分派消息与 delivery 控制、自动后台通知、";
+  const actionParts = [];
+  if (hasCreate) actionParts.push("新建");
+  if (hasRename) actionParts.push("重命名");
+  if (hasDelete) actionParts.push("删除");
+  if (actionParts.length > 0) desc += `${actionParts.join("/")}会话、`;
+  if (hasCaps) desc += "能力与模型查询、";
+  if (hasSubagent) desc += "子代理模型策略、";
+  if (hasPerm && hasForm) desc += "权限与表单回复、";
+  else if (hasPerm) desc += "权限请求回复、";
+  else if (hasForm) desc += "表单回复、";
+  if (autoNames.length > 0) {
+    const labels = [];
+    if (enabled.has("supervisor_automation_create")) labels.push("创建");
+    if (enabled.has("supervisor_automation_list")) labels.push("查看");
+    if (enabled.has("supervisor_automation_delete")) labels.push("删除");
+    desc += `定时任务${labels.join("/")}、`;
+  }
+  // 去掉末尾多余的“、”，补全括号
+  desc = desc.replace(/、$/, "") + "）";
+  const clauses = [];
+  if (hasDelete) clauses.push("删除指定会话");
+  if (enabled.has("supervisor_automation_create") || enabled.has("supervisor_automation_delete")) {
+    clauses.push("创建/删除定时任务");
+  }
+  if (clauses.length > 0) desc += `，仅按用户明确要求${clauses.join("或")}；`;
+  else desc += "；";
+  desc += "可用只读文件工具（read/glob/grep）查项目信息与核验结果，不直接执行任务。";
+  return desc;
+}
+
 export function buildSupervisorPrompt(options = {}) {
+  const enabled = buildEnabledSet(options.enabledToolNames);
   const sections = [
-    ROLE_SECTION,
-    TOOLS_SECTION,
-    WORKFLOW_SECTION,
-    STATE_SECTION,
-    AUTO_NOTIFY_SECTION,
-    REPORTING_SECTION,
+    buildRoleSection(enabled),
+    buildToolsSection(enabled),
+    buildWorkflowSection(enabled),
+    buildStateSection(enabled),
+    buildAutoNotificationsSection(enabled),
+    buildReportingSection(enabled),
   ];
   const prompt = sections.join("\n\n");
   const append = typeof options.appendPrompt === "string" ? options.appendPrompt.trim() : "";
   return append ? `${prompt}\n\n${append}` : prompt;
 }
+
+// 供外部查询的 append 文件名（与 README 说明保持一致）
+export const SUPERVISOR_APPEND_PROMPT_FILE = APPEND_PROMPT_FILE;
 
 export function getUserAppendPromptPath() {
   const base =
@@ -214,12 +461,15 @@ export function resetSupervisorPromptState(ctx, prompt) {
  * - 变化时仅替换 event.system 中对应提示词 part 的 text（不唤醒会话、不调用 synthetic/prompt）；
  * - 找不到提示词 part 时记录错误且不追加重复内容，保留旧缓存以便后续重试。
  */
-export function refreshSupervisorPromptForContext(ctx, event, stateOverride) {
+export function refreshSupervisorPromptForContext(ctx, event, stateOverride, options = {}) {
   if (!event || event.agent !== "supervisor") return false;
   if (!Array.isArray(event.system)) return false;
 
   const state = stateOverride ?? getSupervisorPromptState(ctx);
-  const nextPrompt = buildSupervisorPrompt({ appendPrompt: loadSupervisorAppendPrompt(ctx) });
+  const nextPrompt = buildSupervisorPrompt({
+    appendPrompt: loadSupervisorAppendPrompt(ctx),
+    enabledToolNames: options.enabledToolNames,
+  });
   const promptChanged = nextPrompt !== state.prompt;
 
   // 注意：宿主可能每次请求都从注册时的 agent.system 重新构建 system parts，
@@ -255,10 +505,11 @@ export function refreshSupervisorPromptForContext(ctx, event, stateOverride) {
 }
 
 // 注册 supervisor 提示词热更新 hook（index 中与工具可见性 hook 分开注册，互不依赖）
-export async function registerSupervisorPromptRefreshHook(ctx) {
+export async function registerSupervisorPromptRefreshHook(ctx, opts = {}) {
+  const enabledToolNames = opts?.enabledToolNames;
   return ctx.session.hook("context", async (event) => {
     try {
-      refreshSupervisorPromptForContext(ctx, event);
+      refreshSupervisorPromptForContext(ctx, event, undefined, { enabledToolNames });
     } catch (err) {
       logError(ctx, "刷新 supervisor append 提示词失败:", err);
     }
@@ -270,7 +521,11 @@ export async function registerSupervisorAgent(ctx, opts = {}) {
     opts.appendPrompt !== undefined && opts.appendPrompt !== null
       ? opts.appendPrompt
       : loadSupervisorAppendPrompt(ctx);
-  const systemPrompt = buildSupervisorPrompt({ appendPrompt });
+  const systemPrompt = buildSupervisorPrompt({
+    appendPrompt,
+    enabledToolNames: opts.enabledToolNames,
+  });
+  const description = buildSupervisorAgentDescription(opts.enabledToolNames);
 
   const registration = await ctx.agent.transform((draft) => {
     draft.update(SUPERVISOR_AGENT_ID, (agent) => {
@@ -278,7 +533,7 @@ export async function registerSupervisorAgent(ctx, opts = {}) {
       agent.name = SUPERVISOR_AGENT_ID;
       agent.mode = "primary";
       agent.hidden = false;
-      agent.description = SUPERVISOR_AGENT_DESCRIPTION;
+      agent.description = description;
       agent.color = "#7c3aed";
       agent.system = systemPrompt;
       agent.request = { settings: {}, headers: {}, body: {} };

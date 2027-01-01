@@ -1,4 +1,4 @@
-// 注册 17 个 supervisor_* 工具，并注册按 agent 隔离工具可见性的 context hook
+// 注册 17 个 supervisor_* 工具（按宿主能力/配置动态启用），并注册按 agent 隔离工具可见性的 context hook
 import path from "node:path";
 import {
   logError,
@@ -51,7 +51,7 @@ export const SUPERVISOR_TOOL_NAMES = [
 
 export const ALLOWED_DELIVERY = ["queue", "steer"];
 
-// 与宿主 v2.7.0 TUI /btw 一致的旁问固定提示（只读一次性问答）
+// 与宿主 /btw 旁问一致的固定提示（只读一次性问答；session.generate 自 v2.0.0 起）
 export const SESSION_ASK_INSTRUCTION =
   "The user is asking a quick side question about the conversation so far. Answer directly and concisely in markdown from what you already know. Do not call any tools and do not take any actions.";
 
@@ -438,7 +438,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     return formatRecentMessages({ sessionID: id, title, messages, limit });
   }
 
-  /* supervisor_session_ask：同步只读旁问（宿主 v2.7.0 ctx.session.generate，无后台/pending 状态） */
+  /* supervisor_session_ask：同步只读旁问（宿主 ctx.session.generate，v2.0.0 起；无后台/pending 状态） */
   async function sessionAsk(input, context) {
     const sessionId = requiredString(input.session_id, "session_id");
     const question = requiredString(input.question, "question");
@@ -470,7 +470,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     }
     if (!ctx.session || typeof ctx.session.generate !== "function") {
       throw new Error(
-        "宿主未提供 ctx.session.generate，无法发起旁问（需要支持 v2.7.0 ctx.session.generate 的 OpenCode）",
+        "宿主未提供 ctx.session.generate，无法发起旁问（需要支持 session.generate 的 OpenCode）",
       );
     }
 
@@ -1997,7 +1997,7 @@ function buildToolDefinitions() {
     {
       name: "supervisor_session_ask",
       description:
-        "对指定托管会话发起一次同步只读旁问（宿主 v2.7.0 ctx.session.generate，语义类似 TUI /btw）：使用目标会话当前上下文与当前模型直接回答一个问题；不调用工具、不采取行动、不修改目标会话历史、不创建会话、不发送消息、不注册自动通知，结果同步返回给 supervisor（含回答、tokens、cost；tokens/cost 计入目标会话）。目标必须存在且不是 supervisor 会话；不要求已自动追踪，目标运行中也允许（基于当前上下文快照）。仅用于只读澄清，不能替代 supervisor_session_send 的任务执行，也不替代 status/messages 的状态与完成核实；回答基于目标当前上下文，不是事实验证替代，不要用于修改文件或执行动作。默认超时 180000ms（3 分钟，可配置 session_ask_timeout_ms）；超时不取消宿主请求（宿主无取消 API），请求可能仍在执行并计入目标用量。",
+        "对指定托管会话发起一次同步只读旁问（宿主 ctx.session.generate，v2.0.0 起；语义类似 TUI /btw）：使用目标会话当前上下文与当前模型直接回答一个问题；不调用工具、不采取行动、不修改目标会话历史、不创建会话、不发送消息、不注册自动通知，结果同步返回给 supervisor（含回答、tokens、cost；tokens/cost 计入目标会话）。目标必须存在且不是 supervisor 会话；不要求已自动追踪，目标运行中也允许（基于当前上下文快照）。仅用于只读澄清，不能替代 supervisor_session_send 的任务执行，也不替代 status/messages 的状态与完成核实；回答基于目标当前上下文，不是事实验证替代，不要用于修改文件或执行动作。默认超时 180000ms（3 分钟，可配置 session_ask_timeout_ms）；超时不取消宿主请求（宿主无取消 API），请求可能仍在执行并计入目标用量。",
       input: {
         type: "object",
         properties: {
@@ -2200,19 +2200,57 @@ function buildToolDefinitions() {
   ];
 }
 
-export async function registerTools(ctx, deps) {
+export async function registerTools(ctx, deps = {}) {
   const handlers = makeHandlers(ctx, deps);
   const definitions = buildToolDefinitions();
+  const enabledSet = Array.isArray(deps.enabledToolNames)
+    ? new Set(deps.enabledToolNames)
+    : new Set(SUPERVISOR_TOOL_NAMES);
+
+  const reasonOf = (name) => {
+    const reasonsMap = deps.disabledReasons;
+    if (reasonsMap && typeof reasonsMap === "object") {
+      const r = reasonsMap[name];
+      if (typeof r === "string" && r.trim()) return r.trim();
+    }
+    const disabledList = Array.isArray(deps.disabled) ? deps.disabled : [];
+    for (const item of disabledList) {
+      if (typeof item === "string" && item === name) {
+        return "当前宿主不支持或配置已禁用";
+      }
+      if (item && typeof item === "object" && item.name === name) {
+        if (typeof item.reason === "string" && item.reason.trim()) return item.reason.trim();
+        return "当前宿主不支持或配置已禁用";
+      }
+    }
+    return "当前宿主不支持或配置已禁用";
+  };
+
   const registration = await ctx.tool.transform((draft) => {
     for (const def of definitions) {
-      const handler = handlers[def.name];
-      draft.add({
-        name: def.name,
-        description: def.description,
-        input: def.input,
-        options: { codemode: false, permission: "supervisor" },
-        execute: makeExecutor(ctx, def.name, handler),
-      });
+      const options = { codemode: false, permission: "supervisor" };
+      if (enabledSet.has(def.name)) {
+        draft.add({
+          name: def.name,
+          description: def.description,
+          input: def.input,
+          options,
+          execute: makeExecutor(ctx, def.name, handlers[def.name]),
+        });
+      } else {
+        const reason = reasonOf(def.name);
+        // 禁用工具仍注册隐藏 stub：visibility hook 会把它从模型工具清单移除；
+        // 陈旧调用会得到明确禁用原因，不静默失败。
+        draft.add({
+          name: def.name,
+          description: `已禁用：${reason}`,
+          input: def.input,
+          options,
+          execute: makeExecutor(ctx, def.name, async () => {
+            throw new Error(reason);
+          }),
+        });
+      }
     }
   });
   return [registration];
@@ -2226,8 +2264,9 @@ export const SUPERVISOR_READONLY_TOOLS = ["read", "glob", "grep"];
  * - 非 supervisor：删除所有 supervisor_* 工具（其他工具如 read/glob/grep/bash 照常保留）
  * - supervisor：保留 supervisor_* 与只读文件工具 read/glob/grep，其余工具删除
  */
-export async function registerToolVisibilityHook(ctx) {
+export async function registerToolVisibilityHook(ctx, opts = {}) {
   const readonly = new Set(SUPERVISOR_READONLY_TOOLS);
+  const enabledSet = Array.isArray(opts?.enabledToolNames) ? new Set(opts.enabledToolNames) : null;
   return ctx.session.hook("context", async (event) => {
     try {
       if (!event || !event.tools || typeof event.tools !== "object") return;
@@ -2235,7 +2274,9 @@ export async function registerToolVisibilityHook(ctx) {
       for (const toolName of Object.keys(event.tools)) {
         const isSupervisorTool = toolName.startsWith("supervisor_");
         if (isSupervisor) {
-          if (!isSupervisorTool && !readonly.has(toolName)) delete event.tools[toolName];
+          const allowedSupervisorTool =
+            isSupervisorTool && (!enabledSet || enabledSet.has(toolName));
+          if (!allowedSupervisorTool && !readonly.has(toolName)) delete event.tools[toolName];
         } else if (isSupervisorTool) {
           delete event.tools[toolName];
         }

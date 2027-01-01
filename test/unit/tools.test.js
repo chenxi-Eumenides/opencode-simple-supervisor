@@ -8,6 +8,7 @@ import {
   SESSION_ASK_INSTRUCTION,
   SESSION_ASK_DEFAULT_TIMEOUT_MS,
 } from "../../src/tools.js";
+import { resolveToolAvailability } from "../../src/capabilities.js";
 
 function createHarness({
   sessions = [],
@@ -63,6 +64,9 @@ function createHarness({
   hasGenerate = true,
   sessionAskTimeoutMs = null,
   supervisorSessionIds = [],
+  enabledToolNames = undefined,
+  disabled = undefined,
+  disabledReasons = undefined,
 } = {}) {
   const tools = {};
   const calls = {
@@ -575,7 +579,11 @@ function createHarness({
     calls,
     sessionMap,
     async register() {
-      await registerTools(ctx, { config, store, state, watch });
+      const deps = { config, store, state, watch };
+      if (enabledToolNames !== undefined) deps.enabledToolNames = enabledToolNames;
+      if (disabled !== undefined) deps.disabled = disabled;
+      if (disabledReasons !== undefined) deps.disabledReasons = disabledReasons;
+      await registerTools(ctx, deps);
       return tools;
     },
   };
@@ -2519,6 +2527,289 @@ test("supervisor_session_ask：超时报明确错误、晚到 reject 不产生 u
     process.removeListener("unhandledRejection", onUnhandled);
   }
   assert.deepEqual(unhandled, []);
+});
+
+const FULL_CAPS = {
+  session: {
+    list: true,
+    get: true,
+    context: true,
+    prompt: true,
+    create: true,
+    interrupt: true,
+    update: true,
+    remove: true,
+    synthetic: true,
+    generate: true,
+    hook: true,
+    form: { list: true, reply: true, cancel: true },
+  },
+  permission: { list: true, reply: true },
+  automation: { create: true, list: true, delete: true },
+  event: { subscribe: true },
+  tool: { transform: true, hook: true },
+  agent: { transform: true, list: true },
+  model: { list: true, default: true },
+  storage: { get: true, set: true },
+};
+
+test("registerTools：enabledToolNames 子集启用完整工具；disabled 注册隐藏 stub 且调用明确报原因", async () => {
+  const sessionListOnly = ["supervisor_session_list", "supervisor_session_messages"];
+  const disabled = [
+    { name: "supervisor_session_ask", reason: "配置 session_ask_enabled=false 已关闭" },
+    { name: "supervisor_automation_create", reason: "宿主缺少 ctx.experimental.automation.create" },
+  ];
+  const h = createHarness({
+    sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }],
+    enabledToolNames: sessionListOnly,
+    disabled,
+    disabledReasons: { supervisor_session_delete: "宿主缺少 ctx.session.remove" },
+  });
+  await h.register();
+  // 17 个定义仍然全部注册（disabled 为隐藏 stub）
+  assert.equal(Object.keys(h.tools).length, 17);
+  assert.equal(h.tools.supervisor_session_list.description.includes("已禁用："), false);
+  const listRes = await h.tools.supervisor_session_list.execute({}, supCtx);
+  assert.ok(listRes.content.includes("托管A"), listRes.content);
+
+  const ask = h.tools.supervisor_session_ask;
+  assert.equal(ask.description, "已禁用：配置 session_ask_enabled=false 已关闭");
+  assert.deepEqual(ask.input, h.tools.supervisor_session_ask.input);
+  assert.equal(ask.options.codemode, false);
+  assert.equal(ask.options.permission, "supervisor");
+  await quiet(async () => {
+    await assert.rejects(
+      () => ask.execute({ session_id: "ses_a", question: "q" }, supCtx),
+      (err) => {
+        assert.ok(err.message.includes("supervisor_session_ask"), err.message);
+        assert.ok(err.message.includes("失败："), err.message);
+        assert.ok(err.message.includes("session_ask_enabled=false"), err.message);
+        return true;
+      },
+    );
+  });
+
+  const autoCreate = h.tools.supervisor_automation_create;
+  assert.equal(autoCreate.description, "已禁用：宿主缺少 ctx.experimental.automation.create");
+  await quiet(async () => {
+    await assert.rejects(
+      () => autoCreate.execute({ name: "x" }, supCtx),
+      /宿主缺少 ctx\.experimental\.automation\.create/,
+    );
+  });
+
+  // 仅 disabledReasons 提供原因
+  const del = h.tools.supervisor_session_delete;
+  assert.equal(del.description, "已禁用：宿主缺少 ctx.session.remove");
+  await quiet(async () => {
+    await assert.rejects(
+      () => del.execute({ session_id: "ses_a" }, supCtx),
+      /宿主缺少 ctx\.session\.remove/,
+    );
+  });
+
+  // 默认原因兜底
+  const noReason = createHarness({
+    sessions: [{ id: "ses_a", agent: "orchestrator" }],
+    enabledToolNames: ["supervisor_session_list"],
+  });
+  await noReason.register();
+  assert.equal(
+    noReason.tools.supervisor_session_ask.description,
+    "已禁用：当前宿主不支持或配置已禁用",
+  );
+  await quiet(async () => {
+    await assert.rejects(
+      () => noReason.tools.supervisor_session_ask.execute({ session_id: "ses_a", question: "q" }, supCtx),
+      /当前宿主不支持或配置已禁用/,
+    );
+  });
+});
+
+test("registerToolVisibilityHook：传 enabledToolNames 时仅保留 enabled supervisor_* + read/glob/grep", async () => {
+  let hook = null;
+  const ctx = {
+    session: {
+      async hook(name, cb) {
+        hook = cb;
+        return { async dispose() {} };
+      },
+    },
+  };
+  const enabled = ["supervisor_session_list", "supervisor_session_messages"];
+  await registerToolVisibilityHook(ctx, { enabledToolNames: enabled });
+  assert.equal(typeof hook, "function");
+  const event = {
+    agent: "supervisor",
+    sessionID: "ses_sup",
+    tools: Object.fromEntries(
+      [
+        "supervisor_session_list",
+        "supervisor_session_messages",
+        "supervisor_session_ask",
+        "supervisor_automation_create",
+        "supervisor_unknown_future",
+        "read",
+        "glob",
+        "grep",
+        "bash",
+        "edit",
+      ].map((name) => [name, { description: name, input: {} }]),
+    ),
+  };
+  await hook(event);
+  assert.deepEqual(
+    Object.keys(event.tools).sort(),
+    ["glob", "grep", "read", "supervisor_session_list", "supervisor_session_messages"].sort(),
+  );
+  assert.ok(!("supervisor_session_ask" in event.tools));
+  assert.ok(!("supervisor_unknown_future" in event.tools));
+  assert.ok(!("bash" in event.tools));
+
+  // 非 supervisor：仍删除所有 supervisor_*，其他工具保持
+  const normal = {
+    agent: "orchestrator",
+    sessionID: "ses_work",
+    tools: Object.fromEntries(
+      ["supervisor_session_list", "supervisor_session_ask", "read", "bash", "edit"].map((n) => [
+        n,
+        { description: n, input: {} },
+      ]),
+    ),
+  };
+  await hook(normal);
+  assert.ok(!("supervisor_session_list" in normal.tools));
+  assert.ok(!("supervisor_session_ask" in normal.tools));
+  for (const kept of ["read", "bash", "edit"]) assert.ok(kept in normal.tools);
+
+  // 未传 enabledToolNames 保持旧行为：所有 supervisor_* 可见（含未知）
+  let oldHook = null;
+  const ctxOld = {
+    session: {
+      async hook(_name, cb) {
+        oldHook = cb;
+        return { async dispose() {} };
+      },
+    },
+  };
+  await registerToolVisibilityHook(ctxOld);
+  const oldEvent = {
+    agent: "supervisor",
+    sessionID: "ses_sup",
+    tools: Object.fromEntries(
+      ["supervisor_session_list", "supervisor_unknown_future", "read", "bash"].map((n) => [
+        n,
+        { description: n, input: {} },
+      ]),
+    ),
+  };
+  await oldHook(oldEvent);
+  assert.deepEqual(
+    Object.keys(oldEvent.tools).sort(),
+    ["read", "supervisor_session_list", "supervisor_unknown_future"].sort(),
+  );
+});
+
+test("resolveToolAvailability：能力/配置矩阵禁用对应工具并传递原因", async () => {
+  const full = resolveToolAvailability({
+    config: {},
+    capabilities: FULL_CAPS,
+    allToolNames: SUPERVISOR_TOOL_NAMES,
+  });
+  assert.deepEqual(full.enabledToolNames, [...SUPERVISOR_TOOL_NAMES]);
+  assert.deepEqual(full.disabledToolNames, []);
+
+  const noGenerate = {
+    ...FULL_CAPS,
+    session: { ...FULL_CAPS.session, generate: false },
+  };
+  const noAsk = resolveToolAvailability({ config: {}, capabilities: noGenerate, allToolNames: SUPERVISOR_TOOL_NAMES });
+  assert.ok(noAsk.disabledToolNames.includes("supervisor_session_ask"));
+  assert.ok(noAsk.disabledReasons.supervisor_session_ask.includes("ctx.session.generate"));
+  assert.ok(!noAsk.enabledToolNames.includes("supervisor_session_ask"));
+
+  const askOff = resolveToolAvailability({
+    config: { session_ask_enabled: false },
+    capabilities: FULL_CAPS,
+    allToolNames: SUPERVISOR_TOOL_NAMES,
+  });
+  assert.deepEqual(askOff.disabledToolNames, ["supervisor_session_ask"]);
+  assert.ok(askOff.disabledReasons.supervisor_session_ask.includes("session_ask_enabled=false"));
+
+  const autoOff = resolveToolAvailability({
+    config: { automation_enabled: false },
+    capabilities: FULL_CAPS,
+    allToolNames: SUPERVISOR_TOOL_NAMES,
+  });
+  assert.deepEqual(autoOff.disabledToolNames, [
+    "supervisor_automation_create",
+    "supervisor_automation_list",
+    "supervisor_automation_delete",
+  ]);
+  for (const item of autoOff.disabled) {
+    assert.ok(item.reason.includes("automation_enabled=false"));
+  }
+
+  const noPermission = {
+    ...FULL_CAPS,
+    permission: { list: false, reply: false },
+  };
+  const noPermRes = resolveToolAvailability({ config: {}, capabilities: noPermission, allToolNames: SUPERVISOR_TOOL_NAMES });
+  assert.ok(noPermRes.disabledToolNames.includes("supervisor_permission_reply"));
+  assert.ok(noPermRes.disabledReasons.supervisor_permission_reply.includes("ctx.permission.reply"));
+
+  const noForm = {
+    ...FULL_CAPS,
+    session: { ...FULL_CAPS.session, form: { list: true, reply: false, cancel: true } },
+  };
+  const noFormRes = resolveToolAvailability({ config: {}, capabilities: noForm, allToolNames: SUPERVISOR_TOOL_NAMES });
+  assert.ok(noFormRes.disabledToolNames.includes("supervisor_form_reply"));
+  assert.ok(noFormRes.disabledReasons.supervisor_form_reply.includes("ctx.session.form.reply"));
+
+  const noToolHook = { ...FULL_CAPS, tool: { ...FULL_CAPS.tool, hook: false } };
+  const noToolHookRes = resolveToolAvailability({ config: {}, capabilities: noToolHook, allToolNames: SUPERVISOR_TOOL_NAMES });
+  assert.ok(noToolHookRes.disabledToolNames.includes("supervisor_subagent_set_model"));
+  assert.ok(noToolHookRes.disabledReasons.supervisor_subagent_set_model.includes("ctx.tool.hook"));
+
+  const noUpdate = { ...FULL_CAPS, session: { ...FULL_CAPS.session, update: false } };
+  const noUpdateRes = resolveToolAvailability({ config: {}, capabilities: noUpdate, allToolNames: SUPERVISOR_TOOL_NAMES });
+  assert.ok(noUpdateRes.disabledToolNames.includes("supervisor_session_rename"));
+  assert.ok(noUpdateRes.disabledToolNames.includes("supervisor_session_create"));
+  assert.ok(noUpdateRes.disabledReasons.supervisor_session_rename.includes("ctx.session.update"));
+
+  const noRemove = { ...FULL_CAPS, session: { ...FULL_CAPS.session, remove: false } };
+  const noRemoveRes = resolveToolAvailability({ config: {}, capabilities: noRemove, allToolNames: SUPERVISOR_TOOL_NAMES });
+  assert.ok(noRemoveRes.disabledToolNames.includes("supervisor_session_delete"));
+  assert.ok(noRemoveRes.disabledReasons.supervisor_session_delete.includes("ctx.session.remove"));
+
+  // 原因传给 registerTools 后，隐藏 stub 报同样原因
+  const stubHarness = createHarness({
+    sessions: [{ id: "ses_a", agent: "orchestrator" }],
+    enabledToolNames: noAsk.enabledToolNames,
+    disabled: noAsk.disabled,
+    disabledReasons: noAsk.disabledReasons,
+  });
+  await stubHarness.register();
+  const askTool = stubHarness.tools.supervisor_session_ask;
+  assert.ok(askTool.description.startsWith("已禁用：宿主缺少 ctx.session.generate"));
+  await quiet(async () => {
+    await assert.rejects(
+      () => askTool.execute({ session_id: "ses_a", question: "q" }, supCtx),
+      /宿主缺少 ctx\.session\.generate/,
+    );
+  });
+});
+
+test("supervisor_capabilities_get 输出格式回归（无新增启用/宿主版本字段）", async () => {
+  const h = createHarness({ sessions: [{ id: "ses_a", agent: "orchestrator" }] });
+  await h.register();
+  const res = await h.tools.supervisor_capabilities_get.execute({}, supCtx);
+  assert.ok(res.content.startsWith("能力信息（supervisor_capabilities_get）："), res.content);
+  assert.ok(res.content.includes("- 当前目录: /tmp/demo"), res.content);
+  assert.ok(res.content.includes("- 配置 default_agent: orchestrator"), res.content);
+  assert.ok(!res.content.includes("已启用"), res.content);
+  assert.ok(!res.content.includes("宿主版本"), res.content);
+  assert.ok(!res.content.includes("tool.hook"), res.content);
 });
 
 test("非 supervisor 调用工具被拒绝且错误包含工具名", async () => {

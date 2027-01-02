@@ -639,14 +639,17 @@ test("注册 17 个工具且 description 包含相应用法提示", async () => 
   }
   assert.ok(d("supervisor_session_messages").includes("循环读取"));
   const askDesc = d("supervisor_session_ask");
-  for (const kw of ["同步只读旁问", "ctx.session.generate", "不修改目标会话历史", "supervisor_session_send", "180000ms", "session_ask_timeout_ms", "不是事实验证替代"]) {
+  for (const kw of ["同步只读旁问", "ctx.session.generate", "目标会话不会收到", "不知道", "无记忆", "仅返回给 supervisor 作参考", "不要回灌给目标", "supervisor_session_send", "180000ms", "session_ask_timeout_ms", "事实验证"]) {
     assert.ok(askDesc.includes(kw), `session_ask description 缺少 ${kw}`);
   }
   const askProps = h.tools.supervisor_session_ask.input.properties;
   assert.equal(askProps.session_id.type, "string");
   assert.equal(askProps.question.type, "string");
+  assert.ok(askProps.question.description.includes("不会发送给目标会话"));
   assert.ok(d("supervisor_session_send").includes("delivery"));
   assert.ok(d("supervisor_session_send").includes("后台通知"));
+  assert.ok(d("supervisor_session_send").includes("不要引用/复述旁问结果"));
+  assert.ok(d("supervisor_session_send").includes("刚才的 ask"));
   assert.ok(d("supervisor_session_create").includes("subagent_models"));
   assert.ok(d("supervisor_session_create").includes("supervisor_capabilities_get"));
   assert.ok(d("supervisor_session_interrupt").includes("中断后"));
@@ -2395,7 +2398,7 @@ test("supervisor_automation_delete：非自有/找不到/列表失败/缺 API/�
   });
 });
 
-test("supervisor_session_ask：同步返回旁问结果、精确 guard+question，不调用 prompt/synthetic/track/create", async () => {
+test("supervisor_session_ask：同步返回只读旁问回答、精确 guard+question，不调用 prompt/synthetic/track/create", async () => {
   const h = createHarness({
     sessions: [{ id: "ses_a", agent: "orchestrator", title: "托管A" }],
     generateResult: {
@@ -2412,11 +2415,16 @@ test("supervisor_session_ask：同步返回旁问结果、精确 guard+question�
     supCtx,
   );
   assert.equal(SESSION_ASK_INSTRUCTION.includes("Do not call any tools and do not take any actions."), true);
+  assert.ok(SESSION_ASK_INSTRUCTION.includes("will not be delivered to this session"));
+  assert.ok(SESSION_ASK_INSTRUCTION.includes("creates no history"));
   assert.equal(SESSION_ASK_DEFAULT_TIMEOUT_MS, 180000);
   assert.deepEqual(h.calls.generate, [
     { sessionID: "ses_a", prompt: `${SESSION_ASK_INSTRUCTION}\n\n目前进展如何？` },
   ]);
-  assert.ok(res.content.includes("旁问结果（会话 托管A (ses_a)）："), res.content);
+  assert.ok(
+    res.content.includes("只读旁问回答（仅 supervisor 可见；目标未收到/不知情；会话 托管A (ses_a)）："),
+    res.content,
+  );
   assert.ok(res.content.includes("这是旁问回答"), res.content);
   assert.ok(res.content.includes("- tokens: input=12 output=3 reasoning=1 cache_read=2 cache_write=4"), res.content);
   assert.ok(res.content.includes("- cost: $0.0123"), res.content);

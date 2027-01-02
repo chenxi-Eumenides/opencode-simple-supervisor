@@ -14,7 +14,7 @@ Lightweight supervisor plugin for [OpenCode](https://opencode.ai) V2. It adds a 
 - **不限制子代理使用**：默认提示词要求不限制托管会话使用子代理；任务复杂或困难时可适当提醒它多使用子代理，任务简单时不用提子代理，让它自由选择。
 - **会话管理**：列出/查找会话（含项目名称与 ID、状态、模型默认兜底）、读取状态与输出、发送带来源信封的消息（`delivery`: `queue`/`steer`，默认 `queue`）、新建/重命名/中断会话。新建时传 `title` 会创建即固定标题并回读确认、避免宿主自动命名模型调用（失败报错且不发初始消息）；不传则由宿主默认自动取名。
 - **会话详情与用量**：所属项目/工作区/会话路径/项目目录、失败与中断原因、待处理权限摘要、`settled`（输出就绪候选）、模型 ID 与来源/上下文限制（模型名仅附加信息）、累计 tokens / cost、缓存命中率、最近一次调用用量与上下文占用估算。
-- **同步只读旁问**：`supervisor_session_ask` 调用宿主 `ctx.session.generate`（v2.0.0 起；需宿主支持且未配置关闭）对托管会话当前上下文做一次 `/btw` 式同步问答；只读、不写目标历史、不创建会话/不发消息/不触发自动通知，同步返回回答与 tokens/cost（计入目标会话）；默认超时 180000ms（`session_ask_timeout_ms` 可配）；目标不能是 supervisor，运行中也允许；不能替代任务执行/状态核实。本工具不依赖 TUI `side_threads`。
+- **同步只读旁问**：`supervisor_session_ask` 调用宿主 `ctx.session.generate`（v2.0.0 起；需宿主支持且未配置关闭）对托管会话当前上下文做一次 `/btw` 式同步问答；只读、不写目标历史、不创建会话/不发消息/不触发自动通知；目标不会收到/不知道/无记忆，回答仅作 supervisor 参考（不代表目标已回复/决定/承诺），不要回灌给目标或要求其反思“刚才的 ask”；要让目标执行请用 `supervisor_session_send` 发完整新指令。同步返回回答与 tokens/cost（计入目标仅为用量归属）；默认超时 180000ms（`session_ask_timeout_ms` 可配）；目标不能是 supervisor，运行中也允许；不能替代任务执行/状态核实。本工具不依赖 TUI `side_threads`。
 - **能力与模型查询**：`supervisor_capabilities_get` 统一查看当前目录、`default_agent`、全局默认模型、agents（含默认模型/description/hidden）与模型列表（支持 provider/filter/include_variants/include_disabled 过滤）。会话无 `model` 时按“会话信息 → 最新 assistant 消息 → agent 默认模型 → 全局默认模型”解析并标注来源；状态/详情/列表不显示含糊的“未指定”。
 - **谨慎删除会话**：`supervisor_session_delete` 仅在用户明确要求删除某个具体会话时使用；会级联删除子会话且不可恢复，支持 `dry_run` 预览与删除后核对，不能删除 supervisor 自身会话。
 - **子代理模型策略**：为某个会话的某个子代理（如 `oracle`）固定模型；新子代理从创建时生效，旧模型子会话会被拒绝复用并给出原因与正确做法，不会中途切换模型。
@@ -126,8 +126,8 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 | `supervisor_session_status` | `session_id?` \| `session_ids?`, `include_descendants=false`, `include_output=true` | 查询一个或多个会话快照：状态、`settled`、项目/工作区字段、权限等待（含待处理请求详情、request id 与 `supervisor_permission_reply` 回复方式）、表单等待（含 form_id 与 `supervisor_form_reply` 回复方式）、活跃子会话、失败/中断原因、最后输出摘要（约 500 字符）；模型行显示解析后的 `模型 ID` 及来源说明 |
 | `supervisor_session_details` | `session_id` | 单个会话详细信息：会话名称/ID、状态/outcome/settled、所属项目（projectName 与 projectID）、工作区/会话路径/项目目录、父会话、agent、模型 ID（默认兜底+来源）与上下文限制、失败/中断原因、待处理权限与表单摘要、累计 tokens/cost、缓存命中率、最近一次调用、上下文占用估算、子会话数量 |
 | `supervisor_session_messages` | `session_id`, `limit=10`（最大 50）, `last_assistant_only=false` | 读取最近消息或最后一条 assistant 文本全文（最长 12000 字符）；assistant 失败时显示错误原因 |
-| `supervisor_session_ask` | `session_id`, `question` | **同步只读旁问**（宿主 `ctx.session.generate`，v2.0.0 起；语义类似 TUI `/btw`；需启用条件：宿主支持 `session.generate` 且 `session_ask_enabled` 不为 `false`）：用目标当前上下文/当前模型直接回答，不调用工具、不写目标历史、不创建会话、不发消息、不触发自动通知；同步返回“回答 + tokens（计入目标会话）+ cost”；目标必须存在且不是 supervisor，运行中也允许（当前上下文快照）；默认超时 180000ms（`session_ask_timeout_ms` 可配），超时不取消宿主请求并可能计入目标用量；仅用于只读澄清，不替代 `supervisor_session_send`/任务执行/状态核实 |
-| `supervisor_session_send` | `session_id?` \| `session_ids?`, `message`, `interrupt=false`, `delivery="queue"` | 以 `[SUPERVISOR MESSAGE]` 来源信封发消息；`delivery`: `queue`（默认，等目标当前工作完成后按序处理）或 `steer`（目标下一次模型调用前插入，即使正在工作）；成功发送的目标自动纳入后台通知追踪；立即返回；不能发给 supervisor 自身 |
+| `supervisor_session_ask` | `session_id`, `question` | **同步只读旁问**（宿主 `ctx.session.generate`，v2.0.0 起；语义类似 TUI `/btw`；需启用条件：宿主支持 `session.generate` 且 `session_ask_enabled` 不为 `false`）：用目标当前上下文/当前模型回答，不调用工具、不写目标历史、不创建会话、不发消息、不触发自动通知；**目标不会收到/不知道/无记忆**，回答仅返回给 supervisor 参考（不代表目标已回复/决定/承诺），不要回灌或要求目标反思“刚才的 ask”；要让目标执行请用 `supervisor_session_send` 发完整新指令。同步返回“回答 + tokens（计入目标仅为用量归属）+ cost”；目标必须存在且不是 supervisor，运行中也允许（当前上下文快照）；默认超时 180000ms（`session_ask_timeout_ms` 可配），超时不取消宿主请求并可能计入目标用量；不能替代任务执行/状态核实 |
+| `supervisor_session_send` | `session_id?` \| `session_ids?`, `message`, `interrupt=false`, `delivery="queue"` | 以 `[SUPERVISOR MESSAGE]` 来源信封发消息；`message` 须自包含，不要引用/复述旁问结果或要求目标反思“刚才的 ask”；`delivery`: `queue`（默认，等目标当前工作完成后按序处理）或 `steer`（目标下一次模型调用前插入，即使正在工作）；成功发送的目标自动纳入后台通知追踪；立即返回；不能发给 supervisor 自身 |
 | `supervisor_session_create` | `title?`（≤200 字符）, `prompt?`, `agent?`, `model?`, `directory?`, `subagent_models?` | 新建顶层会话；`agent` 默认配置 `default_agent`（初始 `orchestrator`），禁止 `agent=supervisor`；不传 `model` 时继承/解析默认模型。**传 `title`**（trim 非空）时创建即带标题、回读确认（不符则 `update` 修正并再回读，失败报错且不发初始消息）并注册固定标题，避免宿主自动命名模型调用，标题确认后才发送 prompt；**不传 `title`** 则保持宿主默认自动取名（不改标题/不固定）。`subagent_models` 为 `{ [agent]: "provider/model[#variant]" }`：在发送初始消息前批量写入子代理模型策略（无效或写入失败会报错且不发初始消息/不注册通知追踪）。初始消息用 `queue`；创建成功自动纳入后台通知追踪；返回 id/title/agent/模型 ID（含来源）/子代理模型策略/directory |
 | `supervisor_session_interrupt` | `session_id` | 中断指定会话的当前执行；不能中断 supervisor 自身 |
 | `supervisor_subagent_set_model` | `session_id`, `subagent`, `model` | 设置/清除 `(会话, 子代理) -> model` 策略；`model: null` 清除 |
@@ -151,7 +151,7 @@ cp dist/opencode-simple-supervisor.js ~/.config/opencode/plugins/opencode-simple
 - `supervisor_session_status`：某个/多个会话的当前状态快照（状态、`settled`、权限等待、子会话、失败/中断原因、最后输出摘要、模型 ID）。
 - `supervisor_session_details`：单个会话的归属与用量元数据（项目/工作区/会话路径/项目目录、父会话、模型 ID 与来源、上下文限制、失败/中断原因、待处理权限、tokens、成本、缓存命中、最近一次调用、上下文占用）。
 - `supervisor_capabilities_get`：环境能力（目录、default_agent、全局默认模型、agents、模型/变体）。
-- `supervisor_session_ask`：对单个托管会话当前上下文的同步只读旁问（不写历史、不创建/通知；不是任务执行/核实替代）。
+- `supervisor_session_ask`：对单个托管会话当前上下文的同步只读旁问（目标不会收到/不知道/无记忆；答案仅参考、不可回灌；不写历史、不创建/通知；不是任务执行/核实替代）。
 
 ### 投递时机（delivery）
 
@@ -333,7 +333,7 @@ node --check dist/opencode-simple-supervisor.js
 ```
 
 - 单元/集成测试：236 项通过。
-- 构建需要 `bun`（`bun build`）；当前构建产物约 0.33 MB（333089 字节）。
+- 构建需要 `bun`（`bun build`）；当前构建产物约 0.33 MB（333802 字节）。
 - 源码结构：
 
 ```text

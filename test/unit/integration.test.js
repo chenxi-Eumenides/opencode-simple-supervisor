@@ -703,7 +703,10 @@ test("集成：supervisor_session_ask 同步返回旁问且不 track、不写历
     { session_id: "ses_h", question: "现在什么状态？" },
     SUP_CTX,
   );
-  assert.ok(res.content.includes("旁问结果（会话 历史会话 (ses_h)）："), res.content);
+  assert.ok(
+    res.content.includes("只读旁问回答（仅 supervisor 可见；目标未收到/不知情；会话 历史会话 (ses_h)）："),
+    res.content,
+  );
   assert.ok(res.content.includes("同步旁问回答"), res.content);
   assert.ok(res.content.includes("- tokens: input=5 output=2 reasoning=- cache_read=- cache_write=-"), res.content);
   assert.equal(h.calls.generate.length, 1);

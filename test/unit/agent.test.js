@@ -111,7 +111,10 @@ test("buildSupervisorPrompt 包含 XML 分段、17 个工具与关键规则", ()
   assert.ok(prompt.includes("只读澄清"), "旁问仅用于只读澄清");
   assert.ok(prompt.includes("不写目标历史"), "旁问不写历史");
   assert.ok(prompt.includes("180000ms") && prompt.includes("session_ask_timeout_ms"), "旁问默认超时与配置项");
-  assert.ok(prompt.includes("不是事实验证替代"), "旁问回答不是事实验证替代");
+  assert.ok(prompt.includes("事实验证"), "旁问回答不能替代事实验证");
+  assert.ok(prompt.includes("目标会话不会收到、不知道、无记忆"), "旁问目标不可见/无记忆说明");
+  assert.ok(prompt.includes("不要回灌给目标或要求其反思“刚才的 ask”"), "禁止回灌/要求目标反思 ask 的说明");
+  assert.ok(prompt.includes("supervisor_session_send 发完整新指令"), "需要目标执行时用 send 发完整指令说明");
   assert.ok(prompt.includes("supervisor_capabilities_get"), "包含能力查询工具");
   assert.ok(prompt.includes("supervisor_session_rename"), "包含重命名工具");
   assert.ok(prompt.includes("supervisor_form_reply"), "包含表单回复工具");

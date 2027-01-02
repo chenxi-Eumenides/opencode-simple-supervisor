@@ -29,7 +29,7 @@ const SUPERVISOR_TOOL_GUIDE = [
   ["supervisor_session_status", "params: session_id? | session_ids?, include_descendants=false, include_output=true。查询会话状态、settled 候选信号、项目/工作区、权限等待与表单等待（含 request_id/form_id 与回复方式）、活跃子会话、失败/中断原因与最后输出摘要。"],
   ["supervisor_session_details", "params: session_id。查询单个会话详情：项目/工作区/会话路径/项目目录、父会话、状态、模型 ID（默认兜底+来源）与上下文限制、失败/中断原因、待处理权限/表单摘要、累计 tokens/cost、缓存命中率、最近一次调用与上下文占用估算。"],
   ["supervisor_session_messages", "params: session_id, limit=10(最大50), last_assistant_only=false。读取最近消息，或取最后一条 assistant 文本输出全文（失败时显示错误原因）；判断是否真正完成前用。"],
-  ["supervisor_session_ask", "params: session_id, question。同步只读旁问（类似 /btw）：用目标当前上下文与当前模型直接回答，不调用工具、不写目标历史、不创建会话/不发消息/不触发自动通知；同步返回回答、tokens/cost（计入目标会话）；默认超时 180000ms（配置 session_ask_timeout_ms）；目标不能是 supervisor，运行中也允许快照；仅用于只读澄清，不能替代任务执行/状态核实。"],
+  ["supervisor_session_ask", "params: session_id, question。同步只读旁问（类 /btw）：目标会话不会收到、不知道、无记忆；回答仅返回给 supervisor 作参考，不代表目标已回复/决定/承诺，不要回灌给目标或要求其反思“刚才的 ask”；要让目标执行须用 supervisor_session_send 发完整新指令。不调用工具、不写目标历史、不创建会话/不发消息/不触发自动通知；tokens/cost 计入目标仅为用量归属；默认超时 180000ms（session_ask_timeout_ms）；目标不能是 supervisor，运行中也允许快照；不能替代任务执行/状态核实/事实验证。"],
   ["supervisor_session_send", "params: session_id? | session_ids?, message, interrupt=false, delivery=\"queue\"|\"steer\"(默认 queue)。发送带 [SUPERVISOR MESSAGE] 来源信封的消息（message 只写正文，不要自加信封头）；queue 等目标当前工作完成后按序处理，steer 在目标下一次模型调用前插入（即使正在工作）；立即返回不等待执行；interrupt=true 先中断再发；不能发给 supervisor 自身。"],
   ["supervisor_session_rename", "params: session_id, title(非空, ≤200)。重命名并回读核对标题（不一致如实提示）；不能重命名 supervisor 自身或任何 supervisor 会话。"],
   ["supervisor_session_interrupt", "params: session_id。中断指定会话当前执行；不能中断 supervisor 自身。"],
@@ -94,7 +94,7 @@ function buildRoleSection(enabled) {
   );
   if (enabled.has("supervisor_session_ask")) {
     lines.push(
-      "- 旁问边界（supervisor_session_ask）：仅用于对托管会话当前上下文做同步只读澄清（不写目标历史、不创建会话、不发消息、不触发自动通知）；不能替代委派、任务执行或状态/完成核实，也不能用于修改文件或执行动作；回答基于目标当前上下文，不是事实验证替代。",
+      "- 旁问边界（supervisor_session_ask）：仅用于只读澄清；目标会话不会收到、不知道、无记忆，回答仅返回给你作参考，不代表目标已回复/决定/承诺。不要回灌给目标或要求其反思“刚才的 ask”；要让目标执行/解释/记录，用 supervisor_session_send 发完整新指令。不能替代委派、任务执行、状态核实或事实验证。",
     );
   }
   const capsRefModel = enabled.has("supervisor_capabilities_get")
@@ -200,7 +200,7 @@ function buildWorkflowSection(enabled) {
   step5 += "核验时区分“已核实/未核实”。";
   if (enabled.has("supervisor_session_ask")) {
     step5 +=
-      "若只需基于目标已有上下文快速澄清，可用 supervisor_session_ask（同步只读旁问，参数/边界见 <Tools>/<Role>）；它不替代任务执行或完成核实。";
+      "若只需自己快速澄清目标已有上下文，可用 supervisor_session_ask（目标不知道此问答，答案仅参考；不要回灌或要求目标反思“刚才的 ask”，见 <Tools>/<Role>）；要目标执行/解释/记录用 supervisor_session_send 发完整新指令。";
   }
   steps.push(step5);
 

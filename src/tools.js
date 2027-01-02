@@ -53,7 +53,7 @@ export const ALLOWED_DELIVERY = ["queue", "steer"];
 
 // 与宿主 /btw 旁问一致的固定提示（只读一次性问答；session.generate 自 v2.0.0 起）
 export const SESSION_ASK_INSTRUCTION =
-  "The user is asking a quick side question about the conversation so far. Answer directly and concisely in markdown from what you already know. Do not call any tools and do not take any actions.";
+  "The user is asking a quick side question about the conversation so far. Answer directly and concisely in markdown from what you already know. Do not call any tools and do not take any actions. This reply is transient, will not be delivered to this session, and creates no history.";
 
 export const SESSION_ASK_DEFAULT_TIMEOUT_MS = 180000;
 
@@ -530,7 +530,7 @@ function makeHandlers(ctx, { config, store, state, watch }) {
     const costLine =
       typeof data?.cost === "number" && Number.isFinite(data.cost) ? `- cost: $${data.cost}` : "- cost: -";
     return [
-      `旁问结果（会话 ${title} (${sessionId})）：`,
+      `只读旁问回答（仅 supervisor 可见；目标未收到/不知情；会话 ${title} (${sessionId})）：`,
       text || "（无文本输出）",
       tokensLine,
       costLine,
@@ -1997,19 +1997,19 @@ function buildToolDefinitions() {
     {
       name: "supervisor_session_ask",
       description:
-        "对指定托管会话发起一次同步只读旁问（宿主 ctx.session.generate，v2.0.0 起；语义类似 TUI /btw）：使用目标会话当前上下文与当前模型直接回答一个问题；不调用工具、不采取行动、不修改目标会话历史、不创建会话、不发送消息、不注册自动通知，结果同步返回给 supervisor（含回答、tokens、cost；tokens/cost 计入目标会话）。目标必须存在且不是 supervisor 会话；不要求已自动追踪，目标运行中也允许（基于当前上下文快照）。仅用于只读澄清，不能替代 supervisor_session_send 的任务执行，也不替代 status/messages 的状态与完成核实；回答基于目标当前上下文，不是事实验证替代，不要用于修改文件或执行动作。默认超时 180000ms（3 分钟，可配置 session_ask_timeout_ms）；超时不取消宿主请求（宿主无取消 API），请求可能仍在执行并计入目标用量。",
+        "同步只读旁问（ctx.session.generate，v2.0.0 起；类 TUI /btw）：临时使用目标会话当前上下文/模型回答，目标会话不会收到、不知道、无记忆；回答仅返回给 supervisor 作参考，不代表目标已回复/决定/承诺，不要回灌给目标或要求其反思“刚才的 ask”；要让目标执行请用 supervisor_session_send 发完整新指令。不调用工具、不执行动作、不修改目标会话历史、不创建会话、不发消息、不注册自动通知；tokens/cost 计入目标仅为用量归属。目标须存在且非 supervisor，运行中也允许（基于上下文快照）；不能替代任务执行、状态核实或事实验证。默认超时 180000ms（可配 session_ask_timeout_ms）；超时不取消宿主请求（宿主无取消 API），请求可能仍计入目标用量。",
       input: {
         type: "object",
         properties: {
           session_id: { type: "string", description: "目标托管会话 ID（必填，不能是 supervisor 会话）" },
-          question: { type: "string", description: "要快速澄清的只读问题（必填，非空）" },
+          question: { type: "string", description: "只读问题（必填；不会发送给目标会话）" },
         },
       },
     },
     {
       name: "supervisor_session_send",
       description:
-        "向一个或多个托管会话发送消息作为分派/追问/催办。插件会自动添加 `[SUPERVISOR MESSAGE]` 信封；`message` 只传正文，不要自行包含 `[SUPERVISOR MESSAGE]`、`From:` 或 `---` 信封头。delivery 控制投递时机：queue（默认）等目标当前工作完成后按序处理，适用于常规分派/追问；steer 在目标下一次模型调用前插入（即使正在工作），适用于紧急引导/纠偏。立即返回，不等待目标执行完成；成功发送的目标会自动纳入后台通知追踪（无需手动订阅），收到通知后先核实再处理。interrupt=true 时先中断目标会话再发送。不能发送给 supervisor 自身会话。",
+        "向一个或多个托管会话发送消息作为分派/追问/催办。插件会自动添加 `[SUPERVISOR MESSAGE]` 信封；`message` 只传正文，不要自行包含 `[SUPERVISOR MESSAGE]`、`From:` 或 `---` 信封头。delivery 控制投递时机：queue（默认）等目标当前工作完成后按序处理，适用于常规分派/追问；steer 在目标下一次模型调用前插入（即使正在工作），适用于紧急引导/纠偏。立即返回，不等待目标执行完成；成功发送的目标会自动纳入后台通知追踪（无需手动订阅），收到通知后先核实再处理。interrupt=true 时先中断目标会话再发送。不能发送给 supervisor 自身会话。message 必须自包含；不要引用/复述旁问结果或要求目标反思“刚才的 ask”。",
       input: {
         type: "object",
         properties: {
